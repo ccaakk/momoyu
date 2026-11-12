@@ -1047,6 +1047,17 @@ RARE_ACTION_WEIGHT = 1   # 池外动作也参与随机，只占 1 份权重
 STATE_ENTER_ACTION = {"lunch": ("waiting",), "after": ("jumping", "waving")}
 AMBIENT_INTERVAL_MS = (10000, 25000)   # 闲置随机动作间隔
 AMBIENT_ACTION_MS = (4000, 7000)       # 单次随机动作持续时长
+# 动作专属台词：动作开始时说一句；长动作整段只触发一次
+ACTION_QUOTES = {
+    "waving": ("嗨～", "挥挥！", "嘿嘿！", "这边～", "你好呀～"),
+    "jumping": ("嘿咻！", "蹦～", "跳跳！", "起飞～", "一蹦三尺高！"),
+    "run_right": ("嗖～", "冲呀！", "哒哒哒", "往右跑！", "溜了溜了"),
+    "run_left": ("哒哒哒", "溜～", "回工位～", "往左晃～", "撤！"),
+    "running": ("呼哧呼哧", "忙忙忙！", "忙起来～", "转圈圈～", "干活干活！"),
+    "waiting": ("咕噜……", "等呀等～", "还没到点～", "慢慢来～", "坐等～"),
+    "review": ("嗯？", "看看～", "咦？", "暗中观察～", "左看右看～"),
+    "failed": ("呜……", "唉", "垂头丧气～", "没力气了……", "摆烂一下"),
+}
 
 
 class BigFishPet(tk.Toplevel):
@@ -1127,6 +1138,7 @@ class BigFishPet(tk.Toplevel):
         self._jump_y = 0
         self._tick_count = 0 if self._idle_keys else 2
         self._last_quote = None
+        self._last_action_quotes = {}   # 动作名 -> 上次说的台词
         self._fx_id = 0
 
         self.overrideredirect(True)
@@ -1230,13 +1242,15 @@ class BigFishPet(tk.Toplevel):
                 menu.add_command(
                     label=ACTION_LABELS.get(name, name),
                     command=lambda n=name: self._schedule(
-                        20, lambda: self._play_action(n, force=True)))
+                        20, lambda: self._play_action(
+                            n, force=True, say_quote=True)))
                 shown = True
         for name in sorted(set(self.skin.actions) - set(ACTION_ORDER)):
             menu.add_command(
                 label=name,
                 command=lambda n=name: self._schedule(
-                    20, lambda: self._play_action(n, force=True)))
+                    20, lambda: self._play_action(
+                        n, force=True, say_quote=True)))
             shown = True
         if not shown:
             menu.add_command(label="当前皮肤没有动作帧", state="disabled")
@@ -1324,10 +1338,11 @@ class BigFishPet(tk.Toplevel):
 
     # ---- petdex 动作 ----
     def _play_action(self, name, *, repeat=1, loop=False, force=False,
-                     on_done=None):
+                     on_done=None, say_quote=False):
         """播放一段 petdex 动作；结束回 idle。返回是否真正启动。
 
         loop=True 时一直循环（拖动奔跑），需要调用方 _stop_action()。
+        say_quote=True 时动作开始时说一句专属台词；repeat/loop 只触发一次。
         """
         if self._closed:
             return False
@@ -1339,7 +1354,12 @@ class BigFishPet(tk.Toplevel):
         keys = self.skin.actions.get(name, ())
         keys = tuple(k for k in keys if k in self.skin.frames)
         if not keys:
-            return self._play_fallback(name, on_done=on_done)
+            started = self._play_fallback(name, on_done=on_done)
+            if started and say_quote:
+                text = self._pick_action_quote(name)
+                if text:
+                    self._say(text)
+            return started
 
         token = self._begin("action")
         self._active_action = name
@@ -1371,6 +1391,10 @@ class BigFishPet(tk.Toplevel):
             self._schedule(step_ms, step)
 
         step()
+        if say_quote:
+            text = self._pick_action_quote(name)
+            if text:
+                self._say(text)
         return True
 
     def _play_fallback(self, name, on_done=None):
@@ -1516,6 +1540,18 @@ class BigFishPet(tk.Toplevel):
         self._last_quote = random.choice(pool)
         return self._last_quote
 
+    def _pick_action_quote(self, name):
+        """为动作挑一句专属台词；未配置的动作返回 None。"""
+        pool = ACTION_QUOTES.get(name) or ()
+        if not pool:
+            return None
+        last = self._last_action_quotes.get(name)
+        if last and len(pool) > 1:
+            pool = tuple(q for q in pool if q != last) or pool
+        text = random.choice(pool)
+        self._last_action_quotes[name] = text
+        return text
+
     # ---- 互动 ----
     def _interact(self):
         if not self.skin.actions:
@@ -1530,7 +1566,7 @@ class BigFishPet(tk.Toplevel):
         elif action == "jump":
             self._jump()
         elif action in ("waving", "jumping"):
-            self._play_action(action, force=True)
+            self._play_action(action, force=True, say_quote=True)
         else:
             self._emit_fx()
 
@@ -1567,7 +1603,7 @@ class BigFishPet(tk.Toplevel):
             # 按目标时长折算完整循环轮数，动作连续播放一段后自然回待机
             cycle_ms = self._action_cycle_ms(name)
             repeat = max(1, round(random.randint(*AMBIENT_ACTION_MS) / cycle_ms))
-            self._play_action(name, repeat=repeat)
+            self._play_action(name, repeat=repeat, say_quote=True)
 
     def _on_state_changed(self, old, new):
         """工作状态切换时只播一次动作；不做持续状态动画。"""
@@ -1575,7 +1611,7 @@ class BigFishPet(tk.Toplevel):
             return
         for name in STATE_ENTER_ACTION.get(new, ()):
             if self.skin.actions.get(name):
-                self._play_action(name)
+                self._play_action(name, say_quote=True)
                 return
 
     def _react_to_reminder(self, text):
