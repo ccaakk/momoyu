@@ -1,0 +1,2827 @@
+# -*- coding: utf-8 -*-
+"""WorkTimer —— 上班计时赚钱悬浮小工具
+
+实时显示：今日已工作时长、已赚金额、距下班时间。
+支持月薪/时薪折算、扣除午休、节假日 API 自动判断工作日。
+配置保存在 exe（或脚本）同目录的 worktimer_config.json。
+"""
+
+import calendar
+import io
+import json
+import os
+import queue
+import random
+import sys
+import threading
+import tkinter as tk
+import urllib.request
+import webbrowser
+from concurrent.futures import ThreadPoolExecutor
+from datetime import date, datetime, timedelta
+from tkinter import messagebox, ttk
+
+try:                      # 桌宠库依赖 Pillow；缺失时主程序仍可正常使用
+    import petdex
+except Exception:         # noqa: BLE001 - 任何导入失败都降级为“库不可用”
+    petdex = None
+
+
+def rr_points(x1, y1, x2, y2, r):
+    """圆角矩形多边形的点集（配合 create_polygon(smooth=True) 使用）。"""
+    return [x1 + r, y1, x2 - r, y1, x2, y1, x2, y1 + r,
+            x2, y2 - r, x2, y2, x2 - r, y2, x1 + r, y2,
+            x1, y2, x1, y2 - r, x1, y1 + r, x1, y1]
+
+# ---------------------------------------------------------------- 基础工具
+
+def app_dir():
+    """exe 模式取 exe 所在目录，脚本模式取脚本所在目录。"""
+    if getattr(sys, "frozen", False):
+        return os.path.dirname(os.path.abspath(sys.executable))
+    return os.path.dirname(os.path.abspath(__file__))
+
+
+MOYU_SITE_TITLE = "摸鱼导航"   # moyu.games 页面标题的识别子串
+
+
+def foreground_title() -> str | None:
+    """当前前台窗口标题；非 Windows / 失败返回 None。"""
+    try:
+        import ctypes
+        user32 = ctypes.windll.user32
+        hwnd = user32.GetForegroundWindow()
+        if not hwnd:
+            return None
+        buf = ctypes.create_unicode_buffer(user32.GetWindowTextLengthW(hwnd) + 1)
+        user32.GetWindowTextW(hwnd, buf, buf._length_)
+        return buf.value
+    except Exception:
+        return None
+
+
+CONFIG_PATH = (os.environ.get("WORKTIMER_CONFIG_PATH")
+               or os.path.join(app_dir(), "worktimer_config.json"))
+
+DEFAULT_CONFIG = {
+    "pay_mode": "monthly",        # monthly=月薪折算 / hourly=时薪
+    "monthly_salary": 10000.0,
+    "hourly_salary": 57.47,
+    "work_start": "09:00",
+    "work_end": "18:00",
+    "lunch_start": "12:00",
+    "lunch_end": "13:00",
+    "weekend_mode": "double",     # double=双休 / single=单休
+    "rest_day": "sun",            # 单休时的休息日: sun=周日休 / sat=周六休
+    "payday": 15,                 # 每月发薪日（1~31，小月自动取月末）
+    "use_holiday_api": True,
+    "win_x": None,                # 悬浮窗位置，None=默认屏幕位置
+    "win_y": None,
+    "holiday_cache": {},          # {"2026-11-11": true/false}，API 结果按日期缓存
+    # 提成记录（按笔存储、按日期归属月份）：
+    # [{"date": "2026-11-12", "amount": 500.0, "note": "某单"}]
+    "commissions": [],
+    "pet_skin": "",               # 选中的桌宠目录名；空 = 内置 assets/girl
+    # 健康提醒（仅工作时段生效；下次提醒时间等运行时状态不入库）
+    "reminder_enabled": True,
+    "reminder_interval_min": 60,  # 分钟，5~240
+}
+
+# 健康提醒文案：每次随机挑一条
+REMINDER_TIPS = (
+    "起来走动一下，去趟洗手间吧～",
+    "该喝水啦，接杯温水，别等渴了才喝。",
+    "站起来伸个懒腰，活动一下肩颈。",
+    "看屏幕太久了，望望远处，让眼睛休息 20 秒。",
+    "转转脖子、耸耸肩，放松一下肩颈。",
+    "坐久了腰会抗议，起身走两分钟吧。",
+    "深呼吸几次，给大脑补点氧。",
+    "吃点水果或坚果，补充点能量。",
+    "手腕转转、手指张合，预防鼠标手。",
+    "看看窗外的远处，顺便多眨几下眼。",
+)
+REMINDER_SNOOZE_MIN = 5
+
+
+def _clean_commissions(raw):
+    """过滤非法提成记录：date 可解析、amount > 0；结果按日期升序。"""
+    out = []
+    for rec in raw:
+        if not isinstance(rec, dict):
+            continue
+        try:
+            datetime.strptime(str(rec.get("date", "")), "%Y-%m-%d")
+            amount = float(rec.get("amount"))
+        except (ValueError, TypeError):
+            continue
+        if amount <= 0:
+            continue
+        out.append({"date": str(rec["date"]), "amount": amount,
+                    "note": str(rec.get("note", ""))})
+    out.sort(key=lambda r: r["date"])
+    return out
+
+
+def load_config():
+    cfg = dict(DEFAULT_CONFIG)
+    cfg["commissions"] = []   # 不共享 DEFAULT_CONFIG 里的可变默认值
+    try:
+        with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            cfg.update({k: v for k, v in data.items()
+                        if k not in ("holiday_cache", "commissions")})
+            cache = data.get("holiday_cache")
+            if isinstance(cache, dict):
+                cfg["holiday_cache"] = cache
+            raw_bonus = data.get("commissions")
+            if isinstance(raw_bonus, list):
+                cfg["commissions"] = _clean_commissions(raw_bonus)
+    except (OSError, ValueError):
+        pass
+    # 容忍旧配置/手改配置里的非法提醒参数
+    cfg["reminder_enabled"] = bool(cfg.get("reminder_enabled", True))
+    try:
+        interval = int(cfg.get("reminder_interval_min", 60))
+    except (TypeError, ValueError):
+        interval = 60
+    cfg["reminder_interval_min"] = max(5, min(240, interval))
+    return cfg
+
+
+def save_config(cfg) -> bool:
+    tmp = CONFIG_PATH + ".tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, CONFIG_PATH)
+        return True
+    except OSError:
+        return False
+
+
+def parse_hhmm(text, fallback_min):
+    """'09:30' -> 570 分钟；解析失败返回 fallback。"""
+    try:
+        h, m = text.strip().split(":")
+        h, m = int(h), int(m)
+        if 0 <= h < 24 and 0 <= m < 60:
+            return h * 60 + m
+    except (ValueError, AttributeError):
+        pass
+    return fallback_min
+
+
+# ---------------------------------------------------------------- 工作日判断
+
+def days_per_month(weekend_mode):
+    """月计薪天数：双休 21.75 / 单休 26.08。"""
+    rest_per_week = 1 if weekend_mode == "single" else 2
+    return (365 - 52 * rest_per_week) / 12
+
+
+def next_payday(today, payday):
+    """返回 (下次发薪日 date, 距今天数)；今天就是发薪日时返回 (today, 0)。"""
+    payday = max(1, min(31, int(payday)))
+    y, m = today.year, today.month
+    day = min(payday, calendar.monthrange(y, m)[1])
+    d = date(y, m, day)
+    if d < today:  # 本月已过，取下一月（跨年）
+        y, m = (y + 1, 1) if m == 12 else (y, m + 1)
+        d = date(y, m, min(payday, calendar.monthrange(y, m)[1]))
+    return d, (d - today).days
+
+
+class WorkDayChecker:
+    """优先节假日 API，失败回退周末判断；API 原始结果按日期缓存。"""
+
+    API_URL = "https://timor.tech/api/holiday/info/{}"
+
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self._lock = threading.Lock()
+        self._pending = set()  # 正在后台查询的日期，避免每秒重复发请求
+
+    def _single_mode(self):
+        return self.cfg.get("weekend_mode") == "single"
+
+    def _rest_weekday(self):
+        """单休时的休息日：sat=周六(5) / sun=周日(6)。"""
+        return 5 if self.cfg.get("rest_day") == "sat" else 6
+
+    def _weekend_fallback(self, day):
+        """无 API 数据时的兜底：双休周六日休，单休仅休息配置的那一天。"""
+        if self._single_mode():
+            return day.weekday() != self._rest_weekday()
+        return day.weekday() < 5
+
+    @staticmethod
+    def _decide(day, api_type, single, rest_weekday=6):
+        """结合休息制度解读 API type。无法判断时返回 None。
+        type: 0=工作日, 1=周末, 2=节假日, 3=调休补班"""
+        if api_type == 2:
+            return False  # 法定节假日，单休双休都休息
+        if api_type in (0, 3):
+            return True
+        if api_type == 1:
+            # API 判为周末：单休时除配置的休息日外另一个周末日算上班
+            return bool(single and day.weekday() != rest_weekday)
+        return None
+
+    def is_workday(self, day):
+        """同步快速判断：命中缓存直接返回，否则先按周末兜底并异步拉 API。"""
+        key = day.isoformat()
+        single = self._single_mode()
+        rest_wd = self._rest_weekday()
+        with self._lock:
+            cached = self.cfg.get("holiday_cache", {}).get(key)
+        if isinstance(cached, bool):
+            return cached  # 兼容旧版缓存（直接存布尔）
+        if cached is not None:
+            result = self._decide(day, cached, single, rest_wd)
+            if result is not None:
+                return result
+        elif self.cfg.get("use_holiday_api"):
+            with self._lock:
+                if key not in self._pending:
+                    self._pending.add(key)
+                    threading.Thread(target=self._fetch, args=(day, key), daemon=True).start()
+        return self._weekend_fallback(day)
+
+    def _fetch(self, day, key):
+        try:
+            req = urllib.request.Request(
+                self.API_URL.format(key),
+                headers={"User-Agent": "WorkTimer/1.0"},
+            )
+            with urllib.request.urlopen(req, timeout=3) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            t = data.get("type", {}).get("type")
+            if t is None:
+                return
+            with self._lock:
+                self.cfg.setdefault("holiday_cache", {})[key] = int(t)
+                # 缓存最多留 400 条，避免无限膨胀
+                if len(self.cfg["holiday_cache"]) > 400:
+                    for k in sorted(self.cfg["holiday_cache"])[:-400]:
+                        self.cfg["holiday_cache"].pop(k, None)
+                save_config(self.cfg)
+        except (OSError, ValueError):
+            pass  # 网络失败：保持周末兜底结果，当天不再重试
+        finally:
+            with self._lock:
+                self._pending.discard(key)
+
+
+# ---------------------------------------------------------------- 计薪逻辑
+
+class PayCalculator:
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.reload()
+
+    def reload(self):
+        c = self.cfg
+        self.start = parse_hhmm(c["work_start"], 9 * 60)
+        self.end = parse_hhmm(c["work_end"], 18 * 60)
+        self.l1 = parse_hhmm(c["lunch_start"], 12 * 60)
+        self.l2 = parse_hhmm(c["lunch_end"], 13 * 60)
+        if self.end <= self.start:
+            self.end = self.start + 8 * 60
+        if self.l2 <= self.l1:
+            self.l1 = self.l2 = -1  # 午休无效 -> 全程计薪
+        # 每秒收益：月薪按实际每日工作时长折算，不写死 8 小时；
+        # 配置异常导致净工作时长 <= 0 时回退标准 8 小时
+        daily_hours = self.day_work_minutes() / 60
+        if daily_hours <= 0:
+            daily_hours = 8.0
+        # 每秒收益：月薪按实际每日工作时长 + 休息制度折算
+        if c["pay_mode"] == "hourly":
+            rate_hour = max(float(c["hourly_salary"] or 0), 0)
+        else:
+            monthly = max(float(c["monthly_salary"] or 0), 0)
+            rate_hour = monthly / days_per_month(c.get("weekend_mode")) / daily_hours
+        self.rate_per_second = rate_hour / 3600
+
+    @staticmethod
+    def _overlap_minutes(a, b, l1, l2):
+        """[a,b) 与午休 [l1,l2) 的重叠分钟数。"""
+        if l1 < 0:
+            return 0
+        return max(0, min(b, l2) - max(a, l1))
+
+    def day_work_minutes(self):
+        """全天净工作分钟数。"""
+        return (self.end - self.start) - self._overlap_minutes(self.start, self.end, self.l1, self.l2)
+
+    def daily_pay(self):
+        """一个完整工作日的收入。"""
+        return self.day_work_minutes() * 60 * self.rate_per_second
+
+    def worked_minutes(self, now_min):
+        """截至 now_min 已累计的净工作分钟数。"""
+        if now_min <= self.start:
+            return 0
+        b = min(now_min, self.end)
+        return (b - self.start) - self._overlap_minutes(self.start, b, self.l1, self.l2)
+
+    def remaining_minutes(self, now_min):
+        """距下班分钟数；午休期间倒计时冻结。"""
+        if now_min <= self.start:
+            return self.day_work_minutes()
+        if self.l1 >= 0 and self.l1 <= now_min < self.l2:
+            now_min = self.l2
+        return max(0, self.end - now_min)
+
+    def state(self, now_min, workday):
+        """返回 (状态, 是否计薪中)。"""
+        if not workday:
+            return "rest", False
+        if now_min < self.start:
+            return "before", False
+        if self.l1 >= 0 and self.l1 <= now_min < self.l2:
+            return "lunch", False
+        if now_min >= self.end:
+            return "after", False
+        return "working", True
+
+
+def fmt_hms(total_seconds):
+    total_seconds = max(0, int(total_seconds))
+    h, rest = divmod(total_seconds, 3600)
+    m, s = divmod(rest, 60)
+    return f"{h}小时{m:02d}分{s:02d}秒"
+
+
+def fmt_hm(total_seconds):
+    total_seconds = max(0, int(total_seconds))
+    h, rest = divmod(total_seconds, 3600)
+    m = rest // 60
+    if h:
+        return f"{h}小时{m:02d}分"
+    return f"{m}分钟"
+
+
+# ---------------------------------------------------------------- 悬浮主窗
+
+MAGIC = "#010203"     # 透明魔法色（root 透明区）
+CARD = "#191e26"      # 卡片底色
+BORDER = "#2c3442"    # 卡片描边
+TROUGH = "#252b35"    # 进度条槽
+BG = "#20242c"        # 设置窗口底色
+FG = "#e8eaed"
+ACCENT = "#4fc3f7"
+GREEN = "#6ee7a0"
+ORANGE = "#ffb74d"
+PURPLE = "#b39ddb"
+BLUE = "#64b5f6"
+GRAY = "#8b93a1"
+
+ALPHA_NORMAL = 0.88
+ALPHA_HOVER = 1.0
+ALPHA_HIDDEN = 0.08
+
+WT, HT = 340, 258     # 悬浮窗尺寸
+
+
+class FloatingWindow:
+    def __init__(self, root):
+        self.root = root
+        self.cfg = load_config()
+        self.checker = WorkDayChecker(self.cfg)
+        self.calc = PayCalculator(self.cfg)
+        self.hidden = False
+        self._drag_from = None
+        self._month_cache_date = None   # 本月已过工作日数的缓存日期
+        self._month_past_days = 0       # 本月 1 号 ~ 昨天的工作日数
+        self.slack_active = False       # 是否摸鱼中
+        self.moyu_active = False        # 正在看摸鱼网站（前台窗口监测）
+        self.pet = None                 # 大肥鱼桌宠
+        self._icon_kind = None          # 当前状态图标类型（避免每秒重画）
+        self._icon_photo = None         # 状态栏迷你图标（必须持有引用）
+        self._last_state = "working"    # 最近一次状态，用于挑选摸鱼语录
+        self.pet_skin = None            # 当前桌宠皮肤（图片女孩或鱼兜底）
+        self._skin_warned = False       # 素材缺失提示只弹一次
+
+        # 健康提醒（运行时状态，不写入配置）
+        self._reminder_dialog = None     # 当前提醒弹窗，保证同时只有一个
+        self._reminder_next = None       # 下次触发的 datetime
+        self._reminder_last_state = None # 上一 tick 的工作状态
+        self._reminder_last_tip = None   # 避免连续重复文案
+
+        self._build_window()
+        self._build_menu()
+        self._tick()
+        if sys.platform == "win32":
+            self._moyu_watch()
+
+    # ---- 窗口 ----
+    def _build_window(self):
+        r = self.root
+        r.title("WorkTimer")
+        r.overrideredirect(True)
+        r.attributes("-topmost", True)
+        r.attributes("-alpha", ALPHA_NORMAL)
+        r.configure(bg=MAGIC)  # 魔法色区域透明，露出卡片圆角
+        r.attributes("-transparentcolor", MAGIC)
+        r.geometry(f"{WT}x{HT}")
+
+        x, y = self.cfg.get("win_x"), self.cfg.get("win_y")
+        sw, sh = r.winfo_screenwidth(), r.winfo_screenheight()
+        if x is None:
+            x = sw - 360
+        if y is None:
+            y = 80
+        r.geometry(f"+{max(0, min(int(x), sw - WT + 10))}+{max(0, min(int(y), sh - HT + 10))}")
+
+        self.cv = tk.Canvas(r, width=WT, height=HT, bg=MAGIC,
+                            highlightthickness=0, bd=0)
+        self.cv.pack(fill="both", expand=True)
+
+        # 卡片底 + 圆角描边
+        self._round_rect(1, 1, WT - 1, HT - 1, 14, fill=CARD, outline=BORDER)
+
+        # 顶行：日期（左）  状态图标+状态（右）；图标由 _set_icon 按状态动态绘制
+        self.it_date = self.cv.create_text(18, 24, anchor="w", text="",
+                                           font=("Microsoft YaHei UI", 9), fill=GRAY)
+        self.it_state = self.cv.create_text(WT - 88, 24, anchor="e", text="",
+                                            font=("Microsoft YaHei UI", 9, "bold"), fill=GREEN)
+
+        # 金额区
+        self.it_earn_lbl = self.cv.create_text(18, 50, anchor="w", text="今日已赚",
+                                               font=("Microsoft YaHei UI", 8), fill=GRAY)
+        self.it_earn = self.cv.create_text(18, 80, anchor="w", text="",
+                                           font=("Microsoft YaHei UI", 22, "bold"), fill=GREEN)
+
+        # 两列统计（第一行：时间）
+        self.it_l1_lbl = self.cv.create_text(18, 118, anchor="w", text="已工作",
+                                             font=("Microsoft YaHei UI", 8), fill=GRAY)
+        self.it_l1_val = self.cv.create_text(18, 136, anchor="w", text="",
+                                             font=("Microsoft YaHei UI", 11), fill=FG)
+        self.it_l2_lbl = self.cv.create_text(178, 118, anchor="w", text="距下班",
+                                             font=("Microsoft YaHei UI", 8), fill=GRAY)
+        self.it_l2_val = self.cv.create_text(178, 136, anchor="w", text="",
+                                             font=("Microsoft YaHei UI", 11), fill=FG)
+
+        # 分割线 + 两列统计（第二行：发薪/月累计）
+        self.it_sep = self.cv.create_line(18, 154, WT - 18, 154, fill=TROUGH)
+        self.it_l3_lbl = self.cv.create_text(18, 174, anchor="w", text="距发薪日",
+                                             font=("Microsoft YaHei UI", 8), fill=GRAY)
+        self.it_l3_val = self.cv.create_text(18, 192, anchor="w", text="",
+                                             font=("Microsoft YaHei UI", 11), fill=ACCENT)
+        self.it_l4_lbl = self.cv.create_text(178, 174, anchor="w", text="本月累计",
+                                             font=("Microsoft YaHei UI", 8), fill=GRAY)
+        self.it_l4_val = self.cv.create_text(178, 192, anchor="w", text="",
+                                             font=("Microsoft YaHei UI", 11), fill=GREEN)
+
+        # 圆角进度条
+        self._bar_x1, self._bar_y1, self._bar_h = 18, 220, 7
+        self.it_trough = self._round_rect(18, 220, WT - 18, 227, 3, fill=TROUGH, outline="")
+        self.it_bar = self._round_rect(18, 220, 20, 227, 3, fill=ACCENT, outline="")
+        self.it_pct = self.cv.create_text(18, 241, anchor="w", text="",
+                                          font=("Microsoft YaHei UI", 8), fill=GRAY)
+
+        # 桌宠按钮（右上，圆角胶囊）：开/关桌宠
+        self.pet_btn_bg = self._round_rect(WT - 78, 14, WT - 18, 34, 10,
+                                           fill="#28313d", outline="", tags="pet_btn")
+        self.pet_btn_txt = self.cv.create_text(WT - 48, 24, text="桌宠", tags="pet_btn",
+                                               font=("Microsoft YaHei UI", 8, "bold"), fill=ACCENT)
+        self.cv.tag_bind("pet_btn", "<Button-1>", lambda e: self.toggle_pet())
+        self.cv.tag_bind("pet_btn", "<Enter>", lambda e: self._update_pet_btn(hover=True))
+        self.cv.tag_bind("pet_btn", "<Leave>", lambda e: self._update_pet_btn())
+
+        # 摸鱼按钮（右下，圆角胶囊）：跳转摸鱼网站
+        self.it_btn_bg = self._round_rect(WT - 74, 231, WT - 18, 251, 10,
+                                          fill="#28313d", outline="", tags="moyu_btn")
+        self.it_btn_txt = self.cv.create_text(WT - 46, 241, text="摸鱼", tags="moyu_btn",
+                                              font=("Microsoft YaHei UI", 8, "bold"), fill=ACCENT)
+        self.cv.tag_bind("moyu_btn", "<Button-1>",
+                         lambda e: webbrowser.open("https://moyu.games/"))
+        self.cv.tag_bind("moyu_btn", "<Enter>", lambda e: self._update_moyu_btn(hover=True))
+        self.cv.tag_bind("moyu_btn", "<Leave>", lambda e: self._update_moyu_btn())
+
+        # 交互：拖动 / 双击隐身 / 右键菜单 / 悬停提亮
+        self.cv.bind("<Button-1>", self._press)
+        self.cv.bind("<B1-Motion>", self._move)
+        self.cv.bind("<ButtonRelease-1>", self._release)
+        self.cv.bind("<Double-Button-1>", lambda e: self._toggle_hide())
+        self.cv.bind("<Button-3>", self._popup_menu)
+        self.cv.bind("<Enter>", lambda e: not self.hidden and r.attributes("-alpha", ALPHA_HOVER))
+        self.cv.bind("<Leave>", lambda e: not self.hidden and r.attributes("-alpha", ALPHA_NORMAL))
+
+    def _round_rect(self, x1, y1, x2, y2, r, **kw):
+        """用平滑多边形画圆角矩形（卡片/进度条共用）。"""
+        return self.cv.create_polygon(self._rr_pts(x1, y1, x2, y2, r), smooth=True, **kw)
+
+    @staticmethod
+    def _rr_pts(x1, y1, x2, y2, r):
+        return rr_points(x1, y1, x2, y2, r)
+
+    # ---- 状态图标 / 摸鱼按钮 ----
+    def _set_icon(self, kind, color):
+        """按状态重画小图标（仅状态变化时重画，避免闪烁）。"""
+        if self._icon_kind == kind:
+            return
+        self._icon_kind = kind
+        cv, t = self.cv, "status_icon"
+        cv.delete(t)
+        self._icon_photo = None
+        cx, cy = WT - 135, 24
+        if kind == "before":      # 时钟
+            cv.create_oval(cx - 7, cy - 7, cx + 7, cy + 7, outline=color, width=2, tags=t)
+            cv.create_line(cx, cy, cx, cy - 4, fill=color, width=2, tags=t)
+            cv.create_line(cx, cy, cx + 3, cy + 1, fill=color, width=2, tags=t)
+        elif kind == "working":   # 砖墙
+            cv.create_rectangle(cx - 7, cy - 7, cx - 1, cy - 1, fill=color, outline=CARD, tags=t)
+            cv.create_rectangle(cx + 1, cy - 7, cx + 7, cy - 1, fill=color, outline=CARD, tags=t)
+            cv.create_rectangle(cx - 7, cy + 1, cx + 2, cy + 7, fill=color, outline=CARD, tags=t)
+            cv.create_rectangle(cx + 4, cy + 1, cx + 7, cy + 7, fill=color, outline=CARD, tags=t)
+        elif kind == "slack":     # 迷你桌宠头像（失败时回退 Canvas 小鱼）
+            photo = self._pet_icon_photo(color)
+            if photo is not None:
+                cv.create_image(cx, cy, image=photo, tags=t)
+            else:
+                cv.create_oval(cx - 7, cy - 3, cx + 3, cy + 5, fill=color, outline="", tags=t)
+                cv.create_polygon(cx + 3, cy + 1, cx + 9, cy - 4, cx + 9, cy + 8,
+                                  fill=color, outline="", tags=t)
+                cv.create_oval(cx - 5, cy - 1, cx - 3, cy + 1, fill=CARD, outline="", tags=t)
+        elif kind == "lunch":     # zZ
+            cv.create_text(cx, cy, text="zZ", fill=color, tags=t,
+                           font=("Microsoft YaHei UI", 9, "bold"))
+        elif kind == "rest":      # 月牙
+            cv.create_oval(cx - 6, cy - 7, cx + 6, cy + 7, fill=color, outline="", tags=t)
+            cv.create_oval(cx - 1, cy - 9, cx + 11, cy + 5, fill=CARD, outline="", tags=t)
+        elif kind == "after":     # 啤酒杯
+            cv.create_rectangle(cx - 5, cy - 6, cx + 3, cy + 7, fill=color, outline="", tags=t)
+            cv.create_oval(cx + 2, cy - 2, cx + 8, cy + 4, outline=color, width=2, tags=t)
+            cv.create_oval(cx - 7, cy - 8, cx + 5, cy - 3, fill="#dfe9f5", outline="", tags=t)
+
+    def _selected_skin_dir(self):
+        """配置里选中的桌宠目录；空/失效时返回 None（走内置 girl 逻辑）。"""
+        try:
+            from pet_skin import resolve_skin_dir
+            return resolve_skin_dir(self.cfg.get("pet_skin"))
+        except Exception:
+            return None
+
+    def _upgrade_skin_if_needed(self, path):
+        """旧 petdex 皮肤用本地 source 精灵图补全动作；失败保持原样。"""
+        if not path:
+            return
+        try:
+            from petdex import upgrade_installed
+            if upgrade_installed(path):
+                self._icon_kind = None   # 强制状态栏图标重画
+        except Exception:
+            pass
+
+    def _pet_icon_photo(self, color):
+        """20px 桌宠图标：优先皮肤头部裁剪，失败回退迷你鲸鱼。"""
+        try:
+            from PIL import ImageTk
+            from pet_skin import load_or_fallback, render_mini_icon
+            skin = self.pet_skin or load_or_fallback(self._selected_skin_dir())
+            self.pet_skin = skin
+            img = render_mini_icon(skin, 20, bg=CARD)
+            if img is None:
+                return self._mini_whale_photo(color)
+            self._icon_photo = ImageTk.PhotoImage(img, master=self.root)
+            return self._icon_photo
+        except Exception:
+            return self._mini_whale_photo(color)
+
+    def _mini_whale_photo(self, color):
+        """20px 迷你鲸鱼图标；Pillow 不可用时返回 None。"""
+        try:
+            from PIL import ImageTk
+            from fish_art import render_mini_whale
+            img = render_mini_whale(20, color=color, bg=CARD)
+            self._icon_photo = ImageTk.PhotoImage(img, master=self.root)
+            return self._icon_photo
+        except Exception:
+            self._icon_photo = None
+            return None
+
+    def _update_pet_btn(self, hover=False):
+        if self.slack_active:
+            bg = "#7fd4fa" if hover else ACCENT
+            fg = "#10202b"
+        else:
+            bg = "#33414f" if hover else "#28313d"
+            fg = ACCENT
+        self.cv.itemconfig(self.pet_btn_bg, fill=bg)
+        self.cv.itemconfig(self.pet_btn_txt, fill=fg)
+
+    def _update_moyu_btn(self, hover=False):
+        bg = "#33414f" if hover else "#28313d"
+        self.cv.itemconfig(self.it_btn_bg, fill=bg)
+
+    def toggle_pet(self):
+        """桌宠按钮：开/关桌宠（当前选中皮肤，素材缺失时回退大肥鱼）。"""
+        if self.pet is not None:
+            self.pet._exit()  # 关闭并触发 _on_pet_exit 恢复状态
+            return
+        try:
+            from pet_skin import load_or_fallback
+            path = self._selected_skin_dir()
+            self._upgrade_skin_if_needed(path)
+            skin = load_or_fallback(path)
+            self.pet_skin = skin
+            self.pet = BigFishPet(self, skin=skin)
+        except Exception as exc:
+            self.pet = None
+            self.slack_active = False
+            try:
+                self._update_pet_btn()
+                self._refresh()
+            except tk.TclError:
+                pass
+            messagebox.showerror(
+                "WorkTimer",
+                "桌宠需要 Pillow 才能渲染。\n"
+                "请运行：py -3.11 -m pip install -r requirements.txt\n"
+                f"详情：{exc}",
+                parent=self.root,
+            )
+            return
+        self.slack_active = True
+        self._update_pet_btn()
+        self._refresh()
+        if skin.degraded and not self._skin_warned:
+            self._skin_warned = True
+            reason = skin.warning or "未找到 assets/girl 素材"
+            self.root.after(150, lambda: messagebox.showwarning(
+                "WorkTimer",
+                "未找到可用的桌宠素材，已临时使用大肥鱼。\n"
+                f"原因：{reason}\n"
+                "把图片放到程序目录 assets/girl/ 后重新打开桌宠即可切换。",
+                parent=self.root,
+            ))
+
+    def apply_skin(self, name):
+        """切换到指定桌宠目录并立即打开；校验失败保留原皮肤。"""
+        from pet_skin import find_skin_dir, load_skin, resolve_skin_dir
+        path = resolve_skin_dir(name) if name else find_skin_dir()
+        if not path:
+            messagebox.showwarning(
+                "WorkTimer", f"未找到桌宠素材：{name or 'assets/girl'}",
+                parent=self.root)
+            return False
+        self._upgrade_skin_if_needed(path)
+        try:
+            skin = load_skin(path)
+        except Exception as exc:
+            messagebox.showwarning(
+                "WorkTimer", f"桌宠素材无法使用：\n{exc}", parent=self.root)
+            return False
+        if self.pet is not None:
+            self.pet._exit()          # 先关旧桌宠，避免 Windows 文件锁
+        self.cfg["pet_skin"] = name or ""
+        saved = save_config(self.cfg)
+        self.pet_skin = skin
+        self._icon_kind = None        # 强制状态栏图标重画
+        self._icon_photo = None
+        self.toggle_pet()             # 立即使用
+        if not saved:
+            messagebox.showwarning(
+                "WorkTimer", "配置写入失败，本次切换仅在本次运行有效。",
+                parent=self.root)
+        return True
+
+    def quote_group(self):
+        """按当前工作状态挑选语录分组；未知状态回退到 working。"""
+        return self._last_state if self._last_state in ("lunch", "after", "rest") else "working"
+
+    def _month_commissions(self, month):
+        """某月（YYYY-MM）提成合计。"""
+        return sum(r["amount"] for r in self.cfg.get("commissions", ())
+                   if r["date"].startswith(month))
+
+    def _on_pet_exit(self):
+        """桌宠关闭后的回调：恢复状态。"""
+        self.pet = None
+        self.slack_active = False
+        try:
+            self._update_pet_btn()
+            self._refresh()
+        except tk.TclError:
+            pass
+
+    def _build_menu(self):
+        self.menu = tk.Menu(self.root, tearoff=0)
+        self.menu.add_command(label="记一笔提成…", command=lambda: BonusDialog(self))
+        self.menu.add_command(label="桌宠库…", command=self._open_petdex)
+        self.menu.add_command(label="设置", command=self._open_settings)
+        self.menu.add_command(label="隐藏 / 显示（也可双击）", command=self._toggle_hide)
+        self.menu.add_separator()
+        self.menu.add_command(label="退出", command=self._quit)
+
+    # ---- 拖动 ----
+    def _press(self, e):
+        self._drag_from = (e.x_root - self.root.winfo_x(), e.y_root - self.root.winfo_y())
+
+    def _move(self, e):
+        if self._drag_from:
+            self.root.geometry(f"+{e.x_root - self._drag_from[0]}+{e.y_root - self._drag_from[1]}")
+
+    def _release(self, e):
+        if self._drag_from:
+            self.cfg["win_x"], self.cfg["win_y"] = self.root.winfo_x(), self.root.winfo_y()
+            save_config(self.cfg)
+            self._drag_from = None
+
+    def _toggle_hide(self):
+        self.hidden = not self.hidden
+        self.root.attributes("-alpha", ALPHA_HIDDEN if self.hidden else ALPHA_NORMAL)
+
+    def _popup_menu(self, e):
+        try:
+            self.menu.tk_popup(e.x_root, e.y_root)
+        finally:
+            self.menu.grab_release()
+
+    def _quit(self):
+        self.cfg["win_x"], self.cfg["win_y"] = self.root.winfo_x(), self.root.winfo_y()
+        save_config(self.cfg)
+        if self.pet is not None:
+            try:
+                self.pet.destroy()
+            except tk.TclError:
+                pass
+            self.pet = None
+        self._close_reminder_dialog()
+        self.root.destroy()
+
+    # ---- 每秒刷新 ----
+    def _tick(self):
+        try:
+            self._refresh()
+        except Exception:
+            pass  # 界面刷新失败不影响下一次循环
+        self.root.after(1000, self._tick)
+
+    # ---- 健康提醒 ----
+    def _reminder_interval(self):
+        try:
+            return max(5, min(240, int(self.cfg.get("reminder_interval_min", 60))))
+        except (TypeError, ValueError):
+            return 60
+
+    def _modal_active(self):
+        """设置/提成/菜单/消息框等持有 grab 时返回 True。"""
+        try:
+            return self.root.grab_current() is not None
+        except tk.TclError:
+            return True
+
+    def _maybe_remind(self, now, state):
+        """每秒由 _refresh 调用：只在工作状态累计，休息状态清零。"""
+        if self._reminder_dialog is not None:
+            return
+        if not self.cfg.get("reminder_enabled", True):
+            self._reminder_next = None
+            self._reminder_last_state = state
+            return
+        if state != "working":
+            # 未上班/午休/下班/休息日：不累计，回到上班后重新计时
+            self._reminder_next = None
+            self._reminder_last_state = state
+            return
+        if self._reminder_last_state != "working" or self._reminder_next is None:
+            # 刚进入工作状态：从零开始计满一个间隔
+            self._reminder_next = now + timedelta(minutes=self._reminder_interval())
+            self._reminder_last_state = state
+            return
+        self._reminder_last_state = state
+        if now < self._reminder_next:
+            return
+        if self.hidden or self._modal_active():
+            # 隐身或被其他弹窗抢焦点时延后重试，不丢弃本次提醒
+            self._reminder_next = now + timedelta(seconds=10)
+            return
+        self._fire_reminder(now)
+
+    def _fire_reminder(self, now):
+        pool = [t for t in REMINDER_TIPS if t != self._reminder_last_tip]
+        tip = random.choice(pool or list(REMINDER_TIPS))
+        self._reminder_last_tip = tip
+        self._reminder_next = None
+
+        pet = self.pet
+        if pet is not None and not getattr(pet, "_closed", True):
+            try:
+                pet._react_to_reminder(tip)   # 说一句 + 动作反馈
+            except tk.TclError:
+                pass
+
+        try:
+            self._reminder_dialog = ReminderDialog(self, tip, self._on_reminder_done)
+        except Exception:
+            # 弹窗创建失败也不能中断主循环，按完整间隔重排
+            self._reminder_dialog = None
+            self._reminder_next = now + timedelta(minutes=self._reminder_interval())
+
+    def _on_reminder_done(self, action):
+        self._reminder_dialog = None
+        now = datetime.now()
+        if action == "snooze":
+            self._reminder_next = now + timedelta(minutes=REMINDER_SNOOZE_MIN)
+        else:
+            self._reminder_next = now + timedelta(minutes=self._reminder_interval())
+        self._reminder_last_state = "working"
+
+    def _close_reminder_dialog(self):
+        """程序化关闭提醒弹窗（退出/停用提醒），不触发重新排期。"""
+        dlg, self._reminder_dialog = self._reminder_dialog, None
+        if dlg is None:
+            return
+        try:
+            dlg.grab_release()
+        except tk.TclError:
+            pass
+        try:
+            dlg.destroy()
+        except tk.TclError:
+            pass
+
+    def _moyu_watch(self):
+        """每 2s 检查前台窗口：盯着 moyu.games 才算摸鱼，切走自动恢复。
+
+        只维护 moyu_active 标志，显示由每秒一次的 _tick/_refresh 重绘。
+        """
+        active = bool(MOYU_SITE_TITLE in (foreground_title() or ""))
+        self.moyu_active = active
+        self.root.after(2000, self._moyu_watch)
+
+    def _refresh(self):
+        now = datetime.now()
+        today = now.date()
+        now_min = now.hour * 60 + now.minute + now.second / 60
+
+        workday = self.checker.is_workday(today)
+        prev_state = self._last_state
+        state, _ = self.calc.state(now_min, workday)
+        self._last_state = state
+        if state != prev_state and self.pet is not None \
+                and not getattr(self.pet, "_closed", True):
+            try:
+                self.pet._on_state_changed(prev_state, state)
+            except tk.TclError:
+                pass
+        self._maybe_remind(now, state)
+
+        # 距发薪日 + 本月累计（跨天时才重算已过工作日数）
+        if self._month_cache_date != today:
+            d = today.replace(day=1)
+            self._month_past_days = 0
+            while d < today:
+                if self.checker.is_workday(d):
+                    self._month_past_days += 1
+                d += timedelta(days=1)
+            self._month_cache_date = today
+        payday_date, payday_left = next_payday(today, self.cfg.get("payday", 15))
+        payday_txt = "今天发薪！" if payday_left == 0 else f"{payday_left} 天"
+
+        self.cv.itemconfig(self.it_date,
+                           text=f"{today.strftime('%Y-%m-%d')} 星期{'一二三四五六日'[today.weekday()]}")
+
+        month_base = (self._month_past_days * self.calc.daily_pay()
+                      + self._month_commissions(today.strftime("%Y-%m")))
+
+        def row2(today_earned=0.0):
+            return (("距发薪日", payday_txt),
+                    ("本月累计", f"¥{month_base + today_earned:,.2f}"))
+
+        self._update_pet_btn()
+
+        if state == "rest":
+            r3, r4 = row2()
+            self._render(state_text="休息日", state_fg=PURPLE, icon="rest",
+                         earn="今天休息", earn_fg=ORANGE, earn_size=18,
+                         l1_lbl="安排", l1_val="安心躺平",
+                         l2_lbl="事项", l2_val="别想班的事",
+                         pct=0, pct_text="节假日 / 周末，不上班",
+                         r3=r3, r4=r4)
+            return
+
+        earned = self.calc.worked_minutes(now_min) * 60 * self.calc.rate_per_second
+        worked_s = self.calc.worked_minutes(now_min) * 60
+        remain_s = self.calc.remaining_minutes(now_min) * 60
+        pct = self.calc.worked_minutes(now_min) / max(self.calc.day_work_minutes(), 1) * 100
+        end_txt = f"{self.calc.end // 60:02d}:{self.calc.end % 60:02d}"
+
+        if state == "before":
+            to_start = (self.calc.start - now_min) * 60
+            expect = self.calc.daily_pay()
+            start_txt = f"{self.calc.start // 60:02d}:{self.calc.start % 60:02d}"
+            r3, r4 = row2()
+            self._render(state_text="未上班", state_fg=GRAY, icon="before",
+                         earn="还没上班", earn_fg=GRAY, earn_size=18,
+                         l1_lbl="距上班", l1_val=fmt_hm(to_start),
+                         l2_lbl="今日预计", l2_val=f"¥{expect:,.2f}",
+                         pct=0, pct_text=f"0% · {start_txt} 开始计薪",
+                         r3=r3, r4=r4)
+        elif state == "lunch":
+            r3, r4 = row2(earned)
+            self._render(state_text="午休中", state_fg=ORANGE, icon="lunch",
+                         earn=f"¥{earned:,.2f}", earn_fg=GREEN, earn_size=22,
+                         l1_lbl="已工作", l1_val=fmt_hms(worked_s),
+                         l2_lbl="距下班", l2_val=fmt_hm(remain_s),
+                         pct=pct, pct_text=f"{pct:.0f}% · 午休暂停计薪",
+                         r3=r3, r4=r4)
+        elif state == "after":
+            r3, r4 = row2(earned)
+            self._render(state_text="已下班", state_fg=BLUE, icon="after",
+                         earn=f"¥{earned:,.2f}", earn_fg=GREEN, earn_size=22,
+                         l1_lbl="今日工作", l1_val=fmt_hms(self.calc.day_work_minutes() * 60),
+                         l2_lbl="已入账", l2_val=f"¥{earned:,.2f}",
+                         pct=100, pct_text="100% · 今日收工，恭喜！",
+                         r3=r3, r4=r4)
+        else:  # working / 摸鱼中
+            r3, r4 = row2(earned)
+            if self.slack_active or self.moyu_active:
+                state_text, state_fg, icon = "摸鱼中", ACCENT, "slack"
+            else:
+                state_text, state_fg, icon = "搬砖中", GREEN, "working"
+            self._render(state_text=state_text, state_fg=state_fg, icon=icon,
+                         earn=f"¥{earned:,.2f}", earn_fg=GREEN, earn_size=22,
+                         l1_lbl="已工作", l1_val=fmt_hms(worked_s),
+                         l2_lbl="距下班", l2_val=fmt_hms(remain_s),
+                         pct=pct, pct_text=f"{pct:.1f}% · {end_txt} 下班",
+                         r3=r3, r4=r4)
+
+    def _render(self, state_text, state_fg, icon, earn, earn_fg, earn_size,
+                l1_lbl, l1_val, l2_lbl, l2_val, pct, pct_text, r3, r4):
+        """把当前状态渲染到 canvas 各元素上。r3/r4 = 第二行 (标签, 值)。"""
+        cv = self.cv
+        cv.itemconfig(self.it_state, text=state_text, fill=state_fg)
+        self._set_icon(icon, state_fg)
+        cv.itemconfig(self.it_earn, text=earn, fill=earn_fg,
+                      font=("Microsoft YaHei UI", earn_size, "bold"))
+        cv.itemconfig(self.it_l1_lbl, text=l1_lbl)
+        cv.itemconfig(self.it_l1_val, text=l1_val)
+        cv.itemconfig(self.it_l2_lbl, text=l2_lbl)
+        cv.itemconfig(self.it_l2_val, text=l2_val)
+        cv.itemconfig(self.it_l3_lbl, text=r3[0])
+        cv.itemconfig(self.it_l3_val, text=r3[1])
+        cv.itemconfig(self.it_l4_lbl, text=r4[0])
+        cv.itemconfig(self.it_l4_val, text=r4[1])
+        cv.itemconfig(self.it_pct, text=pct_text)
+        # 进度条填充（宽度按 pct，最小为圆角直径）
+        w = (WT - 36) * max(0.0, min(pct, 100)) / 100
+        x2 = self._bar_x1 + max(w, 7)
+        cv.coords(self.it_bar, *self._rr_pts(self._bar_x1, self._bar_y1,
+                                             x2, self._bar_y1 + self._bar_h, 3))
+        cv.itemconfig(self.it_bar, fill=ACCENT if pct < 100 else GREEN)
+
+    def _rr_pts(self, x1, y1, x2, y2, r):
+        pts = [x1 + r, y1, x2 - r, y1, x2, y1, x2, y1 + r,
+               x2, y2 - r, x2, y2, x2 - r, y2, x1 + r, y2,
+               x1, y2, x1, y2 - r, x1, y1 + r, x1, y1]
+        return pts
+
+    # ---- 设置窗口 ----
+    def _open_settings(self):
+        SettingsDialog(self)
+
+    def _open_petdex(self):
+        """打开桌宠库；已打开时只唤起，避免多个入口重复开窗。"""
+        for win in self.root.winfo_children():
+            if isinstance(win, PetdexDialog):
+                try:
+                    win.deiconify()
+                    win.lift()
+                    win.focus_force()
+                except tk.TclError:
+                    pass
+                return
+        PetdexDialog(self)
+
+    def apply_config(self, new_cfg):
+        self.cfg.clear()
+        self.cfg.update(new_cfg)
+        save_config(self.cfg)
+        self.calc.reload()
+        self._month_cache_date = None  # 休息制度等变化后重算本月已过工作日数
+        # 提醒配置变化后从零起算；关闭提醒时连带关掉已打开的弹窗
+        self._reminder_next = None
+        self._reminder_last_state = None
+        if not self.cfg.get("reminder_enabled", True):
+            self._close_reminder_dialog()
+        self._refresh()
+
+
+# ---------------------------------------------------------------- 大肥鱼桌宠
+
+# petdex 动作行 -> 中文标签（右键「动作」菜单使用）
+ACTION_LABELS = {
+    "waving": "挥手",
+    "jumping": "跳跃",
+    "run_right": "向右跑",
+    "run_left": "向左跑",
+    "running": "忙碌",
+    "waiting": "等待",
+    "review": "张望",
+    "failed": "沮丧",
+}
+ACTION_ORDER = ("waving", "jumping", "run_right", "run_left",
+                "running", "waiting", "review", "failed")
+FALLBACK_ACTIONS = frozenset({"waving", "jumping"})
+# 空闲时按工作状态挑随机动作；重复项 = 权重
+STATE_ACTION_POOL = {
+    "before": ("waiting", "review"),
+    "working": ("review", "review", "waiting", "running", "failed"),
+    "lunch": ("waiting", "review"),
+    "after": ("waving", "jumping", "review"),
+    "rest": ("review", "waving", "jumping"),
+}
+# 进入这些状态时只播一次，不做持续状态动画
+STATE_ENTER_ACTION = {"lunch": ("waiting",), "after": ("jumping", "waving")}
+
+
+class BigFishPet(tk.Toplevel):
+    """桌宠：图片皮肤驱动（女孩）或大肥鱼兜底，点击互动，右键切换 / 收起。"""
+
+    DEFAULT_W, DEFAULT_H = 240, 200
+    QUOTES = {
+        "working": (
+            "摸鱼一时爽，一直摸鱼一直爽",
+            "老板来了！快切回去！",
+            "工资照拿，快乐加倍",
+            "我不是在摸鱼，我是在思考人生",
+            "今天的砖，明天再搬",
+            "嘘——别告诉老板",
+            "劳逸结合，效率翻倍",
+            "这条鱼，先养着",
+            "工位是海，我是自由的鲸",
+            "先游一会儿，再搬砖",
+            "带薪呼吸，也是福利",
+            "摸鱼是打工人的光合作用",
+        ),
+        "lunch": (
+            "午休时间，鱼也要吃饭",
+            "吃饱了才有力气摸鱼",
+            "午睡十分钟，续命两小时",
+            "饭要一口一口吃，鱼要一条一条摸",
+            "午休暂停计薪，但快乐不打烊",
+            "先干饭，再干活",
+            "咕噜——饭点到了",
+        ),
+        "after": (
+            "下班啦，今天也是赚钱的一天",
+            "鱼已上岸，明日再战",
+            "钱到账了吗？我先游为敬",
+            "收工！今天的砖搬得漂亮",
+            "下班后的时间，才是自己的",
+            "游回海里，明天见",
+        ),
+        "rest": (
+            "休息日，禁止想工作",
+            "躺平是正经事",
+            "今天不搬砖，只晒太阳",
+            "海风很好，班先不上",
+            "休息也是生产力",
+        ),
+        "common": (
+            "咕噜咕噜……",
+            "要不要一起摸会儿鱼？",
+            "海浪很大，摸鱼很小",
+            "别太累，鱼也要换气",
+            "我在你旁边，慢慢游",
+            "喝口水，伸个懒腰吧",
+        ),
+    }
+    def __init__(self, app, skin=None):
+        super().__init__(app.root)
+        self.app = app
+        if skin is None:
+            from pet_skin import load_or_fallback
+            skin = load_or_fallback()
+        self.skin = skin
+        self.W, self.H = skin.size
+        self._motion_cfg = skin.manifest.get("motion", {})
+        # 待机循环（petdex 皮肤）：按 idle_cycle 逐帧播放；旧皮肤为空走呼吸形变
+        self._idle_keys = tuple(getattr(skin, "idle_keys", ()) or ())
+        self._idle_step = max(80, min(1000, int(
+            getattr(skin, "idle_step_ms", 260) or 260)))
+        self.withdraw()                 # 先隐藏，帧就绪后再显示
+        self._closed = False
+        self._afters = []
+        self._drag = None
+        self._anim = "idle"             # idle / blink / press / jump / action
+        self._anim_token = 0
+        self._active_action = None      # 正在播放的动作名（仅 _anim == "action"）
+        self._photos = {}               # 帧 key -> PhotoImage（惰性创建）
+        self._frame_key = None
+        self._bob_y = 0
+        self._jump_y = 0
+        self._tick_count = 0 if self._idle_keys else 2
+        self._last_quote = None
+        self._fx_id = 0
+
+        self.overrideredirect(True)
+        self.attributes("-topmost", True)
+        self.attributes("-alpha", 0.97)
+        self.configure(bg=MAGIC)
+        self.attributes("-transparentcolor", MAGIC)
+
+        sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+        # 优先放在主窗左侧，留 10px 间隙，避免主窗遮住桌宠
+        x = app.root.winfo_x() - self.W - 10
+        if x < 8:
+            x = app.root.winfo_x() + WT + 10
+        x = max(0, min(x, sw - self.W))
+        y = max(0, min(app.root.winfo_y() + 20, sh - self.H - 40))
+        self.geometry(f"{self.W}x{self.H}+{x}+{y}")
+
+        self.cv = tk.Canvas(self, width=self.W, height=self.H, bg=MAGIC,
+                            highlightthickness=0, bd=0)
+        self.cv.pack(fill="both", expand=True)
+        self.cv.configure(cursor="hand2")
+
+        if self._idle_keys and self._idle_keys[0] in self.skin.frames:
+            initial = self._idle_keys[0]
+        elif "idle_t1_b0" in self.skin.frames:
+            initial = "idle_t1_b0"
+        else:
+            initial = "idle_t0_b0"
+        self._img_item = self.cv.create_image(
+            0, 0, anchor="nw", image=self._photo(initial), tags="fish")
+        self._frame_key = initial
+
+        self.cv.bind("<Button-1>", self._press)
+        self.cv.bind("<B1-Motion>", self._motion)
+        self.cv.bind("<ButtonRelease-1>", self._release)
+        self.cv.bind("<Button-3>", self._popup_menu)
+
+        self.deiconify()
+        self.lift()
+        self._schedule(self._idle_step, self._idle_tick)
+        self._schedule(600, self._bob)
+        self._schedule(random.randint(4000, 8000), self._blink_loop)
+        self._schedule(random.randint(15000, 25000), self._idle_chat)
+        self._schedule(random.randint(20000, 45000), self._ambient_action_loop)
+
+    # ---- 帧缓存 / 生命周期 ----
+    def _photo(self, key):
+        """按需把 PIL 帧转成 PhotoImage；动作帧多，避免一次性预转换。"""
+        photo = self._photos.get(key)
+        if photo is None:
+            from PIL import ImageTk
+            photo = ImageTk.PhotoImage(self.skin.frames[key], master=self)
+            self._photos[key] = photo
+        return photo
+
+    def _schedule(self, ms, fn):
+        if self._closed:
+            return
+        aid = None
+
+        def run():
+            if aid in self._afters:
+                self._afters.remove(aid)
+            if not self._closed:
+                fn()
+
+        aid = self.after(ms, run)
+        self._afters.append(aid)
+
+    def destroy(self):
+        self._closed = True
+        for aid in self._afters:
+            try:
+                self.after_cancel(aid)
+            except tk.TclError:
+                pass
+        self._afters.clear()
+        self._photos.clear()
+        super().destroy()
+
+    def _exit(self):
+        """关闭桌宠并恢复主窗状态（程序继续运行）。"""
+        if self._closed:
+            return
+        self.destroy()
+        self.app._on_pet_exit()
+
+    # ---- 右键菜单 ----
+    def _current_skin_name(self):
+        """配置里实际生效的皮肤目录名；失效/被删时按内置皮肤算。"""
+        from pet_skin import resolve_skin_dir
+        name = str(self.app.cfg.get("pet_skin") or "")
+        return name if resolve_skin_dir(name) else ""
+
+    def _build_action_menu(self, parent):
+        """右键「动作」子菜单：列出当前皮肤真实可播的动作。"""
+        menu = tk.Menu(parent, tearoff=0)
+        shown = False
+        for name in ACTION_ORDER:
+            if name in self.skin.actions or name in FALLBACK_ACTIONS:
+                menu.add_command(
+                    label=ACTION_LABELS.get(name, name),
+                    command=lambda n=name: self._schedule(
+                        20, lambda: self._play_action(n, force=True)))
+                shown = True
+        for name in sorted(set(self.skin.actions) - set(ACTION_ORDER)):
+            menu.add_command(
+                label=name,
+                command=lambda n=name: self._schedule(
+                    20, lambda: self._play_action(n, force=True)))
+            shown = True
+        if not shown:
+            menu.add_command(label="当前皮肤没有动作帧", state="disabled")
+        return menu
+
+    def _popup_menu(self, e):
+        """右键：快速切换已安装皮肤，或收起桌宠。"""
+        import pet_skin
+        current = self._current_skin_name()
+        menu = tk.Menu(self, tearoff=0)
+        switch = tk.Menu(menu, tearoff=0)
+        self._skin_var = tk.StringVar(master=self, value=current)
+
+        def choose(name):
+            # 菜单收起、grab 释放后再切换，避免在回调里销毁桌宠自身
+            self.app.root.after(20, lambda: self._switch_skin(name))
+
+        switch.add_radiobutton(label="小鲸娘（内置）", variable=self._skin_var,
+                               value="", command=lambda: choose(""))
+        try:
+            installed = pet_skin.list_installed_skins()
+        except Exception:
+            installed = []
+        for item in installed:
+            if item.error:
+                continue
+            label = item.display_name
+            if item.author:
+                label = f"{label} · {item.author}"
+            switch.add_radiobutton(label=label, variable=self._skin_var,
+                                   value=item.name,
+                                   command=lambda n=item.name: choose(n))
+        menu.add_command(
+            label="桌宠库…",
+            command=lambda: self.app.root.after(20, self.app._open_petdex))
+        menu.add_cascade(label="动作", menu=self._build_action_menu(menu))
+        menu.add_separator()
+        menu.add_cascade(label="切换桌宠", menu=switch)
+        menu.add_separator()
+        menu.add_command(label="退出桌宠",
+                         command=lambda: self.app.root.after(20, self._exit))
+        try:
+            menu.tk_popup(e.x_root, e.y_root)
+        finally:
+            menu.grab_release()
+
+    def _switch_skin(self, name):
+        """切到指定皮肤；与当前一致时不重复关闭重开。"""
+        if self._closed:
+            return
+        if name == str(self.app.cfg.get("pet_skin") or "") and self.app.pet is not None:
+            return
+        self.app.apply_skin(name)
+
+    # ---- 换帧 / 定位 ----
+    def _set_frame(self, key):
+        if key == self._frame_key or key not in self.skin.frames:
+            return
+        try:
+            self.cv.itemconfig(self._img_item, image=self._photo(key))
+        except tk.TclError:
+            return
+        self._frame_key = key
+
+    def _apply_pos(self):
+        try:
+            self.cv.coords(self._img_item, 0, self._bob_y + self._jump_y)
+        except tk.TclError:
+            pass
+
+    def _idle_key(self):
+        if self._idle_keys:
+            return self._idle_keys[self._tick_count % len(self._idle_keys)]
+        tail = (self._tick_count // 2) % 3
+        breath = (self._tick_count // 8) % 2
+        return f"idle_t{tail}_b{breath}"
+
+    def _begin(self, kind):
+        """开始一段独占动画，并作废所有旧序列的回调。"""
+        self._anim = kind
+        if kind != "action":
+            self._active_action = None
+        self._anim_token += 1
+        return self._anim_token
+
+    # ---- petdex 动作 ----
+    def _play_action(self, name, *, repeat=1, loop=False, force=False,
+                     on_done=None):
+        """播放一段 petdex 动作；结束回 idle。返回是否真正启动。
+
+        loop=True 时一直循环（拖动奔跑），需要调用方 _stop_action()。
+        """
+        if self._closed:
+            return False
+        if self._drag is not None and name not in ("run_left", "run_right"):
+            return False
+        if not force and self._anim in ("press", "jump"):
+            return False
+
+        keys = self.skin.actions.get(name, ())
+        keys = tuple(k for k in keys if k in self.skin.frames)
+        if not keys:
+            return self._play_fallback(name, on_done=on_done)
+
+        token = self._begin("action")
+        self._active_action = name
+        if self._jump_y:
+            self._jump_y = 0
+            self._apply_pos()
+        step_ms = self.skin.action_steps_ms.get(
+            name, self.skin.action_step_ms)
+        state = {"i": 0, "left": max(1, int(repeat))}
+
+        def step():
+            if self._closed or token != self._anim_token:
+                return
+            if state["i"] >= len(keys):
+                if loop:
+                    state["i"] = 0
+                elif state["left"] > 1:
+                    state["left"] -= 1
+                    state["i"] = 0
+                else:
+                    self._anim = "idle"
+                    self._active_action = None
+                    self._set_frame(self._idle_key())
+                    if on_done:
+                        on_done()
+                    return
+            self._set_frame(keys[state["i"]])
+            state["i"] += 1
+            self._schedule(step_ms, step)
+
+        step()
+        return True
+
+    def _play_fallback(self, name, on_done=None):
+        """内置皮肤没有动作帧时的降级：挥手 -> 按压，跳跃 -> 形变跳。"""
+        if name == "waving":
+            if self._anim in ("press", "jump"):
+                return False
+            self._press_effect(on_done=on_done)
+            return True
+        if name == "jumping":
+            if self._anim in ("press", "jump"):
+                return False
+            self._jump()
+            if on_done:
+                self._schedule(280, on_done)
+            return True
+        return False
+
+    def _stop_action(self):
+        """停止当前动作并回到 idle（拖动结束 / 手动打断）。"""
+        if self._anim != "action":
+            self._active_action = None
+            return
+        self._begin("idle")
+        self._active_action = None
+        self._jump_y = 0
+        self._apply_pos()
+        self._set_frame(self._idle_key())
+
+    # ---- 待机动画 ----
+    def _idle_tick(self):
+        if self._closed:
+            return
+        self._tick_count += 1
+        if self._anim == "idle":
+            self._set_frame(self._idle_key())
+        self._schedule(self._idle_step, self._idle_tick)
+
+    def _bob(self):
+        if self._closed:
+            return
+        amp = int(self._motion_cfg.get("bob_px", 2))
+        if amp <= 0:
+            return              # 皮肤自带 idle 动画时不再叠加整体上下浮动
+        self._bob_y = 0 if self._bob_y else amp
+        self._apply_pos()
+        self._schedule(600, self._bob)
+
+    def _blink_loop(self):
+        if self._closed:
+            return
+        # 先排下一轮，保证被其它动画打断后眨眼仍会继续
+        self._schedule(random.randint(4000, 8000), self._blink_loop)
+        if not self.skin.has_blink or self._anim != "idle":
+            return
+        token = self._begin("blink")
+        idle_key = self._idle_key()
+        seq = [("blink_half", 60), ("blink_closed", 110),
+               ("blink_half", 60), (idle_key, 0)]
+
+        def step(i=0):
+            if self._closed or token != self._anim_token:
+                return
+            if i >= len(seq):
+                self._anim = "idle"
+                return
+            key, delay = seq[i]
+            self._set_frame(key)
+            self._schedule(delay, lambda: step(i + 1))
+
+        step()
+
+    # ---- 拖动 / 点击 ----
+    def _press(self, e):
+        self._drag = {"x": e.x_root, "y": e.y_root,
+                      "wx": self.winfo_x(), "wy": self.winfo_y(), "moved": False}
+
+    def _motion(self, e):
+        if not self._drag:
+            return
+        dx, dy = e.x_root - self._drag["x"], e.y_root - self._drag["y"]
+        if abs(dx) + abs(dy) > 4:
+            self._drag["moved"] = True
+        if self._drag["moved"]:
+            self.geometry(f"+{self._drag['wx'] + dx}+{self._drag['wy'] + dy}")
+            direction = "run_right" if dx >= 0 else "run_left"
+            if direction in self.skin.actions:
+                if self._active_action != direction or self._anim != "action":
+                    self._play_action(direction, loop=True, force=True)
+
+    def _release(self, e):
+        moved = bool(self._drag and self._drag["moved"])
+        self._drag = None
+        if moved:
+            if self._active_action in ("run_left", "run_right"):
+                self._stop_action()
+            return
+        if self._active_action in ("run_left", "run_right"):
+            self._stop_action()
+        self._press_effect(on_done=self._interact)
+
+    # ---- Q 弹按压 ----
+    def _press_effect(self, on_done=None):
+        if self._anim in ("press", "jump"):
+            return
+        token = self._begin("press")
+        idle_key = self._idle_key()
+        seq = [("press_squash1", 40), ("press_squash2", 45),
+               ("press_rebound", 55), (idle_key, 40)]
+
+        def step(i=0):
+            if self._closed or token != self._anim_token:
+                return
+            if i >= len(seq):
+                self._anim = "idle"
+                if on_done:
+                    on_done()
+                return
+            key, delay = seq[i]
+            self._set_frame(key)
+            self._schedule(delay, lambda: step(i + 1))
+
+        step()
+
+    # ---- 待机自动冒话 ----
+    def _idle_chat(self):
+        if self._closed:
+            return
+        self._say(self._pick_quote())
+        self._schedule(random.randint(25000, 45000), self._idle_chat)
+
+    def _pick_quote(self):
+        group = "working"
+        try:
+            group = self.app.quote_group()
+        except Exception:
+            pass
+        pool = list(self.QUOTES.get(group, ())) + list(self.QUOTES.get("common", ()))
+        if not pool:
+            return "咕噜咕噜……"
+        if self._last_quote and len(pool) > 1:
+            pool = [q for q in pool if q != self._last_quote] or pool
+        self._last_quote = random.choice(pool)
+        return self._last_quote
+
+    # ---- 互动 ----
+    def _interact(self):
+        if not self.skin.actions:
+            action = random.choice(("talk", "jump", "emote"))
+        else:
+            choices = ["talk", "emote"]
+            choices += [name for name in ("waving", "jumping")
+                        if self.skin.actions.get(name)]
+            action = random.choice(choices)
+        if action == "talk":
+            self._say(self._pick_quote())
+        elif action == "jump":
+            self._jump()
+        elif action in ("waving", "jumping"):
+            self._play_action(action, force=True)
+        else:
+            self._emit_fx()
+
+    def _ambient_action_loop(self):
+        """闲置时按当前工作状态随机播一小段动作，保持桌宠有生气。"""
+        if self._closed:
+            return
+        self._schedule(random.randint(20000, 45000), self._ambient_action_loop)
+        if self._anim != "idle" or self._drag is not None:
+            return
+        try:
+            if self.cv.find_withtag("bubble"):
+                return
+        except tk.TclError:
+            return
+        state = getattr(self.app, "_last_state", "working")
+        pool = [name for name in STATE_ACTION_POOL.get(
+            state, STATE_ACTION_POOL["working"])
+            if self.skin.actions.get(name)]
+        if pool:
+            self._play_action(random.choice(pool))
+
+    def _on_state_changed(self, old, new):
+        """工作状态切换时只播一次动作；不做持续状态动画。"""
+        if self._closed or self._drag is not None or self._anim != "idle":
+            return
+        for name in STATE_ENTER_ACTION.get(new, ()):
+            if self.skin.actions.get(name):
+                self._play_action(name)
+                return
+
+    def _react_to_reminder(self, text):
+        """健康提醒：说一句并挥手（无挥手帧时用沮丧/按压）。"""
+        self._say(text)
+        if self._anim != "idle":
+            return
+        if self.skin.actions.get("waving"):
+            self._play_action("waving")
+        elif self.skin.actions.get("failed"):
+            self._play_action("failed")
+        elif not self.skin.actions:
+            self._press_effect()
+
+    def _say(self, text):
+        """头顶弹出对话气泡，按 head_box 定位，自动换行并控制停留时长。"""
+        try:
+            self.cv.delete("bubble")
+            hx1, hy1, hx2, _ = self.skin.head_box
+            anchor_x = max(28, min(self.W - 28, (hx1 + hx2) // 2))
+            top = self.skin.bubble_top
+            pad = self.skin.bubble_pad
+            max_w = max(80, min(self.skin.bubble_max_width, self.W - 44))
+            t = self.cv.create_text(
+                anchor_x, top + 14, text=text, fill="#20303c", tags="bubble",
+                font=("Microsoft YaHei UI", 9), width=max_w, justify="center")
+            bbox = self.cv.bbox(t)
+            if not bbox:
+                return
+            x1, y1 = max(8, bbox[0] - pad), max(top, bbox[1] - 9)
+            x2, y2 = min(self.W - 8, bbox[2] + pad), bbox[3] + 9
+            tail_x = min(max(x1 + 18, bbox[0] + 12), x2 - 26)
+            tail_tip_y = min(y2 + 13, max(y2 + 8, hy1 - 4))
+            self.cv.create_polygon(rr_points(x1, y1, x2, y2, 10), smooth=True,
+                                   fill="#f4f8ff", outline="#cfe0f0", tags="bubble")
+            self.cv.create_polygon(tail_x, y2 - 1, tail_x + 9, tail_tip_y,
+                                   tail_x + 18, y2 - 1,
+                                   fill="#f4f8ff", outline="#cfe0f0", tags="bubble")
+            self.cv.tag_raise(t)
+            self._schedule(max(2200, min(4200, 120 * len(text))),
+                           self._clear_bubble)
+        except tk.TclError:
+            pass
+
+    def _clear_bubble(self):
+        try:
+            self.cv.delete("bubble")
+        except tk.TclError:
+            pass
+
+    def _jump(self):
+        """快速上跳再落回，位移由皮肤清单的 lift_px 决定。"""
+        if self._anim in ("jump", "press"):
+            return
+        token = self._begin("jump")
+        lift = int(self._motion_cfg.get("jump", {}).get("lift_px", 16))
+        top_margin = int(self.skin.manifest.get("safe_margin", {}).get("top", 28))
+        lift = max(4, min(lift, max(6, top_margin - 4)))
+        steps = [(round(-0.3 * lift), "jump_stretch"),
+                 (round(-0.7 * lift), "jump_stretch"),
+                 (-lift, "jump_stretch"),
+                 (round(-0.7 * lift), "jump_stretch"),
+                 (round(-0.3 * lift), "jump_land"),
+                 (0, None)]
+
+        def step(i=0):
+            if self._closed or token != self._anim_token:
+                return
+            if i >= len(steps):
+                self._anim = "idle"
+                self._jump_y = 0
+                self._apply_pos()
+                self._set_frame(self._idle_key())
+                return
+            dy, key = steps[i]
+            self._jump_y = dy
+            self._apply_pos()
+            if key:
+                self._set_frame(key)
+            self._schedule(45, lambda: step(i + 1))
+
+        step()
+
+    def _emit_fx(self):
+        """按皮肤配置从嘴部/胸口发射泡泡、爱心或星星。"""
+        kind = self.skin.fx_kind
+        lo, hi = self.skin.fx_count
+        count = random.randint(max(1, int(lo)), max(1, int(hi)))
+        mx, my = self.skin.mouth_point
+        colors = list(self.skin.fx_colors) or ["#9adcf9"]
+        for _ in range(count):
+            x = mx + random.randint(-10, 12)
+            y = my + random.randint(-10, 8)
+            color = random.choice(colors)
+            tag = f"fx{self._fx_id}"
+            self._fx_id += 1
+            try:
+                if kind == "bubbles":
+                    r = random.randint(3, 6)
+                    self.cv.create_oval(x - r, y - r, x + r, y + r,
+                                        outline=color, width=2, tags=tag)
+                elif kind == "stars":
+                    self._draw_star(x, y, color, tag)
+                else:
+                    self._draw_heart(x, y, color, tag)
+            except tk.TclError:
+                return
+            self._animate_fx(tag, random.uniform(-0.8, 0.8), 0)
+
+    def _draw_heart(self, x, y, color, tag):
+        r = random.randint(4, 7)
+        self.cv.create_oval(x - r, y - r, x, y, fill=color, outline="", tags=tag)
+        self.cv.create_oval(x, y - r, x + r, y, fill=color, outline="", tags=tag)
+        self.cv.create_polygon(x - r, y - 2, x + r, y - 2, x, y + r + 3,
+                               fill=color, outline="", tags=tag)
+
+    def _draw_star(self, x, y, color, tag):
+        import math
+        r = random.randint(4, 7)
+        pts = []
+        for i in range(10):
+            angle = -math.pi / 2 + i * math.pi / 5
+            radius = r if i % 2 == 0 else r * 0.45
+            pts += [x + radius * math.cos(angle), y + radius * math.sin(angle)]
+        self.cv.create_polygon(pts, fill=color, outline="", tags=tag)
+
+    def _animate_fx(self, item, dx, steps):
+        if self._closed or steps > 30:
+            try:
+                self.cv.delete(item)
+            except tk.TclError:
+                pass
+            return
+        try:
+            self.cv.move(item, dx, -4)
+        except tk.TclError:
+            return
+        self._schedule(50, lambda: self._animate_fx(item, dx, steps + 1))
+
+
+class SettingsDialog(tk.Toplevel):
+    def __init__(self, app: FloatingWindow):
+        super().__init__(app.root)
+        self.app = app
+        self._updating = False   # 防 trace 递归：写折算值时抑制回调
+        c = app.cfg
+
+        self.title("WorkTimer 设置")
+        self.configure(bg=BG, padx=16, pady=12)
+        self.resizable(False, False)
+        self.transient(app.root)
+        self.attributes("-topmost", True)
+        self.grab_set()
+
+        # 深色单选按钮样式（Radiobutton 无弹出层，不受 grab_set 影响）
+        rstyle = ttk.Style(self)
+        rstyle.theme_use("clam")
+        rstyle.configure("wt.TRadiobutton", background=BG, foreground=FG,
+                         focuscolor=BG, font=("Microsoft YaHei UI", 9))
+        rstyle.map("wt.TRadiobutton",
+                   background=[("active", BG)],
+                   foreground=[("active", ACCENT), ("selected", ACCENT)])
+
+        def row(label):
+            f = tk.Frame(self, bg=BG)
+            f.pack(fill="x", pady=3)
+            tk.Label(f, text=label, fg=FG, bg=BG, width=14, anchor="w",
+                     font=("Microsoft YaHei UI", 9)).pack(side="left")
+            return f
+
+        def radios(parent, var, values):
+            for text in values:
+                ttk.Radiobutton(parent, text=text, variable=var, value=text,
+                                style="wt.TRadiobutton").pack(side="left", padx=(0, 14))
+
+        # 休息制度（单选按钮，替代无法与 grab 共存的 Combobox）
+        def weekend_text(cfg):
+            if cfg.get("weekend_mode") != "single":
+                return "双休"
+            return "单休（休周六）" if cfg.get("rest_day") == "sat" else "单休（休周日）"
+
+        f = row("休息制度")
+        self.weekend_var = tk.StringVar(value=weekend_text(c))
+        radios(f, self.weekend_var, ["双休", "单休（休周日）", "单休（休周六）"])
+
+        # 薪资模式
+        f = row("薪资模式")
+        self.mode_var = tk.StringVar(value="月薪" if c["pay_mode"] == "monthly" else "时薪")
+        radios(f, self.mode_var, ["月薪", "时薪"])
+
+        f = row("月薪（元/月）")
+        self.monthly_var = tk.StringVar(value=str(c["monthly_salary"]))
+        self.monthly_entry = tk.Entry(f, textvariable=self.monthly_var, width=20,
+                                      bg="#2a2f38", fg=FG, insertbackground=FG,
+                                      readonlybackground="#2a2f38",
+                                      relief="flat")
+        self.monthly_entry.pack(side="left")
+
+        f = row("时薪（元/小时）")
+        self.hourly_var = tk.StringVar(value=str(c["hourly_salary"]))
+        self.hourly_entry = tk.Entry(f, textvariable=self.hourly_var, width=20,
+                                     bg="#2a2f38", fg=FG, insertbackground=FG,
+                                     readonlybackground="#2a2f38",
+                                     relief="flat")
+        self.hourly_entry.pack(side="left")
+
+        f = row("上班时间")
+        self.start_var = tk.StringVar(value=c["work_start"])
+        tk.Entry(f, textvariable=self.start_var, width=20, bg="#2a2f38", fg=FG,
+                 insertbackground=FG, relief="flat").pack(side="left")
+
+        f = row("下班时间")
+        self.end_var = tk.StringVar(value=c["work_end"])
+        tk.Entry(f, textvariable=self.end_var, width=20, bg="#2a2f38", fg=FG,
+                 insertbackground=FG, relief="flat").pack(side="left")
+
+        f = row("午休开始 ~ 结束")
+        lf = tk.Frame(f, bg=BG)
+        lf.pack(side="left")
+        self.lunch1_var = tk.StringVar(value=c["lunch_start"])
+        self.lunch2_var = tk.StringVar(value=c["lunch_end"])
+        tk.Entry(lf, textvariable=self.lunch1_var, width=8, bg="#2a2f38", fg=FG,
+                 insertbackground=FG, relief="flat").pack(side="left")
+        tk.Label(lf, text="  ~  ", fg=GRAY, bg=BG).pack(side="left")
+        tk.Entry(lf, textvariable=self.lunch2_var, width=8, bg="#2a2f38", fg=FG,
+                 insertbackground=FG, relief="flat").pack(side="left")
+
+        f = row("发薪日（每月）")
+        self.payday_var = tk.StringVar(value=str(c.get("payday", 15)))
+        tk.Spinbox(f, from_=1, to=31, textvariable=self.payday_var, width=5,
+                   bg="#2a2f38", fg=FG, buttonbackground="#3a4048",
+                   insertbackground=FG, relief="flat").pack(side="left")
+        tk.Label(f, text=" 日（小月自动取月末）", fg=GRAY, bg=BG,
+                 font=("Microsoft YaHei UI", 8)).pack(side="left")
+
+        f = row("健康提醒")
+        self.reminder_var = tk.BooleanVar(value=bool(c.get("reminder_enabled", True)))
+        tk.Checkbutton(f, text="每", variable=self.reminder_var, fg=FG, bg=BG,
+                       selectcolor="#2a2f38", activebackground=BG,
+                       activeforeground=FG,
+                       font=("Microsoft YaHei UI", 9)).pack(side="left")
+        self.reminder_interval_var = tk.StringVar(
+            value=str(c.get("reminder_interval_min", 60)))
+        tk.Spinbox(f, from_=5, to=240, textvariable=self.reminder_interval_var,
+                   width=5, bg="#2a2f38", fg=FG, buttonbackground="#3a4048",
+                   insertbackground=FG, relief="flat").pack(side="left")
+        tk.Label(f, text=" 分钟（仅上班时段）", fg=GRAY, bg=BG,
+                 font=("Microsoft YaHei UI", 8)).pack(side="left")
+
+        self.api_var = tk.BooleanVar(value=bool(c["use_holiday_api"]))
+        tk.Checkbutton(self, text="启用节假日 API（自动判断工作日/调休/节假日）",
+                       variable=self.api_var, fg=FG, bg=BG, selectcolor="#2a2f38",
+                       activebackground=BG, activeforeground=FG,
+                       font=("Microsoft YaHei UI", 9)).pack(anchor="w", pady=(8, 4))
+
+        self.tip_lbl = tk.Label(self, fg=GRAY, bg=BG, font=("Microsoft YaHei UI", 8),
+                                justify="left", anchor="w", text="")
+        self.tip_lbl.pack(anchor="w", pady=(0, 8))
+        self._sync_mode_fields()
+        # 时间/制度/薪资字段变动时刷新提示里的有效时薪
+        for var in (self.start_var, self.end_var, self.lunch1_var, self.lunch2_var,
+                    self.weekend_var, self.monthly_var, self.hourly_var):
+            var.trace_add("write", lambda *_: self._update_tip())
+        self.mode_var.trace_add("write", lambda *_: self._sync_mode_fields())
+
+        tk.Label(self, text="小提示：左键拖动移动窗口，双击临时隐身，右键打开本菜单。",
+                 fg=GRAY, bg=BG, font=("Microsoft YaHei UI", 8)).pack(anchor="w", pady=(0, 8))
+
+        btns = tk.Frame(self, bg=BG)
+        btns.pack(fill="x")
+        tk.Button(btns, text="保存", width=8, command=self._save,
+                  bg=ACCENT, fg="#111", relief="flat", font=("Microsoft YaHei UI", 9, "bold")
+                  ).pack(side="right")
+        tk.Button(btns, text="取消", width=8, command=self.destroy,
+                  bg="#3a4048", fg=FG, relief="flat").pack(side="right", padx=8)
+
+        self.update_idletasks()
+        x = app.root.winfo_x() + 40
+        y = app.root.winfo_y() + 40
+        self.geometry(f"+{x}+{y}")
+
+    def _sync_mode_fields(self):
+        """按模式切可编辑性：不生效的框只读显示折算值，指针提示不可编辑。"""
+        hourly_mode = self.mode_var.get() == "时薪"
+        ro_entry = self.monthly_entry if hourly_mode else self.hourly_entry
+        rw_entry = self.hourly_entry if hourly_mode else self.monthly_entry
+        rw_entry.config(state="normal", cursor="")
+        ro_entry.config(state="readonly")
+        for name in ("no", "X_cursor"):
+            try:
+                ro_entry.config(cursor=name)
+                break
+            except tk.TclError:
+                continue
+        self._update_tip()
+
+    def _update_tip(self):
+        if self._updating:
+            return
+        self._updating = True
+        try:
+            start = parse_hhmm(self.start_var.get(), -1)
+            end = parse_hhmm(self.end_var.get(), -1)
+            l1 = parse_hhmm(self.lunch1_var.get(), -1)
+            l2 = parse_hhmm(self.lunch2_var.get(), -1)
+            dpm = days_per_month("single" if "单休" in self.weekend_var.get() else "double")
+            if start < 0 or end < 0 or end <= start:
+                hours = 8.0  # 时间未填合法时按标准 8 小时折算，与 PayCalculator 一致
+                time_txt = f"月计薪 {dpm:.2f} 天；上下班时间可自由填写，支持非 8 小时制（格式 HH:MM）"
+            else:
+                lunch = max(0, min(end, l2) - max(start, l1)) if l1 >= 0 and l2 > l1 else 0
+                hours = (end - start - lunch) / 60
+                time_txt = f"月计薪 {dpm:.2f} 天，每日净工作 {hours:.2f} 小时"
+            if hours <= 0:
+                hours = 8.0
+            # 不生效的框实时填入折算值（保存时一并落盘，切模式后数字一致）
+            if self.mode_var.get() == "时薪":
+                eff = self._to_float(self.hourly_var.get(), 0)
+                self.monthly_var.set(f"{eff * dpm * hours:.2f}")
+                src = "时薪模式：直接采用输入值"
+            else:
+                monthly = self._to_float(self.monthly_var.get(), 0)
+                eff = monthly / dpm / hours
+                self.hourly_var.set(f"{eff:.2f}")
+                src = f"月薪模式：月薪 ÷ {dpm:.2f} ÷ {hours:.2f} 折算"
+            self.tip_lbl.config(text=f"{time_txt}\n{src}，当前有效时薪 ¥{eff:,.2f}/小时")
+        finally:
+            self._updating = False
+
+    def _save(self):
+        # 当前生效模式的薪资必须可解析且大于 0；另一字段仅存档，保持回退逻辑
+        active_var = self.hourly_var if self.mode_var.get() == "时薪" else self.monthly_var
+        try:
+            active = float(active_var.get())
+        except ValueError:
+            messagebox.showwarning("WorkTimer", "生效中的薪资请输入合法数字", parent=self)
+            return
+        if active <= 0:
+            messagebox.showwarning("WorkTimer", "生效中的薪资必须大于 0", parent=self)
+            return
+        monthly = self._to_float(self.monthly_var.get(), 10000)
+        hourly = self._to_float(self.hourly_var.get(), 57.47)
+        try:
+            payday = int(self.payday_var.get().strip())
+            if not 1 <= payday <= 31:
+                raise ValueError
+        except ValueError:
+            messagebox.showwarning("WorkTimer", "发薪日请填 1~31 的整数", parent=self)
+            return
+        try:
+            reminder_min = int(self.reminder_interval_var.get().strip())
+            if not 5 <= reminder_min <= 240:
+                raise ValueError
+        except ValueError:
+            messagebox.showwarning(
+                "WorkTimer", "健康提醒间隔请填 5~240 的整数（分钟）", parent=self)
+            return
+
+        new_cfg = dict(self.app.cfg)
+        new_cfg.update({
+            "pay_mode": "monthly" if self.mode_var.get() == "月薪" else "hourly",
+            "monthly_salary": monthly,
+            "hourly_salary": hourly,
+            "work_start": self.start_var.get().strip() or "09:00",
+            "work_end": self.end_var.get().strip() or "18:00",
+            "lunch_start": self.lunch1_var.get().strip() or "12:00",
+            "lunch_end": self.lunch2_var.get().strip() or "13:00",
+            "weekend_mode": "single" if "单休" in self.weekend_var.get() else "double",
+            "rest_day": "sat" if "休周六" in self.weekend_var.get() else "sun",
+            "payday": payday,
+            "use_holiday_api": self.api_var.get(),
+            "reminder_enabled": bool(self.reminder_var.get()),
+            "reminder_interval_min": reminder_min,
+        })
+        # 校验时间格式
+        for key in ("work_start", "work_end", "lunch_start", "lunch_end"):
+            if parse_hhmm(new_cfg[key], -1) < 0:
+                messagebox.showwarning("WorkTimer", f"时间格式不正确：{new_cfg[key]}\n请使用 HH:MM，例如 09:30", parent=self)
+                return
+
+        self.app.apply_config(new_cfg)
+        self.destroy()
+
+    @staticmethod
+    def _to_float(text, fallback):
+        try:
+            return float(text)
+        except ValueError:
+            return fallback
+
+
+# ---------------------------------------------------------------- 健康提醒
+
+class ReminderDialog(tk.Toplevel):
+    """健康提醒：置顶模态弹窗，必须点击按钮（或关闭窗口）才消失。"""
+
+    def __init__(self, app: FloatingWindow, tip, on_done):
+        super().__init__(app.root)
+        self.app = app
+        self._on_done = on_done
+        self._finished = False
+
+        self.title("WorkTimer · 健康提醒")
+        self.configure(bg=BG, padx=20, pady=16)
+        self.resizable(False, False)
+        self.transient(app.root)
+        self.attributes("-topmost", True)
+        self.protocol("WM_DELETE_WINDOW", self._dismiss)
+        self.bind("<Escape>", lambda _e: self._dismiss())
+
+        tk.Label(self, text="该休息一下啦", bg=BG, fg=ACCENT,
+                 font=("Microsoft YaHei UI", 13, "bold")).pack(anchor="w")
+        tk.Label(self, text=tip, bg=BG, fg=FG, wraplength=320, justify="left",
+                 font=("Microsoft YaHei UI", 10)).pack(anchor="w", pady=(10, 6))
+        tk.Label(self, text="起身活动、喝口水，让眼睛和肩颈放松一下。",
+                 bg=BG, fg=GRAY,
+                 font=("Microsoft YaHei UI", 8)).pack(anchor="w")
+
+        btns = tk.Frame(self, bg=BG)
+        btns.pack(fill="x", pady=(14, 0))
+        tk.Button(btns, text=f"{REMINDER_SNOOZE_MIN} 分钟后再提醒",
+                  command=self._snooze, bg="#3a4048", fg=FG, relief="flat",
+                  font=("Microsoft YaHei UI", 9)).pack(side="right", padx=(8, 0))
+        tk.Button(btns, text="知道啦，去活动一下", command=self._dismiss,
+                  bg=ACCENT, fg="#111", relief="flat",
+                  font=("Microsoft YaHei UI", 9, "bold")).pack(side="right")
+
+        # 屏幕居中
+        self.update_idletasks()
+        w, h = self.winfo_reqwidth(), self.winfo_reqheight()
+        x = max(0, (self.winfo_screenwidth() - w) // 2)
+        y = max(0, (self.winfo_screenheight() - h) // 2)
+        self.geometry(f"+{x}+{y}")
+
+        # Windows 提示音；其它平台静默降级
+        try:
+            if sys.platform == "win32":
+                import winsound
+                winsound.MessageBeep()
+        except Exception:
+            pass
+
+        try:
+            self.grab_set()
+        except tk.TclError:
+            pass
+        try:
+            self.lift()
+            self.focus_force()
+        except tk.TclError:
+            pass
+
+    def _snooze(self):
+        self._finish("snooze")
+
+    def _dismiss(self):
+        self._finish("dismiss")
+
+    def _finish(self, action):
+        if self._finished:
+            return
+        self._finished = True
+        try:
+            self.grab_release()
+        except tk.TclError:
+            pass
+        cb, self._on_done = self._on_done, None
+        try:
+            self.destroy()
+        except tk.TclError:
+            pass
+        if cb is not None:
+            try:
+                cb(action)
+            except Exception:
+                pass
+
+
+# ---------------------------------------------------------------- 提成记录
+
+class BonusDialog(tk.Toplevel):
+    """提成记录：按笔记录、按日期归属月份，兼顾快速记账与明细管理。"""
+
+    def __init__(self, app: FloatingWindow):
+        super().__init__(app.root)
+        self.app = app
+        self.month = date.today().strftime("%Y-%m")
+
+        self.title("WorkTimer 提成记录")
+        self.configure(bg=BG, padx=16, pady=12)
+        self.resizable(False, False)
+        self.transient(app.root)
+        self.attributes("-topmost", True)
+        self.grab_set()
+
+        # 月份导航 + 合计
+        head = tk.Frame(self, bg=BG)
+        head.pack(fill="x")
+        tk.Button(head, text="◀", width=2, command=lambda: self._shift_month(-1),
+                  bg="#3a4048", fg=FG, relief="flat").pack(side="left")
+        self.month_lbl = tk.Label(head, bg=BG, fg=FG,
+                                  font=("Microsoft YaHei UI", 10, "bold"))
+        self.month_lbl.pack(side="left", padx=10)
+        tk.Button(head, text="▶", width=2, command=lambda: self._shift_month(1),
+                  bg="#3a4048", fg=FG, relief="flat").pack(side="left")
+        self.total_lbl = tk.Label(head, bg=BG, fg=GREEN,
+                                  font=("Microsoft YaHei UI", 10, "bold"))
+        self.total_lbl.pack(side="right")
+
+        # 记一笔表单
+        form = tk.Frame(self, bg=BG)
+        form.pack(fill="x", pady=(10, 6))
+        tk.Label(form, text="金额", fg=FG, bg=BG).pack(side="left")
+        self.amount_var = tk.StringVar()
+        tk.Entry(form, textvariable=self.amount_var, width=8, bg="#2a2f38",
+                 fg=FG, insertbackground=FG, relief="flat").pack(side="left", padx=(4, 8))
+        tk.Label(form, text="日期", fg=FG, bg=BG).pack(side="left")
+        self.date_var = tk.StringVar()
+        tk.Entry(form, textvariable=self.date_var, width=11, bg="#2a2f38",
+                 fg=FG, insertbackground=FG, relief="flat").pack(side="left", padx=(4, 8))
+        tk.Label(form, text="备注", fg=FG, bg=BG).pack(side="left")
+        self.note_var = tk.StringVar()
+        tk.Entry(form, textvariable=self.note_var, width=9, bg="#2a2f38",
+                 fg=FG, insertbackground=FG, relief="flat").pack(side="left", padx=(4, 8))
+        tk.Button(form, text="记一笔", command=self._add, bg=ACCENT, fg="#111",
+                  relief="flat", font=("Microsoft YaHei UI", 9, "bold")
+                  ).pack(side="left")
+        self.bind("<Return>", lambda e: self._add())
+
+        # 当月记录滚动列表
+        wrap = tk.Frame(self, bg=BG)
+        wrap.pack(fill="both", expand=True)
+        self.canvas = tk.Canvas(wrap, width=340, height=190, bg=CARD,
+                                highlightthickness=0, bd=0)
+        bar = tk.Scrollbar(wrap, orient="vertical", command=self.canvas.yview)
+        self.canvas.configure(yscrollcommand=bar.set)
+        bar.pack(side="right", fill="y")
+        self.canvas.pack(side="left", fill="both", expand=True)
+        self.rows = tk.Frame(self.canvas, bg=CARD)
+        self.canvas.create_window(0, 0, anchor="nw", window=self.rows)
+        self.rows.bind("<Configure>", lambda e: self.canvas.configure(
+            scrollregion=self.canvas.bbox("all")))
+        for w in (self.canvas, self.rows):
+            w.bind("<MouseWheel>", lambda e: self.canvas.yview_scroll(
+                -1 if e.delta > 0 else 1, "units"))
+
+        tk.Label(self, text="提成按记录日期归入对应月份；跨月补录时把日期改成所属月份即可。",
+                 fg=GRAY, bg=BG, font=("Microsoft YaHei UI", 8)).pack(
+                     anchor="w", pady=(6, 0))
+
+        self.update_idletasks()
+        x = app.root.winfo_x() + 40
+        y = app.root.winfo_y() + 40
+        self.geometry(f"+{x}+{y}")
+        self._reload()
+
+    # ---- 月份导航 ----
+    def _shift_month(self, delta):
+        y, m = int(self.month[:4]), int(self.month[5:])
+        m += delta
+        if m < 1:
+            y, m = y - 1, 12
+        elif m > 12:
+            y, m = y + 1, 1
+        self.month = f"{y:04d}-{m:02d}"
+        self._reload()
+
+    def _month_records(self):
+        return [r for r in self.app.cfg.get("commissions", ())
+                if r["date"].startswith(self.month)]
+
+    def _reload(self):
+        recs = self._month_records()
+        self.month_lbl.config(text=f"{self.month[:4]}年{self.month[5:]}月")
+        self.total_lbl.config(text=f"合计 ¥{sum(r['amount'] for r in recs):,.2f}")
+        today_str = date.today().strftime("%Y-%m-%d")
+        self.date_var.set(today_str if today_str.startswith(self.month)
+                          else f"{self.month}-01")
+        for w in self.rows.winfo_children():
+            w.destroy()
+        for rec in reversed(recs):
+            row = tk.Frame(self.rows, bg=CARD)
+            row.pack(fill="x", padx=8, pady=2)
+            tk.Label(row, text=rec["date"][5:], fg=GRAY, bg=CARD, width=6,
+                     anchor="w", font=("Microsoft YaHei UI", 9)).pack(side="left")
+            tk.Label(row, text=f"¥{rec['amount']:,.2f}", fg=GREEN, bg=CARD,
+                     width=11, anchor="w",
+                     font=("Microsoft YaHei UI", 9, "bold")).pack(side="left")
+            tk.Label(row, text=rec.get("note", ""), fg=FG, bg=CARD, anchor="w",
+                     font=("Microsoft YaHei UI", 9)).pack(
+                         side="left", fill="x", expand=True)
+            tk.Button(row, text="删除", command=lambda r=rec: self._delete(r),
+                      bg="#3a4048", fg=FG, relief="flat",
+                      font=("Microsoft YaHei UI", 8)).pack(side="right")
+        self.canvas.yview_moveto(0)
+
+    # ---- 增删 ----
+    def _add(self):
+        try:
+            amount = float(self.amount_var.get().strip())
+        except ValueError:
+            messagebox.showwarning("WorkTimer", "金额请输入数字", parent=self)
+            return
+        if amount <= 0:
+            messagebox.showwarning("WorkTimer", "金额必须大于 0", parent=self)
+            return
+        date_txt = self.date_var.get().strip()
+        try:
+            datetime.strptime(date_txt, "%Y-%m-%d")
+        except ValueError:
+            messagebox.showwarning(
+                "WorkTimer", "日期格式应为 YYYY-MM-DD，例如 2026-11-12", parent=self)
+            return
+        recs = self.app.cfg.setdefault("commissions", [])
+        recs.append({"date": date_txt, "amount": amount,
+                     "note": self.note_var.get().strip()})
+        recs.sort(key=lambda r: r["date"])
+        save_config(self.app.cfg)
+        self.amount_var.set("")
+        self.note_var.set("")
+        self.month = date_txt[:7]
+        self._reload()
+        try:
+            self.app._refresh()
+        except tk.TclError:
+            pass
+        pet = getattr(self.app, "pet", None)
+        if pet is not None:
+            try:
+                pet._say(f"提成 +¥{amount:,.0f}！")
+            except Exception:
+                pass
+
+    def _delete(self, rec):
+        recs = self.app.cfg.get("commissions", [])
+        for i, r in enumerate(recs):
+            if r is rec:
+                del recs[i]
+                break
+        else:
+            return
+        save_config(self.app.cfg)
+        self._reload()
+        try:
+            self.app._refresh()
+        except tk.TclError:
+            pass
+
+
+# ---------------------------------------------------------------- 桌宠库
+
+P_KINDS = (("全部", ""), ("角色", "character"),
+           ("生物", "creature"), ("物品", "object"))
+P_VIBES = (("全部", ""), ("温馨", "cozy"), ("平静", "calm"),
+           ("俏皮", "playful"), ("欢快", "cheerful"), ("专注", "focused"),
+           ("顽皮", "mischievous"), ("英勇", "heroic"), ("酷炫", "edgy"),
+           ("神秘", "mystical"), ("治愈", "wholesome"),
+           ("混乱", "chaotic"), ("忧郁", "melancholic"))
+P_SORTS = (("最热", "installed"), ("人气", "popular"),
+           ("最新", "recent"), ("名称", "alpha"))
+P_KIND_CN = {v: k for k, v in P_KINDS if v}
+P_ERROR = "#ff8a80"
+
+
+class PetdexDialog(tk.Toplevel):
+    """桌宠库：搜索/筛选 petdex.dev 的桌宠，下载转换并立即切换。"""
+
+    def __init__(self, app: FloatingWindow):
+        super().__init__(app.root)
+        self.app = app
+        self._closed = False
+        self._gen = 0
+        self._queue = queue.Queue()
+        self._poll_id = None
+        self._debounce_id = None
+        self._busy = False
+        if petdex is None:
+            self.withdraw()
+            messagebox.showwarning(
+                "WorkTimer",
+                "桌宠库需要 Pillow 才能下载/转换素材。\n"
+                "请运行：py -3.11 -m pip install -r requirements.txt",
+                parent=app.root)
+            self.destroy()
+            return
+        self._thumb_bytes = {}      # slug -> bytes（空串 = 无图，不再重试）
+        self._thumb_photos = {}     # slug -> PhotoImage
+        self._row_thumbs = {}       # slug -> Label
+        self._row_buttons = {}      # slug -> (安装按钮, 是否可安装)
+        self._installing_slug = None  # 正在安装的 slug（跨列表重建保留）
+        self._install_text = ""     # 当前安装阶段文字
+        self._local_photos = {}     # 文件路径 -> PhotoImage
+        self._installed = {}        # 目录名 -> info
+        self._page_data = None
+        self._page = 0
+        self._cursors = [0]
+
+        self.title("WorkTimer 桌宠库")
+        self.configure(bg=BG, padx=14, pady=10)
+        self.resizable(False, False)
+        self.transient(app.root)
+        self.attributes("-topmost", True)
+
+        # 搜索行
+        top = tk.Frame(self, bg=BG)
+        top.pack(fill="x")
+        tk.Label(top, text="搜索", bg=BG, fg=FG,
+                 font=("Microsoft YaHei UI", 9)).pack(side="left")
+        self.q_var = tk.StringVar()
+        ent = tk.Entry(top, textvariable=self.q_var, width=22, bg="#2a2f38",
+                       fg=FG, insertbackground=FG, relief="flat")
+        ent.pack(side="left", padx=(6, 10))
+        ent.bind("<Return>", lambda e: self._first_page())
+        self.q_var.trace_add("write", lambda *_: self._debounce())
+        self.installed_only = tk.BooleanVar(value=False)
+        tk.Checkbutton(top, text="只看已安装", variable=self.installed_only,
+                       command=self._first_page, bg=BG, fg=FG,
+                       selectcolor="#2a2f38", activebackground=BG,
+                       activeforeground=FG,
+                       font=("Microsoft YaHei UI", 8)).pack(side="right")
+        tk.Button(top, text="刷新", command=self._first_page, bg="#3a4048",
+                  fg=FG, relief="flat",
+                  font=("Microsoft YaHei UI", 8)).pack(side="right", padx=(0, 8))
+
+        # 筛选行
+        filt = tk.Frame(self, bg=BG)
+        filt.pack(fill="x", pady=(8, 6))
+        self.kind_var = tk.StringVar(value=P_KINDS[0][0])
+        self.vibe_var = tk.StringVar(value=P_VIBES[0][0])
+        self.sort_var = tk.StringVar(value=P_SORTS[0][0])
+        self._kind_map = dict(P_KINDS)
+        self._vibe_map = dict(P_VIBES)
+        self._sort_map = dict(P_SORTS)
+        for label, var, options in (("类型", self.kind_var, P_KINDS),
+                                    ("气质", self.vibe_var, P_VIBES),
+                                    ("排序", self.sort_var, P_SORTS)):
+            tk.Label(filt, text=label, bg=BG, fg=GRAY,
+                     font=("Microsoft YaHei UI", 8)).pack(side="left", padx=(0, 3))
+            self._option_menu(filt, var, options,
+                              self._first_page).pack(side="left", padx=(0, 10))
+
+        # 结果滚动区
+        wrap = tk.Frame(self, bg=BG)
+        wrap.pack(fill="both", expand=True)
+        self.canvas = tk.Canvas(wrap, width=590, height=370, bg=CARD,
+                                highlightthickness=0, bd=0)
+        bar = tk.Scrollbar(wrap, orient="vertical", command=self.canvas.yview)
+        self.canvas.configure(yscrollcommand=bar.set)
+        bar.pack(side="right", fill="y")
+        self.canvas.pack(side="left", fill="both", expand=True)
+        self.rows = tk.Frame(self.canvas, bg=CARD)
+        self._rows_item = self.canvas.create_window(0, 0, anchor="nw",
+                                                    window=self.rows)
+        self.rows.bind("<Configure>", lambda e: self.canvas.configure(
+            scrollregion=self.canvas.bbox("all")))
+        self.canvas.bind("<Configure>", lambda e: self.canvas.itemconfig(
+            self._rows_item, width=e.width))
+        self.canvas.bind("<MouseWheel>", self._on_wheel)
+
+        # 翻页 + 状态
+        nav = tk.Frame(self, bg=BG)
+        nav.pack(fill="x", pady=(6, 0))
+        self.prev_btn = tk.Button(nav, text="◀ 上一页", command=self._prev_page,
+                                  bg="#3a4048", fg=FG, relief="flat",
+                                  font=("Microsoft YaHei UI", 8))
+        self.prev_btn.pack(side="left")
+        self.page_lbl = tk.Label(nav, text="", bg=BG, fg=GRAY,
+                                 font=("Microsoft YaHei UI", 8))
+        self.page_lbl.pack(side="left", padx=8)
+        self.next_btn = tk.Button(nav, text="下一页 ▶", command=self._next_page,
+                                  bg="#3a4048", fg=FG, relief="flat",
+                                  font=("Microsoft YaHei UI", 8))
+        self.next_btn.pack(side="left")
+        self.status_lbl = tk.Label(nav, text="", bg=BG, fg=GRAY, anchor="e",
+                                   font=("Microsoft YaHei UI", 8))
+        self.status_lbl.pack(side="right")
+
+        tk.Label(self, text="素材来自 petdex.dev，版权归原作者；下载后保存在程序目录的 assets/pets/ 下。",
+                 bg=BG, fg=GRAY, font=("Microsoft YaHei UI", 7)).pack(
+                     anchor="w", pady=(6, 0))
+
+        self.update_idletasks()
+        sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+        x = max(20, min(app.root.winfo_x() + 20, sw - 660))
+        y = max(20, min(app.root.winfo_y() + 20, sh - 590))
+        self.geometry(f"620x560+{x}+{y}")
+
+        self._refresh_installed()
+        self._first_page()
+        self._poll_id = self.after(80, self._poll)
+
+    # ---- 小部件 ----
+    @staticmethod
+    def _option_menu(parent, var, options, command):
+        menu = tk.OptionMenu(parent, var, *[label for label, _ in options],
+                             command=lambda _v: command())
+        menu.config(bg="#2a2f38", fg=FG, activebackground="#33414f",
+                    activeforeground=FG, relief="flat", highlightthickness=0,
+                    font=("Microsoft YaHei UI", 8))
+        menu["menu"].config(bg="#2a2f38", fg=FG)
+        return menu
+
+    @staticmethod
+    def _button(parent, text, command, accent=False):
+        return tk.Button(
+            parent, text=text, command=command, relief="flat",
+            bg=ACCENT if accent else "#3a4048",
+            fg="#111" if accent else FG,
+            font=("Microsoft YaHei UI", 8, "bold" if accent else "normal"),
+            padx=6, pady=2)
+
+    def _on_wheel(self, event):
+        try:
+            self.canvas.yview_scroll(-1 if event.delta > 0 else 1, "units")
+        except tk.TclError:
+            pass
+
+    def _bind_wheel(self, widget):
+        widget.bind("<MouseWheel>", self._on_wheel)
+        for child in widget.winfo_children():
+            self._bind_wheel(child)
+
+    def _status(self, text, color=GRAY):
+        try:
+            self.status_lbl.config(text=text, fg=color)
+        except tk.TclError:
+            pass
+
+    # ---- 数据刷新 ----
+    def _refresh_installed(self):
+        try:
+            self._installed = {info["id"]: info
+                               for info in petdex.list_installed()}
+        except Exception:
+            self._installed = {}
+
+    def _debounce(self):
+        if self._debounce_id:
+            try:
+                self.after_cancel(self._debounce_id)
+            except tk.TclError:
+                pass
+        self._debounce_id = self.after(350, self._first_page)
+
+    def _first_page(self):
+        if self.installed_only.get():
+            self._show_installed()
+        else:
+            self._fetch_page(0, reset=True)
+
+    def _fetch_page(self, cursor, reset=False):
+        if reset:
+            self._cursors = [0]
+            self._page = 0
+        self._gen += 1
+        gen = self._gen
+        self._page_data = None
+        self._clear_rows()
+        self._status("搜索中…")
+        self.page_lbl.config(text="")
+        params = {
+            "q": self.q_var.get(),
+            "kinds": (self._kind_map.get(self.kind_var.get(), ""),),
+            "vibes": (self._vibe_map.get(self.vibe_var.get(), ""),),
+            "sort": self._sort_map.get(self.sort_var.get(), "installed"),
+        }
+        threading.Thread(target=self._search_worker,
+                         args=(gen, params, cursor), daemon=True).start()
+
+    def _search_worker(self, gen, params, cursor):
+        try:
+            page = petdex.search(cursor=cursor, limit=30, **params)
+        except Exception as exc:
+            self._queue.put(("search_err", gen, str(exc)))
+        else:
+            self._queue.put(("search_ok", gen, page))
+
+    def _prev_page(self):
+        if self._page <= 0:
+            return
+        self._page -= 1
+        self._cursors.pop()
+        self._fetch_page(self._cursors[-1])
+
+    def _next_page(self):
+        page = self._page_data
+        if page is None or page.next_cursor is None:
+            return
+        self._cursors.append(page.next_cursor)
+        self._page += 1
+        self._fetch_page(page.next_cursor)
+
+    # ---- 队列轮询 ----
+    def _poll(self):
+        if self._closed:
+            return
+        try:
+            while True:
+                self._handle(self._queue.get_nowait())
+        except queue.Empty:
+            pass
+        except tk.TclError:
+            return
+        if not self._closed:
+            try:
+                self._poll_id = self.after(80, self._poll)
+            except tk.TclError:
+                pass
+
+    def _handle(self, msg):
+        kind = msg[0]
+        if kind == "search_ok":
+            _, gen, page = msg
+            if gen == self._gen:
+                self._render_results(page)
+        elif kind == "search_err":
+            _, gen, err = msg
+            if gen == self._gen:
+                self._status(f"搜索失败：{err}", P_ERROR)
+        elif kind == "thumb":
+            _, gen, slug, data = msg
+            if gen == self._gen:
+                self._apply_thumb(slug, data)
+        elif kind == "progress":
+            _, _gen, slug, text = msg
+            if not self._closed and slug == self._installing_slug:
+                self._install_text = text
+                self._set_row_install_state(slug)
+        elif kind == "install_ok":
+            _, _gen, slug, name, display = msg
+            if slug != self._installing_slug:
+                return
+            self._busy = False
+            self._installing_slug = None
+            self._install_text = ""
+            self._refresh_installed()
+            self._refresh_install_buttons()
+            switched = self.app.apply_skin(name)
+            self._rerender_current()
+            if switched:
+                self._status(f"已安装并切换到 {display}", GREEN)
+                pet = getattr(self.app, "pet", None)
+                if pet is not None:
+                    try:
+                        pet._say("你好呀！")
+                    except Exception:
+                        pass
+            else:
+                self._status("安装完成，但切换皮肤失败", P_ERROR)
+        elif kind == "install_err":
+            _, _gen, slug, _display, err = msg
+            if slug != self._installing_slug:
+                return
+            self._busy = False
+            self._installing_slug = None
+            self._install_text = ""
+            self._status(f"安装失败：{err}", P_ERROR)
+            self._refresh_install_buttons()
+
+    # ---- 结果渲染 ----
+    def _clear_rows(self):
+        for widget in self.rows.winfo_children():
+            widget.destroy()
+        self._row_thumbs = {}
+        self._row_buttons = {}
+
+    def _set_row_install_state(self, slug):
+        """把当前安装状态同步到某一行按钮（行可能已被重建）。"""
+        entry = self._row_buttons.get(slug)
+        if entry is None:
+            return
+        btn, can_install = entry
+        if slug == self._installing_slug:
+            text, enabled = (self._install_text or "准备中…"), False
+        elif self._busy:
+            text, enabled = "安装并使用", False
+        else:
+            text, enabled = "安装并使用", can_install
+        try:
+            btn.config(text=text, state="normal" if enabled else "disabled")
+        except tk.TclError:
+            pass
+
+    def _refresh_install_buttons(self):
+        for slug in list(self._row_buttons):
+            self._set_row_install_state(slug)
+
+    def _render_results(self, page):
+        self._page_data = page
+        self._clear_rows()
+        self.canvas.yview_moveto(0)
+        for pet in page.pets:
+            self._build_search_row(pet)
+        self.page_lbl.config(text=f"第 {self._page + 1} 页 · 共 {page.total} 只")
+        self.prev_btn.config(state="normal" if self._page > 0 else "disabled")
+        self.next_btn.config(
+            state="normal" if page.next_cursor is not None else "disabled")
+        if page.pets:
+            self._status(f"本页 {len(page.pets)} 只")
+        else:
+            self._status("没有找到匹配的桌宠")
+        pending = [p.slug for p in page.pets
+                   if p.slug not in self._thumb_bytes]
+        if pending:
+            gen = self._gen
+            threading.Thread(target=self._thumb_worker,
+                             args=(gen, pending), daemon=True).start()
+
+    def _thumb_worker(self, gen, slugs):
+        """缩略图并发抓取（最多 6 路），结果仍经队列回主线程渲染。"""
+        def one(slug):
+            if self._closed or gen != self._gen:
+                return
+            self._queue.put(("thumb", gen, slug, petdex.fetch_thumb(slug)))
+
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            list(pool.map(one, slugs))
+
+    def _apply_thumb(self, slug, data):
+        self._thumb_bytes[slug] = data or b""
+        if not data or slug in self._thumb_photos:
+            return
+        try:
+            from PIL import Image, ImageTk
+            img = Image.open(io.BytesIO(data))
+            img.load()
+            img = img.convert("RGBA")
+            img.thumbnail((72, 72), Image.Resampling.LANCZOS)
+            photo = ImageTk.PhotoImage(img, master=self)
+        except Exception:
+            return
+        self._thumb_photos[slug] = photo
+        label = self._row_thumbs.get(slug)
+        if label is not None:
+            try:
+                label.config(image=photo, text="")
+            except tk.TclError:
+                pass
+
+    def _local_photo(self, path):
+        if not path:
+            return None
+        if path in self._local_photos:
+            return self._local_photos[path]
+        photo = None
+        try:
+            from PIL import Image, ImageTk
+            img = Image.open(path)
+            img.load()
+            img = img.convert("RGBA")
+            img.thumbnail((72, 72), Image.Resampling.LANCZOS)
+            photo = ImageTk.PhotoImage(img, master=self)
+        except Exception:
+            photo = None
+        self._local_photos[path] = photo
+        return photo
+
+    def _thumb_holder(self, row, text, photo=None):
+        holder = tk.Frame(row, width=84, height=84, bg=TROUGH)
+        holder.pack(side="left", padx=(4, 8), pady=4)
+        holder.pack_propagate(False)
+        label = tk.Label(holder, bg=TROUGH, fg=GRAY, text=text,
+                         font=("Microsoft YaHei UI", 18, "bold"))
+        label.pack(fill="both", expand=True)
+        if photo is not None:
+            label.config(image=photo, text="")
+        return label
+
+    def _build_search_row(self, pet):
+        try:
+            dir_name = petdex.skin_dir_name(pet.slug)
+        except Exception:
+            dir_name = None
+        installed = bool(dir_name and dir_name in self._installed)
+        current = installed and self.app.cfg.get("pet_skin") == dir_name
+
+        row = tk.Frame(self.rows, bg=CARD)
+        row.pack(fill="x", padx=6, pady=3)
+        thumb = self._thumb_holder(row, (pet.display_name or "?")[:1],
+                                   self._thumb_photos.get(pet.slug))
+        self._row_thumbs[pet.slug] = thumb
+
+        info = tk.Frame(row, bg=CARD)
+        info.pack(side="left", fill="x", expand=True)
+        tk.Label(info, text=pet.display_name, bg=CARD, fg=FG, anchor="w",
+                 font=("Microsoft YaHei UI", 10, "bold")).pack(anchor="w")
+        kind = P_KIND_CN.get(pet.kind, pet.kind or "?")
+        tk.Label(info, text=f"{pet.author or '未知作者'} · {kind} · "
+                            f"{self._count_text(pet.installs)} 次安装",
+                 bg=CARD, fg=GRAY, anchor="w",
+                 font=("Microsoft YaHei UI", 8)).pack(anchor="w")
+        tk.Button(info, text="查看详情 ↗", relief="flat", bg=CARD, fg=ACCENT,
+                  padx=0, font=("Microsoft YaHei UI", 8),
+                  command=lambda u=pet.page_url: webbrowser.open(u)).pack(anchor="w")
+
+        btns = tk.Frame(row, bg=CARD)
+        btns.pack(side="right", padx=(4, 4))
+        if installed:
+            if current:
+                tk.Button(btns, text="使用中", state="disabled", bg="#2f353f",
+                          fg=GRAY, disabledforeground=GRAY, relief="flat",
+                          font=("Microsoft YaHei UI", 8)).pack(fill="x")
+            else:
+                self._button(btns, "使用",
+                             lambda i=dir_name, d=pet.display_name: self._use(i, d),
+                             accent=True).pack(fill="x")
+            self._button(btns, "删除",
+                         lambda i=dir_name, d=pet.display_name: self._delete(i, d)
+                         ).pack(fill="x", pady=(4, 0))
+        else:
+            btn = self._button(btns, "安装并使用",
+                               lambda p=pet: self._install(p), accent=True)
+            btn.config(disabledforeground="#111")
+            btn.pack(fill="x")
+            self._row_buttons[pet.slug] = (btn, bool(dir_name))
+            self._set_row_install_state(pet.slug)
+        self._bind_wheel(row)
+
+    @staticmethod
+    def _count_text(n):
+        return f"{n / 10000:.1f}万" if n >= 10000 else str(n)
+
+    def _show_installed(self):
+        self._gen += 1
+        self._clear_rows()
+        self._refresh_installed()
+        current = self.app.cfg.get("pet_skin") or ""
+        builtin_thumb = ""
+        try:
+            from pet_skin import find_skin_dir
+            base = find_skin_dir()
+            if base:
+                candidate = os.path.join(base, "mini.png")
+                builtin_thumb = candidate if os.path.isfile(candidate) else ""
+        except Exception:
+            pass
+
+        self._build_local_row("", "小鲸娘", "内置皮肤", "", builtin_thumb,
+                              current == "", builtin=True)
+        entries = sorted(self._installed.values(),
+                         key=lambda i: i.get("display_name", ""))
+        for info in entries:
+            skin_id = info["id"]
+            sub = "已安装"
+            if info.get("author"):
+                sub = f"{info['author']} · 已安装"
+            if info.get("error"):
+                sub = f"清单损坏：{info['error']}"
+            self._build_local_row(skin_id, info.get("display_name", skin_id),
+                                  sub, info.get("page", ""), info.get("thumb", ""),
+                                  current == skin_id, builtin=False,
+                                  broken=bool(info.get("error")))
+        self.prev_btn.config(state="disabled")
+        self.next_btn.config(state="disabled")
+        self.page_lbl.config(text="本地")
+        self._status(f"已安装 {len(entries) + 1} 只")
+
+    def _build_local_row(self, skin_id, display, sub, page_url, thumb_path,
+                         current, builtin=False, broken=False):
+        row = tk.Frame(self.rows, bg=CARD)
+        row.pack(fill="x", padx=6, pady=3)
+        self._thumb_holder(row, (display or "?")[:1],
+                           self._local_photo(thumb_path))
+        info = tk.Frame(row, bg=CARD)
+        info.pack(side="left", fill="x", expand=True)
+        tk.Label(info, text=display, bg=CARD, fg=FG, anchor="w",
+                 font=("Microsoft YaHei UI", 10, "bold")).pack(anchor="w")
+        tk.Label(info, text=sub, bg=CARD, fg=P_ERROR if broken else GRAY,
+                 anchor="w", font=("Microsoft YaHei UI", 8)).pack(anchor="w")
+        if page_url:
+            tk.Button(info, text="查看详情 ↗", relief="flat", bg=CARD, fg=ACCENT,
+                      padx=0, font=("Microsoft YaHei UI", 8),
+                      command=lambda u=page_url: webbrowser.open(u)
+                      ).pack(anchor="w")
+
+        btns = tk.Frame(row, bg=CARD)
+        btns.pack(side="right", padx=(4, 4))
+        if current:
+            tk.Button(btns, text="使用中", state="disabled", bg="#2f353f",
+                      fg=GRAY, disabledforeground=GRAY, relief="flat",
+                      font=("Microsoft YaHei UI", 8)).pack(fill="x")
+        elif not broken:
+            self._button(btns, "使用",
+                         lambda i=skin_id, d=display: self._use(i, d),
+                         accent=True).pack(fill="x")
+        if not builtin and not broken:
+            self._button(btns, "删除",
+                         lambda i=skin_id, d=display: self._delete(i, d)
+                         ).pack(fill="x", pady=(4, 0))
+        self._bind_wheel(row)
+
+    def _rerender_current(self):
+        if self.installed_only.get():
+            self._show_installed()
+        elif self._page_data is not None:
+            self._render_results(self._page_data)
+
+    # ---- 操作 ----
+    def _install(self, pet):
+        if self._busy:
+            return
+        self._busy = True
+        self._installing_slug = pet.slug
+        self._install_text = "准备中…"
+        self._refresh_install_buttons()
+        gen = self._gen
+        thumb = self._thumb_bytes.get(pet.slug) or None
+
+        def work():
+            try:
+                name, display = petdex.install(
+                    pet, thumb_bytes=thumb,
+                    progress=lambda msg: self._queue.put(
+                        ("progress", gen, pet.slug, msg)))
+            except Exception as exc:
+                self._queue.put(
+                    ("install_err", gen, pet.slug, pet.display_name, str(exc)))
+            else:
+                self._queue.put(("install_ok", gen, pet.slug, name, display))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _use(self, skin_id, display):
+        if self._busy:
+            return
+        if self.app.apply_skin(skin_id):
+            self._status(f"已切换为 {display}", GREEN)
+        else:
+            self._status("切换失败，已保留原桌宠", P_ERROR)
+        self._rerender_current()
+
+    def _delete(self, skin_id, display):
+        if self._busy:
+            return
+        if not messagebox.askyesno(
+                "WorkTimer", f"删除「{display}」？\n本地素材会被移除。",
+                parent=self):
+            return
+        try:
+            petdex.uninstall(skin_id)
+        except Exception as exc:
+            self._status(str(exc), P_ERROR)
+            return
+        if self.app.cfg.get("pet_skin") == skin_id:
+            self.app.apply_skin("")
+        self._refresh_installed()
+        self._status(f"已删除 {display}")
+        self._rerender_current()
+
+    # ---- 生命周期 ----
+    def destroy(self):
+        if self._closed:
+            return
+        self._closed = True
+        self._gen += 1
+        for aid in (self._poll_id, self._debounce_id):
+            if aid:
+                try:
+                    self.after_cancel(aid)
+                except tk.TclError:
+                    pass
+        self._poll_id = self._debounce_id = None
+        super().destroy()
+
+
+# ---------------------------------------------------------------- 入口
+
+def main():
+    root = tk.Tk()
+    FloatingWindow(root)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()
