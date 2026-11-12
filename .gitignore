@@ -223,3 +223,7 @@ __marimo__/
 # WorkTimer 本地运行数据与旧备份
 worktimer_config.json
 work_timer.py.bak*
+ai_cache/
+
+.idea
+./docs

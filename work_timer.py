@@ -26,6 +26,8 @@ try:                      # 桌宠库依赖 Pillow；缺失时主程序仍可正
 except Exception:         # noqa: BLE001 - 任何导入失败都降级为“库不可用”
     petdex = None
 
+import pet_ai             # 可选 AI 接入；纯标准库，无网络副作用
+
 
 def rr_points(x1, y1, x2, y2, r):
     """圆角矩形多边形的点集（配合 create_polygon(smooth=True) 使用）。"""
@@ -85,6 +87,8 @@ DEFAULT_CONFIG = {
     # 健康提醒（仅工作时段生效；下次提醒时间等运行时状态不入库）
     "reminder_enabled": True,
     "reminder_interval_min": 60,  # 分钟，5~240
+    # 可选 AI 接入（OpenAI 兼容）；enabled=False 时完全不发请求
+    "ai": dict(pet_ai.DEFAULT_AI_CONFIG),
 }
 
 # 健康提醒文案：每次随机挑一条
@@ -146,6 +150,8 @@ def load_config():
     except (TypeError, ValueError):
         interval = 60
     cfg["reminder_interval_min"] = max(5, min(240, interval))
+    # AI 配置允许缺省/手改错误类型，统一整理成完整结构
+    cfg["ai"] = pet_ai.clean_ai_config(cfg.get("ai"))
     return cfg
 
 
@@ -757,6 +763,12 @@ class FloatingWindow:
                 pass
             self.pet = None
         self._close_reminder_dialog()
+        for win in list(self.root.winfo_children()):
+            if isinstance(win, PetChatDialog):
+                try:
+                    win.destroy()
+                except tk.TclError:
+                    pass
         self.root.destroy()
 
     # ---- 每秒刷新 ----
@@ -1015,6 +1027,19 @@ class FloatingWindow:
         self._reminder_last_state = None
         if not self.cfg.get("reminder_enabled", True):
             self._close_reminder_dialog()
+        # AI 配置变化：桌宠重新加载台词缓存，已打开的聊天窗口切换可用状态
+        pet = self.pet
+        if pet is not None and not getattr(pet, "_closed", True):
+            try:
+                pet.on_ai_config_changed()
+            except Exception:
+                pass
+        for win in list(self.root.winfo_children()):
+            if isinstance(win, PetChatDialog):
+                try:
+                    win.on_config_changed()
+                except tk.TclError:
+                    pass
         self._refresh()
 
 
@@ -1140,6 +1165,14 @@ class BigFishPet(tk.Toplevel):
         self._last_quote = None
         self._last_action_quotes = {}   # 动作名 -> 上次说的台词
         self._fx_id = 0
+        # 可选 AI：当前皮肤专属台词缓存、角色描述、生成任务队列
+        self._ai_quotes = {}
+        self._ai_meta = dict(pet_ai.DEFAULT_META)
+        self._ai_queue = queue.Queue()
+        self._ai_generating = False
+        self._ai_gen_token = 0
+        self._chat_dialog = None
+        self._init_ai_state()
 
         self.overrideredirect(True)
         self.attributes("-topmost", True)
@@ -1210,6 +1243,15 @@ class BigFishPet(tk.Toplevel):
 
     def destroy(self):
         self._closed = True
+        self._ai_generating = False
+        self._ai_gen_token += 1
+        dlg = getattr(self, "_chat_dialog", None)
+        if dlg is not None:
+            try:
+                dlg.destroy()
+            except tk.TclError:
+                pass
+            self._chat_dialog = None
         for aid in self._afters:
             try:
                 self.after_cancel(aid)
@@ -1287,6 +1329,20 @@ class BigFishPet(tk.Toplevel):
             label="桌宠库…",
             command=lambda: self.app.root.after(20, self.app._open_petdex))
         menu.add_cascade(label="动作", menu=self._build_action_menu(menu))
+        menu.add_command(
+            label="和 TA 聊天…",
+            command=lambda: self.app.root.after(20, self._open_chat))
+        ready = pet_ai.is_ai_ready(self.app.cfg.get("ai"))
+        if self._ai_generating:
+            gen_label, gen_state = "正在生成专属台词…", "disabled"
+        elif ready:
+            gen_label, gen_state = "生成专属台词…", "normal"
+        else:
+            gen_label = "生成专属台词…（需先配置 AI）"
+            gen_state = "disabled"
+        menu.add_command(label=gen_label, state=gen_state,
+                         command=lambda: self.app.root.after(
+                             20, self._generate_ai_quotes))
         menu.add_separator()
         menu.add_cascade(label="切换桌宠", menu=switch)
         menu.add_separator()
@@ -1541,8 +1597,9 @@ class BigFishPet(tk.Toplevel):
         return self._last_quote
 
     def _pick_action_quote(self, name):
-        """为动作挑一句专属台词；未配置的动作返回 None。"""
-        pool = ACTION_QUOTES.get(name) or ()
+        """为动作挑一句专属台词；优先 AI 缓存，未配置时用内置台词。"""
+        pool = ((self._ai_quotes.get(name) if self._ai_quotes else None)
+                or ACTION_QUOTES.get(name) or ())
         if not pool:
             return None
         last = self._last_action_quotes.get(name)
@@ -1551,6 +1608,108 @@ class BigFishPet(tk.Toplevel):
         text = random.choice(pool)
         self._last_action_quotes[name] = text
         return text
+
+    # ---- AI 台词 / 聊天 ----
+    def _init_ai_state(self):
+        """载入当前角色的描述与 AI 台词缓存；失败时静默回退静态台词。"""
+        try:
+            skin_dir = self.app._selected_skin_dir()
+            if not skin_dir:
+                from pet_skin import find_skin_dir
+                skin_dir = find_skin_dir()
+            name = str(self.skin.manifest.get("display_name") or "")
+            self._ai_meta = pet_ai.character_meta(skin_dir, display_name=name)
+        except Exception:
+            self._ai_meta = dict(pet_ai.DEFAULT_META)
+        self._load_ai_quotes()
+
+    def _load_ai_quotes(self):
+        cfg = self.app.cfg.get("ai")
+        if pet_ai.is_ai_ready(cfg):
+            self._ai_quotes = pet_ai.load_cached_quotes(self._ai_meta)
+        else:
+            self._ai_quotes = {}
+        self._last_action_quotes.clear()
+
+    def on_ai_config_changed(self):
+        """设置保存后刷新缓存与聊天可用状态，并作废进行中的生成。"""
+        if self._closed:
+            return
+        self._ai_gen_token += 1
+        self._ai_generating = False
+        self._load_ai_quotes()
+        dlg = self._chat_dialog
+        if dlg is not None and not getattr(dlg, "_closed", True):
+            try:
+                dlg.on_config_changed()
+            except tk.TclError:
+                pass
+
+    def _open_chat(self):
+        if self._closed:
+            return
+        dlg = self._chat_dialog
+        if dlg is not None and not getattr(dlg, "_closed", True):
+            try:
+                dlg.deiconify()
+                dlg.lift()
+                dlg.focus_force()
+                return
+            except tk.TclError:
+                self._chat_dialog = None
+        self._chat_dialog = PetChatDialog(self.app, self)
+
+    def _generate_ai_quotes(self):
+        if self._closed or self._ai_generating:
+            return
+        cfg = pet_ai.clean_ai_config(self.app.cfg.get("ai"))
+        if not pet_ai.is_ai_ready(cfg):
+            self._say("还没有配置 AI 呀，先去设置里填一下吧～")
+            return
+        self._ai_generating = True
+        token = self._ai_gen_token
+        self._say("正在酝酿专属台词…")
+        threading.Thread(
+            target=self._ai_quotes_worker,
+            args=(cfg, dict(self._ai_meta), token),
+            daemon=True).start()
+        self._schedule(120, self._poll_ai_quotes)
+
+    def _ai_quotes_worker(self, cfg, meta, token):
+        """后台生成台词；只做网络/解析/写缓存，不碰 Tk。"""
+        try:
+            quotes = pet_ai.generate_action_quotes(cfg, meta)
+        except pet_ai.AIError as exc:
+            self._ai_queue.put(("quotes_err", token, str(exc)))
+        except Exception:
+            self._ai_queue.put(("quotes_err", token, "生成失败，请稍后再试。"))
+        else:
+            ok = pet_ai.save_cached_quotes(
+                meta, quotes, model=str(cfg.get("model") or ""))
+            self._ai_queue.put(("quotes_ok", token, quotes, ok))
+
+    def _poll_ai_quotes(self):
+        if self._closed:
+            return
+        try:
+            while True:
+                msg = self._ai_queue.get_nowait()
+                kind, token = msg[0], msg[1]
+                if token != self._ai_gen_token:
+                    continue
+                if kind == "quotes_ok":
+                    self._ai_quotes = msg[2]
+                    self._last_action_quotes.clear()
+                    self._ai_generating = False
+                    self._say("专属台词已更新～" if msg[3]
+                              else "台词已生效，但缓存写入失败")
+                else:
+                    self._ai_generating = False
+                    self._say(pet_ai.short_reply(str(msg[2]), 40))
+        except queue.Empty:
+            pass
+        if self._ai_generating:
+            self._schedule(120, self._poll_ai_quotes)
 
     # ---- 互动 ----
     def _interact(self):
@@ -1752,6 +1911,515 @@ class BigFishPet(tk.Toplevel):
         self._schedule(50, lambda: self._animate_fx(item, dx, steps + 1))
 
 
+class PetChatDialog(tk.Toplevel):
+    """和当前桌宠聊天：近期原文 + 早期摘要 + 长期记忆，请求都在后台线程。"""
+
+    MAX_INPUT_CHARS = 2000
+
+    def __init__(self, app, pet):
+        super().__init__(app.root)
+        self.app = app
+        self.pet = pet
+        self.meta = dict(getattr(pet, "_ai_meta", pet_ai.DEFAULT_META))
+        self._name = self.meta.get("display_name") or "桌宠"
+        self._closed = False
+        self._busy = False
+        self._closing = False
+        self._prompting = False
+        self._gen = 0
+        self._save_gen = 0
+        self._save_cancel = None
+        self._save_lock = threading.Lock()
+        self._pending_memory_summary = ""
+        self._memory_text = ""
+        self._memory_count = 0
+        self._memory_omitted = 0
+        self._session = None
+        self._queue = queue.Queue()
+        self._poll_id = None
+        state = getattr(app, "_last_state", "working")
+        try:
+            pet_ai.cleanup_stale_chat_sessions()
+            pet_ai.cleanup_old_chat_memories()
+            (self._memory_text,
+             self._memory_count,
+             self._memory_omitted) = pet_ai.load_chat_memories(self.meta)
+        except Exception:
+            self._memory_text = ""
+            self._memory_count = 0
+            self._memory_omitted = 0
+
+        self.title(f"和 {self._name} 聊天")
+        self.configure(bg=BG, padx=12, pady=10)
+        self.resizable(True, True)
+        self.transient(app.root)
+        self.attributes("-topmost", True)
+        self.protocol("WM_DELETE_WINDOW", self._close)
+        self.bind("<Escape>", lambda _e: self._close())
+
+        header = tk.Frame(self, bg=BG)
+        header.pack(fill="x")
+        tk.Label(header, text=self._name, fg=ACCENT, bg=BG,
+                 font=("Microsoft YaHei UI", 12, "bold")).pack(side="left")
+        tk.Label(header, text="AI 桌宠 · 近期原文 + 早期摘要",
+                 fg=GRAY, bg=BG,
+                 font=("Microsoft YaHei UI", 8)).pack(side="left", padx=(8, 0))
+
+        body = tk.Frame(self, bg=BG)
+        body.pack(fill="both", expand=True, pady=(8, 6))
+        self.transcript = tk.Text(
+            body, width=46, height=18, wrap="word", bg=CARD, fg=FG,
+            insertbackground=FG, relief="flat", state="disabled",
+            padx=10, pady=8, font=("Microsoft YaHei UI", 9))
+        scroll = tk.Scrollbar(body, command=self.transcript.yview)
+        self.transcript.configure(yscrollcommand=scroll.set)
+        scroll.pack(side="right", fill="y")
+        self.transcript.pack(side="left", fill="both", expand=True)
+        self.transcript.tag_configure("user", foreground=ACCENT)
+        self.transcript.tag_configure("assistant", foreground=FG)
+        self.transcript.tag_configure("error", foreground=P_ERROR)
+        self.transcript.tag_configure("hint", foreground=GRAY)
+
+        self.notice = tk.Frame(self, bg=BG)
+        tk.Label(self.notice, text="还没有启用 AI。配置好后，就能和 TA 聊天啦～",
+                 fg=GRAY, bg=BG,
+                 font=("Microsoft YaHei UI", 9)).pack(anchor="w")
+        tk.Button(self.notice, text="打开设置", relief="flat", bg="#3a4048",
+                  fg=FG, command=self.app._open_settings).pack(
+                      anchor="w", pady=(6, 0))
+
+        self.composer = tk.Frame(self, bg=BG)
+        self.entry = tk.Entry(self.composer, width=36, bg="#2a2f38", fg=FG,
+                              insertbackground=FG, relief="flat",
+                              font=("Microsoft YaHei UI", 9))
+        self.entry.pack(side="left", fill="x", expand=True, ipady=4)
+        self.entry.bind("<Return>", self._on_enter)
+        self.send_btn = tk.Button(self.composer, text="发送", width=6,
+                                  relief="flat", bg=ACCENT, fg="#111",
+                                  command=self._send)
+        self.send_btn.pack(side="left", padx=(6, 0))
+        self.clear_btn = tk.Button(self.composer, text="清空", width=6,
+                                   relief="flat", bg="#3a4048", fg=FG,
+                                   command=self._clear)
+        self.clear_btn.pack(side="left", padx=(6, 0))
+        self.status_lbl = tk.Label(self, text="", fg=GRAY, bg=BG,
+                                   font=("Microsoft YaHei UI", 8))
+        tk.Label(self, text="Enter 发送，Esc 关闭", fg=GRAY, bg=BG,
+                 font=("Microsoft YaHei UI", 8)).pack(anchor="w", pady=(4, 0))
+
+        self.update_idletasks()
+        x = max(0, app.root.winfo_x() + 60)
+        y = max(0, app.root.winfo_y() + 60)
+        self.geometry(f"440x520+{x}+{y}")
+        self.minsize(360, 360)
+        try:
+            self._session = pet_ai.ChatSession(self.meta, state=state)
+        except Exception:
+            self._session = None
+        self._poll_id = self.after(100, self._poll)
+        self.on_config_changed()
+        hint = f"和 {self._name} 说点什么吧～"
+        if self._memory_count:
+            hint += f"（已载入 {self._memory_count} 条长期记忆"
+            if self._memory_omitted:
+                hint += "，更早记忆已省略"
+            hint += "）"
+        self._append("hint", hint)
+
+    # ---- 显示 ----
+    def _append(self, tag, text):
+        try:
+            self.transcript.config(state="normal")
+            if self.transcript.index("end-1c") != "1.0":
+                self.transcript.insert("end", "\n")
+            self.transcript.insert("end", text, tag)
+            self.transcript.config(state="disabled")
+            self.transcript.see("end")
+        except tk.TclError:
+            pass
+
+    def on_config_changed(self):
+        if self._closed:
+            return
+        cfg = pet_ai.clean_ai_config(self.app.cfg.get("ai"))
+        ready = pet_ai.is_ai_ready(cfg)
+        locked = self._closing
+        try:
+            if ready:
+                self.notice.pack_forget()
+                self.composer.pack(fill="x")
+                self.status_lbl.pack(anchor="w", pady=(2, 0))
+                self.entry.config(state="disabled" if locked else "normal")
+                self.clear_btn.config(
+                    state="disabled" if locked else "normal")
+                self.send_btn.config(
+                    state="disabled" if (self._busy or locked) else "normal")
+                if not locked:
+                    self.entry.focus_set()
+            else:
+                self.composer.pack_forget()
+                self.status_lbl.pack_forget()
+                self.notice.pack(fill="x")
+        except tk.TclError:
+            pass
+
+    def _set_status(self, text, color=GRAY):
+        try:
+            self.status_lbl.config(text=text, fg=color)
+        except tk.TclError:
+            pass
+
+    # ---- 发送 / 接收 ----
+    def _on_enter(self, _event):
+        self._send()
+        return "break"
+
+    def _send(self):
+        if self._busy or self._closed or self._closing:
+            return
+        cfg = pet_ai.clean_ai_config(self.app.cfg.get("ai"))
+        if not pet_ai.is_ai_ready(cfg):
+            self.on_config_changed()
+            return
+        text = self.entry.get().strip()[:self.MAX_INPUT_CHARS]
+        if not text:
+            return
+        self.entry.delete(0, "end")
+        state = getattr(self.app, "_last_state", "working")
+        system_prompt = pet_ai.build_chat_system_prompt(
+            self.meta, state, reply_length=cfg["chat_reply_length"])
+        session = self._session
+        if session is not None:
+            session.append("user", text)
+            session.save()
+        self._append("user", f"你：{text}")
+        self._busy = True
+        self.send_btn.config(state="disabled")
+        self._set_status(f"{self._name} 正在思考…", ACCENT)
+        self._gen += 1
+        gen = self._gen
+        snapshot = {
+            "cfg": cfg,
+            "system_prompt": system_prompt,
+            "memory_text": self._memory_text,
+            "summary": session.summary if session else "",
+            "summarized_count": session.summarized_count if session else 0,
+            "messages": session.pending_messages() if session else [],
+            "name": self._name,
+        }
+        threading.Thread(target=self._chat_worker,
+                         args=(gen, snapshot), daemon=True).start()
+
+    def _chat_worker(self, gen, snapshot):
+        try:
+            plan = pet_ai.plan_context(
+                snapshot["messages"], snapshot["summarized_count"])
+            summary = snapshot["summary"]
+            if plan.needs_fold:
+                self._queue.put(("status", gen, "正在整理早期对话…"))
+                try:
+                    new_summary = pet_ai.summarize_history(
+                        snapshot["cfg"], summary, plan.fold_messages)
+                except pet_ai.AIError as exc:
+                    self._queue.put(("fold_err", gen, str(exc)))
+                except Exception:
+                    self._queue.put(("fold_err", gen, "上下文整理失败。"))
+                else:
+                    self._queue.put(("fold", gen, new_summary,
+                                     plan.new_summarized_count))
+                    summary = new_summary
+            self._queue.put(
+                ("status", gen, f"{snapshot['name']} 正在思考…"))
+            messages = pet_ai.build_chat_messages(
+                snapshot["system_prompt"], summary,
+                plan.request_messages,
+                memory_text=snapshot["memory_text"])
+            reply = pet_ai.chat_completion(snapshot["cfg"], messages)
+        except pet_ai.AIError as exc:
+            self._queue.put(("err", gen, str(exc)))
+        except Exception:
+            self._queue.put(("err", gen, "对话失败，请稍后再试。"))
+        else:
+            self._queue.put(("ok", gen, reply))
+
+    def _poll(self):
+        if self._closed:
+            return
+        try:
+            while not self._closed:
+                try:
+                    msg = self._queue.get_nowait()
+                except queue.Empty:
+                    break
+                try:
+                    self._handle(msg)
+                except Exception:
+                    continue  # 单条事件失败不停止轮询
+        except tk.TclError:
+            return
+        if not self._closed:
+            try:
+                self._poll_id = self.after(100, self._poll)
+            except tk.TclError:
+                pass
+
+    def _handle(self, msg):
+        if self._closed:
+            return
+        kind = msg[0]
+        if kind in ("mem_ok", "mem_summary_err", "mem_save_err"):
+            self._handle_memory(msg)
+            return
+        gen = msg[1] if len(msg) > 1 else None
+        if gen != self._gen:
+            return
+        if kind == "status":
+            self._set_status(msg[2], ACCENT)
+            return
+        if kind == "hint":
+            self._append("hint", str(msg[2]))
+            return
+        if kind == "fold":
+            session = self._session
+            if session is not None and session.apply_fold(msg[2], msg[3]):
+                session.save()
+            return
+        if kind == "fold_err":
+            self._append(
+                "hint",
+                "（上下文整理失败，本轮先带最近对话继续："
+                f"{pet_ai.short_reply(str(msg[2]), 60)}）")
+            return
+        self._busy = False
+        try:
+            self.send_btn.config(state="normal")
+            self.clear_btn.config(state="normal")
+            self.status_lbl.config(text="")
+        except tk.TclError:
+            pass
+        if kind == "ok":
+            reply = msg[2]
+            self._append("assistant", f"{self._name}：{reply}")
+            session = self._session
+            if session is not None:
+                session.append("assistant", reply)
+                session.save()
+        else:
+            self._append(
+                "error",
+                f"（暂时无法回复：{pet_ai.short_reply(str(msg[2]), 80)}）")
+
+    def _clear(self):
+        if self._closed or self._closing:
+            return
+        session = self._session
+        if session is None or not session.messages:
+            return
+        if not messagebox.askyesno("清空对话", "清空当前对话记录？", parent=self):
+            return
+        if self._closed:
+            return
+        self._gen += 1
+        self._busy = False
+        session.reset()
+        session.save()
+        try:
+            self.transcript.config(state="normal")
+            self.transcript.delete("1.0", "end")
+            self.transcript.config(state="disabled")
+            self.send_btn.config(state="normal")
+            self.status_lbl.config(text="")
+        except tk.TclError:
+            pass
+
+    # ---- 生命周期 ----
+    def _close(self):
+        if self._closed or self._closing or self._prompting:
+            return
+        session = self._session
+        if session is None or not session.messages:
+            self.destroy()
+            return
+        self._prompting = True
+        try:
+            action = self._ask_close_action()
+        finally:
+            self._prompting = False
+        if self._closed or action is None:
+            return
+        if action == "save":
+            self._begin_save()
+        else:
+            self.destroy()
+
+    def _ask_close_action(self):
+        """关闭前询问，返回 "save" / "discard" / None（取消）。"""
+        if self._busy:
+            try:
+                ok = messagebox.askyesno(
+                    "正在回复",
+                    "正在等待回复，关闭会中断本次回复。仍要关闭吗？",
+                    parent=self)
+            except tk.TclError:
+                return None
+            if not ok or self._closed:
+                return None
+            self._gen += 1
+            self._busy = False
+            self._set_status("")
+        cfg = pet_ai.clean_ai_config(self.app.cfg.get("ai"))
+        if not pet_ai.is_ai_ready(cfg):
+            try:
+                give_up = messagebox.askyesno(
+                    "无法保存记忆",
+                    "AI 当前不可用，无法压缩对话。是否放弃保存并关闭？",
+                    parent=self)
+            except tk.TclError:
+                return None
+            return "discard" if give_up else None
+        try:
+            choice = messagebox.askyesnocancel(
+                "保存对话",
+                "要把这次聊天压缩成摘要，保存为长期记忆吗？\n"
+                "只保存摘要，不会保留完整原文；记忆保留 30 天。",
+                parent=self)
+        except tk.TclError:
+            return None
+        if choice is None:
+            return None
+        return "save" if choice else "discard"
+
+    def _begin_save(self):
+        if self._closed or self._closing:
+            return
+        session = self._session
+        if session is None or not session.messages:
+            self.destroy()
+            return
+        self._closing = True
+        self._save_gen += 1
+        token = self._save_gen
+        cancel = threading.Event()
+        with self._save_lock:
+            self._save_cancel = cancel
+        snapshot = {
+            "cfg": pet_ai.clean_ai_config(self.app.cfg.get("ai")),
+            "meta": dict(self.meta),
+            "summary": session.summary,
+            "messages": session.pending_messages(),
+            "created_at": session.created_at,
+            "message_count": len(session.messages),
+            "session_id": session.session_id,
+            "pending_summary": self._pending_memory_summary,
+        }
+        try:
+            self.entry.config(state="disabled")
+            self.send_btn.config(state="disabled")
+            self.clear_btn.config(state="disabled")
+        except tk.TclError:
+            pass
+        self._set_status("正在压缩并保存记忆…", ACCENT)
+        threading.Thread(target=self._save_worker,
+                         args=(token, cancel, snapshot),
+                         daemon=True).start()
+
+    def _save_worker(self, token, cancel, snapshot):
+        summary = snapshot["pending_summary"]
+        try:
+            if not summary:
+                summary = pet_ai.summarize_history(
+                    snapshot["cfg"], snapshot["summary"],
+                    snapshot["messages"])
+            if cancel.is_set():
+                return
+            with self._save_lock:
+                if cancel.is_set():
+                    return
+                path = pet_ai.save_chat_memory(
+                    snapshot["meta"], summary,
+                    session_created_at=snapshot["created_at"],
+                    message_count=snapshot["message_count"],
+                    session_id=snapshot["session_id"])
+            if path:
+                self._queue.put(("mem_ok", token))
+            else:
+                self._queue.put(
+                    ("mem_save_err", token, "记忆文件写入失败。", summary))
+        except pet_ai.AIError as exc:
+            self._queue.put(("mem_summary_err", token, str(exc)))
+        except Exception:
+            self._queue.put(("mem_summary_err", token, "记忆压缩失败。"))
+
+    def _handle_memory(self, msg):
+        token = msg[1] if len(msg) > 1 else None
+        if token != self._save_gen:
+            return
+        kind = msg[0]
+        if kind == "mem_ok":
+            self.destroy()
+            return
+        if kind == "mem_save_err" and len(msg) > 3:
+            self._pending_memory_summary = str(msg[3] or "")
+        else:
+            self._pending_memory_summary = ""
+        self._closing = False
+        self._set_status("")
+        self.on_config_changed()
+        detail = str(msg[2]) if len(msg) > 2 else ""
+        try:
+            choice = messagebox.askyesnocancel(
+                "保存失败",
+                "对话压缩/保存失败："
+                f"{pet_ai.short_reply(detail, 120)}\n\n"
+                "选择“是”重试，选择“否”放弃保存并关闭，"
+                "选择“取消”留在窗口。",
+                parent=self)
+        except tk.TclError:
+            return
+        if self._closed or choice is None:
+            return
+        if choice:
+            self._begin_save()
+        else:
+            self.destroy()
+
+    def destroy(self):
+        if self._closed:
+            return
+        self._closed = True
+        self._gen += 1
+        self._save_gen += 1
+        lock = getattr(self, "_save_lock", None)
+        cancel = self._save_cancel
+        if cancel is not None:
+            cancel.set()
+        if lock is not None and lock.acquire(blocking=False):
+            try:
+                self._save_cancel = None
+            finally:
+                lock.release()
+        if self._poll_id is not None:
+            try:
+                self.after_cancel(self._poll_id)
+            except tk.TclError:
+                pass
+            self._poll_id = None
+        pet = self.pet
+        if pet is not None and getattr(pet, "_chat_dialog", None) is self:
+            pet._chat_dialog = None
+        session = self._session
+        self._session = None
+        if session is not None:
+            try:
+                session.close()
+            except Exception:
+                pass
+        try:
+            super().destroy()
+        except tk.TclError:
+            pass
+
+
 class SettingsDialog(tk.Toplevel):
     def __init__(self, app: FloatingWindow):
         super().__init__(app.root)
@@ -1778,6 +2446,14 @@ class SettingsDialog(tk.Toplevel):
         def row(label):
             f = tk.Frame(self, bg=BG)
             f.pack(fill="x", pady=3)
+            tk.Label(f, text=label, fg=FG, bg=BG, width=14, anchor="w",
+                     font=("Microsoft YaHei UI", 9)).pack(side="left")
+            return f
+
+        def airow(label):
+            """AI 区行距更紧凑，避免设置窗口在小屏上被截断。"""
+            f = tk.Frame(self, bg=BG)
+            f.pack(fill="x", pady=1)
             tk.Label(f, text=label, fg=FG, bg=BG, width=14, anchor="w",
                      font=("Microsoft YaHei UI", 9)).pack(side="left")
             return f
@@ -1861,6 +2537,116 @@ class SettingsDialog(tk.Toplevel):
         tk.Label(f, text=" 分钟（仅上班时段）", fg=GRAY, bg=BG,
                  font=("Microsoft YaHei UI", 8)).pack(side="left")
 
+        # ---- AI 接入（可选，OpenAI 兼容）----
+        tk.Frame(self, bg="#3a4048", height=1).pack(fill="x", pady=(8, 6))
+        tk.Label(self, text="AI 接入（可选）", fg=ACCENT, bg=BG,
+                 font=("Microsoft YaHei UI", 10, "bold")).pack(anchor="w")
+        ai = pet_ai.clean_ai_config(c.get("ai"))
+        self.ai_enabled_var = tk.BooleanVar(value=bool(ai["enabled"]))
+        tk.Checkbutton(self, text="启用 AI：聊天与专属台词（默认关闭）",
+                       variable=self.ai_enabled_var, fg=FG, bg=BG,
+                       selectcolor="#2a2f38", activebackground=BG,
+                       activeforeground=FG,
+                       font=("Microsoft YaHei UI", 9)).pack(anchor="w", pady=(2, 2))
+
+        f = airow("服务预设")
+        self.ai_provider_var = tk.StringVar(value=ai["provider"])
+        self.ai_preset_btn = tk.Menubutton(
+            f, text="", width=18, bg="#2a2f38", fg=FG,
+            activebackground="#3a4048", activeforeground=FG, relief="flat",
+            font=("Microsoft YaHei UI", 9))
+        preset_menu = tk.Menu(self.ai_preset_btn, tearoff=0)
+        for preset in pet_ai.provider_presets():
+            preset_menu.add_command(
+                label=preset.name,
+                command=lambda p=preset: self._apply_ai_preset(p))
+        self.ai_preset_btn.config(menu=preset_menu)
+        self.ai_preset_btn.pack(side="left")
+        self.ai_doc_btn = tk.Button(
+            f, text="文档", width=5, relief="flat", bg="#3a4048", fg=FG,
+            command=self._open_ai_docs)
+        self.ai_doc_btn.pack(side="left", padx=(6, 0))
+
+        f = airow("接口地址")
+        self.ai_base_var = tk.StringVar(value=ai["base_url"])
+        self.ai_base_entry = tk.Entry(
+            f, textvariable=self.ai_base_var, width=42, bg="#2a2f38", fg=FG,
+            insertbackground=FG, relief="flat")
+        self.ai_base_entry.pack(side="left")
+
+        f = airow("模型")
+        self.ai_model_var = tk.StringVar(value=ai["model"])
+        self.ai_model_entry = tk.Entry(
+            f, textvariable=self.ai_model_var, width=28, bg="#2a2f38", fg=FG,
+            insertbackground=FG, relief="flat")
+        self.ai_model_entry.pack(side="left")
+        self.ai_model_hint = tk.Label(
+            f, text="", fg=GRAY, bg=BG, font=("Microsoft YaHei UI", 8))
+        self.ai_model_hint.pack(side="left", padx=(6, 0))
+
+        f = airow("API Key")
+        self.ai_key_var = tk.StringVar(value=ai["api_key"])
+        self.ai_key_entry = tk.Entry(
+            f, textvariable=self.ai_key_var, width=28, show="*", bg="#2a2f38",
+            fg=FG, insertbackground=FG, relief="flat")
+        self.ai_key_entry.pack(side="left")
+        self.ai_key_show_var = tk.BooleanVar(value=False)
+        tk.Checkbutton(f, text="显示", variable=self.ai_key_show_var,
+                       command=self._toggle_ai_key, fg=FG, bg=BG,
+                       selectcolor="#2a2f38", activebackground=BG,
+                       activeforeground=FG,
+                       font=("Microsoft YaHei UI", 8)).pack(
+                           side="left", padx=(6, 0))
+
+        f = airow("回复长度")
+        self.ai_reply_length_var = tk.StringVar(value=ai["chat_reply_length"])
+        self.ai_reply_btn = tk.Menubutton(
+            f, text="", width=8, bg="#2a2f38", fg=FG,
+            activebackground="#3a4048", activeforeground=FG, relief="flat",
+            font=("Microsoft YaHei UI", 9))
+        reply_menu = tk.Menu(self.ai_reply_btn, tearoff=0)
+        for key in pet_ai.CHAT_REPLY_LENGTHS:
+            reply_menu.add_command(
+                label=pet_ai.CHAT_REPLY_LENGTH_LABELS[key],
+                command=lambda k=key: self._set_ai_reply_length(k))
+        self.ai_reply_btn.config(menu=reply_menu)
+        self.ai_reply_btn.pack(side="left")
+        tk.Label(f, text="短 2~4 句 / 适中 150~400 字 / 详细 400~900 字",
+                 fg=GRAY, bg=BG,
+                 font=("Microsoft YaHei UI", 8)).pack(side="left", padx=(6, 0))
+        self._set_ai_reply_length(ai["chat_reply_length"])
+
+        f = tk.Frame(self, bg=BG)
+        f.pack(fill="x", pady=(4, 0))
+        tk.Label(f, text="超时", fg=FG, bg=BG,
+                 font=("Microsoft YaHei UI", 9)).pack(side="left")
+        self.ai_timeout_var = tk.StringVar(value=str(ai["timeout_s"]))
+        tk.Spinbox(f, from_=5, to=60, textvariable=self.ai_timeout_var, width=4,
+                   bg="#2a2f38", fg=FG, buttonbackground="#3a4048",
+                   insertbackground=FG, relief="flat").pack(
+                       side="left", padx=(4, 0))
+        tk.Label(f, text="秒", fg=GRAY, bg=BG,
+                 font=("Microsoft YaHei UI", 8)).pack(side="left", padx=(2, 8))
+        self.ai_test_btn = tk.Button(
+            f, text="测试连接", width=8, relief="flat", bg="#3a4048", fg=FG,
+            command=self._test_ai)
+        self.ai_test_btn.pack(side="left")
+        self.ai_test_lbl = tk.Label(
+            f, text="", fg=GRAY, bg=BG, font=("Microsoft YaHei UI", 8))
+        self.ai_test_lbl.pack(side="left", padx=(8, 0))
+
+        tk.Label(self, text="API Key 以明文保存在本机 worktimer_config.json；"
+                            "建议使用专用 Key，或用环境变量 WORKTIMER_AI_API_KEY 覆盖。",
+                 fg=GRAY, bg=BG, wraplength=430, justify="left",
+                 font=("Microsoft YaHei UI", 8)).pack(anchor="w", pady=(2, 6))
+
+        self._ai_queue = queue.Queue()
+        self._ai_test_poll = None
+        self._ai_testing = False
+        self._apply_ai_preset(
+            pet_ai.preset_by_id(ai["provider"]), reset_base=False,
+            set_model=False)
+
         self.api_var = tk.BooleanVar(value=bool(c["use_holiday_api"]))
         tk.Checkbutton(self, text="启用节假日 API（自动判断工作日/调休/节假日）",
                        variable=self.api_var, fg=FG, bg=BG, selectcolor="#2a2f38",
@@ -1941,6 +2727,104 @@ class SettingsDialog(tk.Toplevel):
         finally:
             self._updating = False
 
+    # ---- AI 接入 ----
+    def _apply_ai_preset(self, preset, reset_base=True, set_model=True):
+        self.ai_provider_var.set(preset.id)
+        self.ai_preset_btn.config(text=preset.name)
+        if reset_base and preset.base_url:
+            self.ai_base_var.set(preset.base_url)
+        if set_model and preset.suggested_model:
+            self.ai_model_var.set(preset.suggested_model)
+        self.ai_model_hint.config(text=preset.model_hint)
+        self.ai_doc_btn.config(state="normal" if preset.docs_url else "disabled")
+
+    def _open_ai_docs(self):
+        preset = pet_ai.preset_by_id(self.ai_provider_var.get())
+        if preset.docs_url:
+            webbrowser.open(preset.docs_url)
+
+    def _toggle_ai_key(self):
+        self.ai_key_entry.config(show="" if self.ai_key_show_var.get() else "*")
+
+    def _set_ai_reply_length(self, key):
+        key = pet_ai.normalize_chat_reply_length(key)
+        self.ai_reply_length_var.set(key)
+        self.ai_reply_btn.config(text=pet_ai.CHAT_REPLY_LENGTH_LABELS[key])
+
+    def _ai_cfg_from_fields(self, *, enabled=True):
+        return pet_ai.clean_ai_config({
+            "enabled": enabled,
+            "provider": self.ai_provider_var.get(),
+            "base_url": self.ai_base_var.get(),
+            "model": self.ai_model_var.get(),
+            "api_key": self.ai_key_var.get(),
+            "timeout_s": self.ai_timeout_var.get(),
+            "chat_reply_length": self.ai_reply_length_var.get(),
+        })
+
+    def _test_ai(self):
+        if self._ai_testing:
+            return
+        cfg = self._ai_cfg_from_fields(enabled=True)
+        try:
+            pet_ai.validate_base_url(cfg["base_url"])
+        except pet_ai.AIError as exc:
+            self.ai_test_lbl.config(text=str(exc), fg=P_ERROR)
+            return
+        if not pet_ai.is_ai_configured(cfg):
+            self.ai_test_lbl.config(
+                text="请填写模型名和 API Key（本地模型可留空 Key）", fg=P_ERROR)
+            return
+
+        self._ai_testing = True
+        self.ai_test_btn.config(state="disabled")
+        self.ai_test_lbl.config(text="正在连接…", fg=ACCENT)
+
+        def worker():
+            try:
+                reply = pet_ai.chat_completion(
+                    cfg, [{"role": "user", "content": "请只回复：连接成功"}],
+                    max_tokens=32)
+            except pet_ai.AIError as exc:
+                self._ai_queue.put(("err", str(exc)))
+            except Exception:
+                self._ai_queue.put(("err", "连接失败，请稍后再试。"))
+            else:
+                self._ai_queue.put(("ok", reply))
+
+        threading.Thread(target=worker, daemon=True).start()
+        self._ai_test_poll = self.after(100, self._poll_ai_test)
+
+    def _poll_ai_test(self):
+        try:
+            kind, message = self._ai_queue.get_nowait()
+        except queue.Empty:
+            self._ai_test_poll = self.after(100, self._poll_ai_test)
+            return
+        self._ai_testing = False
+        self._ai_test_poll = None
+        try:
+            self.ai_test_btn.config(state="normal")
+            if kind == "ok":
+                self.ai_test_lbl.config(
+                    text=f"连接成功：{pet_ai.short_reply(message, 20)}",
+                    fg=GREEN)
+            else:
+                self.ai_test_lbl.config(
+                    text=f"连接失败：{pet_ai.short_reply(message, 60)}",
+                    fg=P_ERROR)
+        except tk.TclError:
+            pass
+
+    def destroy(self):
+        if self._ai_test_poll is not None:
+            try:
+                self.after_cancel(self._ai_test_poll)
+            except tk.TclError:
+                pass
+            self._ai_test_poll = None
+        super().destroy()
+
     def _save(self):
         # 当前生效模式的薪资必须可解析且大于 0；另一字段仅存档，保持回退逻辑
         active_var = self.hourly_var if self.mode_var.get() == "时薪" else self.monthly_var
@@ -1969,6 +2853,33 @@ class SettingsDialog(tk.Toplevel):
             messagebox.showwarning(
                 "WorkTimer", "健康提醒间隔请填 5~240 的整数（分钟）", parent=self)
             return
+        try:
+            ai_timeout = int(float(self.ai_timeout_var.get().strip()))
+        except ValueError:
+            messagebox.showwarning(
+                "WorkTimer", "AI 超时请填 5~60 的整数（秒）", parent=self)
+            return
+        ai_cfg = pet_ai.clean_ai_config({
+            "enabled": bool(self.ai_enabled_var.get()),
+            "provider": self.ai_provider_var.get(),
+            "base_url": self.ai_base_var.get(),
+            "model": self.ai_model_var.get(),
+            "api_key": self.ai_key_var.get(),
+            "timeout_s": ai_timeout,
+            "chat_reply_length": self.ai_reply_length_var.get(),
+        })
+        if ai_cfg["base_url"]:
+            try:
+                pet_ai.validate_base_url(ai_cfg["base_url"])
+            except pet_ai.AIError as exc:
+                messagebox.showwarning("WorkTimer", str(exc), parent=self)
+                return
+        if ai_cfg["enabled"] and not pet_ai.is_ai_configured(ai_cfg):
+            messagebox.showwarning(
+                "WorkTimer",
+                "启用 AI 后请填写模型名和 API Key（本地模型可留空 Key）",
+                parent=self)
+            return
 
         new_cfg = dict(self.app.cfg)
         new_cfg.update({
@@ -1985,6 +2896,7 @@ class SettingsDialog(tk.Toplevel):
             "use_holiday_api": self.api_var.get(),
             "reminder_enabled": bool(self.reminder_var.get()),
             "reminder_interval_min": reminder_min,
+            "ai": ai_cfg,
         })
         # 校验时间格式
         for key in ("work_start", "work_end", "lunch_start", "lunch_end"):
