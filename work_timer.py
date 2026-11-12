@@ -570,7 +570,13 @@ class FloatingWindow:
             return
         try:
             from petdex import upgrade_installed
-            if upgrade_installed(path):
+            self.root.config(cursor="watch")
+            self.root.update_idletasks()
+            try:
+                upgraded = upgrade_installed(path)
+            finally:
+                self.root.config(cursor="")
+            if upgraded:
                 self._icon_kind = None   # 强制状态栏图标重画
         except Exception:
             pass

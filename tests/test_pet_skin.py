@@ -28,6 +28,9 @@ class IdleCycleTests(unittest.TestCase):
         self.assertEqual(skin.idle_step_ms, 260)
         self.assertIn("idle_t0_b0", skin.frames)
         self.assertEqual(skin.warning, "")
+        self.assertEqual(skin.actions, {})
+        self.assertEqual(skin.action_steps_ms, {})
+        self.assertEqual(skin.action_step_ms, pet_skin.DEFAULT_ACTION_STEP_MS)
 
 
 class PathTests(unittest.TestCase):
@@ -92,6 +95,66 @@ class ConversionIntegrationTests(unittest.TestCase):
             self.assertEqual(skin.idle_step_ms, 183)
             self.assertFalse(skin.has_blink)
             self.assertEqual(skin.warning, "")
+
+    def test_generated_skin_loads_actions(self):
+        import test_petdex as t
+        with tempfile.TemporaryDirectory() as tmp:
+            petdex.convert_sheet(t.make_sheet(rows=9), t.make_pet(), tmp)
+            skin = pet_skin.load_skin(tmp)
+            expected = set(dict(petdex.ROW_ACTIONS)) - {"idle"}
+            self.assertEqual(set(skin.actions), expected)
+            for keys in skin.actions.values():
+                for key in keys:
+                    self.assertIn(key, skin.frames)
+            self.assertEqual(skin.action_steps_ms["waving"], 150)
+            self.assertEqual(skin.action_steps_ms["run_right"], 90)
+            self.assertEqual(skin.action_step_ms, 140)
+
+    def test_action_steps_clamped(self):
+        import test_petdex as t
+        with tempfile.TemporaryDirectory() as tmp:
+            petdex.convert_sheet(t.make_sheet(rows=9), t.make_pet(), tmp)
+            path = os.path.join(tmp, "pet.json")
+            with open(path, encoding="utf-8") as f:
+                man = json.load(f)
+            man["motion"]["action_step_ms"] = 5
+            man["action_steps_ms"]["waving"] = 5000
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(man, f)
+            skin = pet_skin.load_skin(tmp)
+            self.assertEqual(skin.action_step_ms, 40)
+            self.assertEqual(skin.action_steps_ms["waving"], 1000)
+
+    def test_manifest_rejects_bad_actions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            manifest = {
+                "schema": 1,
+                "window": {"w": 240, "h": 320},
+                "canvas": {"w": 480, "h": 640, "baseline_y": 600},
+                "anchor": {"bottom_y": 300},
+                "head_box": [60, 60, 180, 180],
+                "frames": {},
+                "actions": "bad",
+            }
+            with open(os.path.join(tmp, "pet.json"), "w",
+                      encoding="utf-8") as f:
+                json.dump(manifest, f)
+            with self.assertRaises(pet_skin.SkinError):
+                pet_skin.load_skin(tmp)
+
+    def test_missing_action_frame_filtered(self):
+        import test_petdex as t
+        with tempfile.TemporaryDirectory() as tmp:
+            petdex.convert_sheet(t.make_sheet(rows=9), t.make_pet(), tmp)
+            path = os.path.join(tmp, "pet.json")
+            with open(path, encoding="utf-8") as f:
+                man = json.load(f)
+            man["actions"]["waving"].append("waving_missing")
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(man, f)
+            skin = pet_skin.load_skin(tmp)
+            self.assertNotIn("waving_missing", skin.actions["waving"])
+            self.assertIn("waving_missing", skin.warning)
 
 
 if __name__ == "__main__":

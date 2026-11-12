@@ -39,13 +39,15 @@ def make_sheet(rows=9, scale=1, shift=True, extra_color=None,
         for row, (name, count) in enumerate(petdex.ROW_ACTIONS):
             if row == 0 or name in empty_actions:
                 continue
+            top = row * ch + 20 * scale
+            bottom = (row + 1) * ch - 5 * scale
             for col in range(count):
-                x1 = (30 * scale) + col * cw
-                x2 = (160 * scale) + col * cw
+                # 与 idle 并集同中心，保证统一变换后待机仍居中
+                x1 = (40 * scale) + col * cw
+                x2 = (165 * scale) + col * cw
                 if wide and name == "run_right" and col == 0:
                     x1, x2 = 0, cw - 1
-                draw.rectangle((x1, 20 * scale, x2, ch - 5 * scale),
-                               fill=palette[name])
+                draw.rectangle((x1, top, x2, bottom), fill=palette[name])
     if extra_color is not None and rows > 9:
         for r in (9, 10):
             draw.rectangle(((0, r * ch), (cw * 8, (r + 1) * ch)),
@@ -138,7 +140,7 @@ class ConvertTests(unittest.TestCase):
             for box in boxes:
                 self.assertGreaterEqual(box[0], 0)
                 self.assertLessEqual(box[2], 480)
-                self.assertGreaterEqual(box[1], 120)
+                self.assertGreaterEqual(box[1], 115)   # 顶部留白 120，允许取整
                 self.assertLessEqual(box[3], 603)
 
     def test_wide_frame_not_clipped(self):
@@ -231,6 +233,75 @@ class InstallTests(unittest.TestCase):
                 json.dump({"schema": 1}, f)
             with self.assertRaises(petdex.PetdexError):
                 petdex.uninstall("girl", root=root)
+
+
+class UpgradeTests(unittest.TestCase):
+    def _old_skin(self, parent, name="petdex-old", *, provider="petdex",
+                  with_source=True, corrupt_source=False):
+        """生成一个只有 idle 的旧格式 petdex 皮肤。"""
+        skin_dir = os.path.join(parent, name)
+        os.makedirs(skin_dir)
+        petdex.convert_sheet(make_sheet(rows=9), make_pet(), skin_dir)
+        with open(os.path.join(skin_dir, "pet.json"), encoding="utf-8") as f:
+            man = json.load(f)
+        man.pop("actions", None)
+        man.pop("action_steps_ms", None)
+        man.get("motion", {}).pop("action_step_ms", None)
+        man["frames"] = {k: f"{k}.png" for k in man["idle_cycle"]}
+        man["source"]["provider"] = provider
+        with open(os.path.join(skin_dir, "pet.json"), "w",
+                  encoding="utf-8") as f:
+            json.dump(man, f, ensure_ascii=False, indent=2)
+        for name in os.listdir(skin_dir):
+            if name.endswith(".png") and name not in (
+                    "mini.png", "thumb.png") and not name.startswith("idle_"):
+                os.remove(os.path.join(skin_dir, name))
+        if with_source:
+            src_dir = os.path.join(skin_dir, "source")
+            os.makedirs(src_dir, exist_ok=True)
+            if corrupt_source:
+                with open(os.path.join(src_dir, "sprite.png"), "wb") as f:
+                    f.write(b"not an image")
+            else:
+                make_sheet(rows=9).save(os.path.join(src_dir, "sprite.png"))
+            with open(os.path.join(src_dir, "petdex_meta.json"), "w",
+                      encoding="utf-8") as f:
+                json.dump({"slug": "old", "display_name": "Old"}, f)
+        Image.new("RGBA", (80, 80), (1, 2, 3, 255)).save(
+            os.path.join(skin_dir, "thumb.png"))
+        return skin_dir
+
+    def test_upgrade_old_skin_and_idempotent(self):
+        with tempfile.TemporaryDirectory() as parent:
+            skin_dir = self._old_skin(parent)
+            self.assertTrue(petdex.upgrade_installed(skin_dir, root=parent))
+            with open(os.path.join(skin_dir, "pet.json"), encoding="utf-8") as f:
+                man = json.load(f)
+            self.assertEqual(len(man["actions"]), 8)
+            self.assertTrue(os.path.isfile(
+                os.path.join(skin_dir, "waving_0.png")))
+            self.assertTrue(os.path.isfile(
+                os.path.join(skin_dir, "source", "sprite.png")))
+            self.assertTrue(os.path.isfile(os.path.join(skin_dir, "thumb.png")))
+            pet_skin.load_skin(skin_dir)
+            # 第二次调用幂等
+            self.assertFalse(petdex.upgrade_installed(skin_dir, root=parent))
+            self.assertFalse([n for n in os.listdir(parent)
+                              if n.startswith(".upgrade-")])
+
+    def test_upgrade_skips_when_not_applicable(self):
+        with tempfile.TemporaryDirectory() as parent:
+            cases = (("not-petdex", {"provider": "local"}),
+                     ("no-source", {"with_source": False}),
+                     ("bad-source", {"corrupt_source": True}))
+            for name, kwargs in cases:
+                skin_dir = self._old_skin(parent, name, **kwargs)
+                before = sorted(os.listdir(skin_dir))
+                self.assertFalse(petdex.upgrade_installed(skin_dir,
+                                                          root=parent))
+                self.assertEqual(sorted(os.listdir(skin_dir)), before)
+                self.assertFalse([n for n in os.listdir(parent)
+                                  if n.startswith(".upgrade-")])
 
 
 class NameTests(unittest.TestCase):
