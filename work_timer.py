@@ -1046,7 +1046,7 @@ RARE_ACTION_WEIGHT = 1   # 池外动作也参与随机，只占 1 份权重
 # 进入这些状态时只播一次，不做持续状态动画
 STATE_ENTER_ACTION = {"lunch": ("waiting",), "after": ("jumping", "waving")}
 AMBIENT_INTERVAL_MS = (10000, 25000)   # 闲置随机动作间隔
-AMBIENT_ACTION_REPEAT = 2              # 随机动作重复轮数（拉长持续时长）
+AMBIENT_ACTION_MS = (4000, 7000)       # 单次随机动作持续时长
 
 
 class BigFishPet(tk.Toplevel):
@@ -1534,6 +1534,14 @@ class BigFishPet(tk.Toplevel):
         else:
             self._emit_fx()
 
+    def _action_cycle_ms(self, name):
+        """一个动作完整循环的毫秒数，用于折算持续时长。"""
+        keys = [k for k in self.skin.actions.get(name, ())
+                if k in self.skin.frames]
+        step_ms = self.skin.action_steps_ms.get(
+            name, self.skin.action_step_ms)
+        return max(step_ms, len(keys) * step_ms)
+
     def _ambient_action_loop(self):
         """闲置时按当前工作状态随机播一小段动作，保持桌宠有生气。"""
         if self._closed:
@@ -1555,7 +1563,11 @@ class BigFishPet(tk.Toplevel):
                 continue
             pool += [name] * weights.get(name, RARE_ACTION_WEIGHT)
         if pool:
-            self._play_action(random.choice(pool), repeat=AMBIENT_ACTION_REPEAT)
+            name = random.choice(pool)
+            # 按目标时长折算完整循环轮数，动作连续播放一段后自然回待机
+            cycle_ms = self._action_cycle_ms(name)
+            repeat = max(1, round(random.randint(*AMBIENT_ACTION_MS) / cycle_ms))
+            self._play_action(name, repeat=repeat)
 
     def _on_state_changed(self, old, new):
         """工作状态切换时只播一次动作；不做持续状态动画。"""
