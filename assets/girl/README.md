@@ -100,7 +100,7 @@ assets/pets/petdex-<slug>/
 - 没有 `actions` 的旧皮肤（以及内置小鲸娘 / 大肥鱼）只播放待机与按压/跳跃，不影响使用。
 
 旧版本安装的 petdex 皮肤只切了 idle 帧；第一次打开或切换该皮肤时，程序会自动用
-`source/sprite.webp` 离线补全全部动作，无需重新联网安装。
+`source/sprite.webp|png` 离线补全全部动作，无需重新联网安装。
 
 ### 说明
 
