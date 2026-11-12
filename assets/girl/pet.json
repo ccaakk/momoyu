@@ -1,0 +1,47 @@
+{
+  "schema": 1,
+  "id": "whale_girl",
+  "display_name": "小鲸娘",
+  "window": { "w": 240, "h": 320 },
+  "canvas": { "w": 480, "h": 640, "baseline_y": 600, "center_x": 240, "align": "canvas" },
+  "scale": 1.0,
+  "anchor": { "bottom_y": 300 },
+  "head_box": [60, 58, 184, 176],
+  "mouth_point": [120, 162],
+  "bubble": { "top": 6, "pad": 14, "max_width": 196 },
+  "safe_margin": { "top": 28, "bottom": 4, "left": 8, "right": 8 },
+  "motion": {
+    "breath_sy": 1.012,
+    "bob_px": 2,
+    "press": {
+      "squash1": [1.02, 0.97],
+      "squash2": [1.03, 0.94],
+      "rebound": [0.99, 1.02]
+    },
+    "jump": {
+      "stretch": [0.99, 1.03],
+      "lift_px": 16,
+      "land": [1.015, 0.975]
+    }
+  },
+  "outline": { "color": "#0B1B2E", "threshold": 130, "grow": 1 },
+  "fx": {
+    "kind": "hearts",
+    "count": [2, 4],
+    "colors": ["#FF9DB3", "#FFD1DC", "#B9E6FF"]
+  },
+  "frames": {
+    "idle_0": "idle_0.png",
+    "idle_1": "idle_1.png",
+    "blink_half": "blink_half.png",
+    "blink_closed": "blink_closed.png",
+    "press_squash1": "press_1.png",
+    "press_squash2": "press_2.png",
+    "press_rebound": "press_rebound.png",
+    "jump_stretch": "jump_stretch.png",
+    "jump_land": "jump_land.png",
+    "idle_sway_l": "idle_sway_l.png",
+    "idle_sway_r": "idle_sway_r.png"
+  },
+  "mini": "mini.png"
+}
