@@ -26,6 +26,7 @@ try:                      # 桌宠库依赖 Pillow；缺失时主程序仍可正
 except Exception:         # noqa: BLE001 - 任何导入失败都降级为“库不可用”
     petdex = None
 
+import chat_view          # 聊天气泡视图（可选功能，纯 Tk）
 import pet_ai             # 可选 AI 接入；纯标准库，无网络副作用
 
 
@@ -1937,6 +1938,17 @@ class PetChatDialog(tk.Toplevel):
         self._session = None
         self._queue = queue.Queue()
         self._poll_id = None
+        self._stream_cancel = None
+        self._stream_buf = ""
+        self._stream_shown = ""
+        self._stream_done = False
+        self._stream_error = None
+        self._stream_final = ""
+        self._stream_bubble = None
+        self._type_id = None
+        self._typing_visible = False
+        self._input_resize_id = None
+        self._placeholder_on = False
         state = getattr(app, "_last_state", "working")
         try:
             pet_ai.cleanup_stale_chat_sessions()
@@ -1961,24 +1973,27 @@ class PetChatDialog(tk.Toplevel):
         header.pack(fill="x")
         tk.Label(header, text=self._name, fg=ACCENT, bg=BG,
                  font=("Microsoft YaHei UI", 12, "bold")).pack(side="left")
-        tk.Label(header, text="AI 桌宠 · 近期原文 + 早期摘要",
-                 fg=GRAY, bg=BG,
+        tk.Label(header, text="AI 桌宠 · 在线", fg=GRAY, bg=BG,
                  font=("Microsoft YaHei UI", 8)).pack(side="left", padx=(8, 0))
+        tk.Button(header, text="×", width=2, relief="flat", bg=BG, fg=GRAY,
+                  activebackground="#2a2f38", activeforeground=FG,
+                  command=self._close,
+                  font=("Microsoft YaHei UI", 11)).pack(side="right")
+        self.clear_btn = tk.Button(
+            header, text="清空", width=5, relief="flat", bg="#3a4048", fg=FG,
+            activebackground=CARD, activeforeground=FG,
+            command=self._clear, font=("Microsoft YaHei UI", 9))
+        self.clear_btn.pack(side="right", padx=(0, 6))
+
+        tk.Frame(self, bg=BORDER, height=1).pack(fill="x", pady=(6, 0))
 
         body = tk.Frame(self, bg=BG)
         body.pack(fill="both", expand=True, pady=(8, 6))
-        self.transcript = tk.Text(
-            body, width=46, height=18, wrap="word", bg=CARD, fg=FG,
-            insertbackground=FG, relief="flat", state="disabled",
-            padx=10, pady=8, font=("Microsoft YaHei UI", 9))
-        scroll = tk.Scrollbar(body, command=self.transcript.yview)
-        self.transcript.configure(yscrollcommand=scroll.set)
-        scroll.pack(side="right", fill="y")
-        self.transcript.pack(side="left", fill="both", expand=True)
-        self.transcript.tag_configure("user", foreground=ACCENT)
-        self.transcript.tag_configure("assistant", foreground=FG)
-        self.transcript.tag_configure("error", foreground=P_ERROR)
-        self.transcript.tag_configure("hint", foreground=GRAY)
+        theme = chat_view.ChatTheme(
+            bg=BG, card=CARD, border=BORDER, fg=FG, accent=ACCENT,
+            gray=GRAY, error=P_ERROR)
+        self.chat_view = chat_view.ChatView(body, theme, name=self._name)
+        self.chat_view.pack(fill="both", expand=True)
 
         self.notice = tk.Frame(self, bg=BG)
         tk.Label(self.notice, text="还没有启用 AI。配置好后，就能和 TA 聊天啦～",
@@ -1989,29 +2004,38 @@ class PetChatDialog(tk.Toplevel):
                       anchor="w", pady=(6, 0))
 
         self.composer = tk.Frame(self, bg=BG)
-        self.entry = tk.Entry(self.composer, width=36, bg="#2a2f38", fg=FG,
-                              insertbackground=FG, relief="flat",
-                              font=("Microsoft YaHei UI", 9))
-        self.entry.pack(side="left", fill="x", expand=True, ipady=4)
-        self.entry.bind("<Return>", self._on_enter)
-        self.send_btn = tk.Button(self.composer, text="发送", width=6,
-                                  relief="flat", bg=ACCENT, fg="#111",
-                                  command=self._send)
+        box = tk.Frame(self.composer, bg="#2a2f38",
+                       highlightbackground=BORDER, highlightthickness=1)
+        box.pack(side="left", fill="x", expand=True)
+        self.input = tk.Text(
+            box, height=1, width=1, wrap="word", bg="#2a2f38", fg=FG,
+            insertbackground=FG, relief="flat", bd=0, padx=8, pady=6,
+            font=("Microsoft YaHei UI", 9))
+        self.input.pack(fill="x", expand=True)
+        self.input.tag_configure("placeholder", foreground=GRAY)
+        self.input.bind("<Key>", self._on_input_key)
+        self.input.bind("<Return>", self._on_enter)
+        self.input.bind("<Shift-Return>", self._on_shift_enter)
+        self.input.bind("<<Modified>>", self._on_input_modified)
+        self.input.bind("<FocusOut>", self._on_input_focus_out)
+        self.send_btn = tk.Button(
+            self.composer, text="发送", width=6, relief="flat", bg=ACCENT,
+            fg="#111", activebackground=ACCENT, activeforeground="#111",
+            command=self._send)
         self.send_btn.pack(side="left", padx=(6, 0))
-        self.clear_btn = tk.Button(self.composer, text="清空", width=6,
-                                   relief="flat", bg="#3a4048", fg=FG,
-                                   command=self._clear)
-        self.clear_btn.pack(side="left", padx=(6, 0))
         self.status_lbl = tk.Label(self, text="", fg=GRAY, bg=BG,
                                    font=("Microsoft YaHei UI", 8))
-        tk.Label(self, text="Enter 发送，Esc 关闭", fg=GRAY, bg=BG,
+        tk.Label(self, text="Enter 发送 · Shift+Enter 换行 · Esc 关闭",
+                 fg=GRAY, bg=BG,
                  font=("Microsoft YaHei UI", 8)).pack(anchor="w", pady=(4, 0))
 
         self.update_idletasks()
-        x = max(0, app.root.winfo_x() + 60)
-        y = max(0, app.root.winfo_y() + 60)
-        self.geometry(f"440x520+{x}+{y}")
-        self.minsize(360, 360)
+        sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+        width, height = min(460, sw - 80), min(600, sh - 120)
+        x = max(0, min(app.root.winfo_x() + 60, sw - width - 20))
+        y = max(0, min(app.root.winfo_y() + 60, sh - height - 60))
+        self.geometry(f"{width}x{height}+{x}+{y}")
+        self.minsize(380, 420)
         try:
             self._session = pet_ai.ChatSession(self.meta, state=state)
         except Exception:
@@ -2026,15 +2050,99 @@ class PetChatDialog(tk.Toplevel):
             hint += "）"
         self._append("hint", hint)
 
+    # ---- 输入框 ----
+    def _set_placeholder(self):
+        if self._placeholder_on or self._closed:
+            return
+        try:
+            if self.input.get("1.0", "end-1c"):
+                return
+            self.input.insert("1.0", f"和 {self._name} 说点什么…",
+                              "placeholder")
+            self.input.edit_modified(False)
+            self._placeholder_on = True
+        except tk.TclError:
+            pass
+
+    def _clear_placeholder(self):
+        if not self._placeholder_on:
+            return
+        try:
+            self.input.delete("1.0", "end")
+            self.input.edit_modified(False)
+        except tk.TclError:
+            return
+        self._placeholder_on = False
+
+    def _on_input_key(self, _event):
+        self._clear_placeholder()
+        return None
+
+    def _on_input_focus_out(self, _event):
+        if self._closed:
+            return
+        try:
+            if not self.input.get("1.0", "end-1c"):
+                self._placeholder_on = False
+                self._set_placeholder()
+        except tk.TclError:
+            pass
+
+    def _on_input_modified(self, _event=None):
+        try:
+            if not self.input.edit_modified():
+                return
+            self.input.edit_modified(False)
+        except tk.TclError:
+            return
+        if self._input_resize_id is not None:
+            try:
+                self.after_cancel(self._input_resize_id)
+            except tk.TclError:
+                pass
+        self._input_resize_id = self.after(40, self._adjust_input_height)
+
+    def _adjust_input_height(self):
+        self._input_resize_id = None
+        if self._closed or self._placeholder_on:
+            return
+        try:
+            count = self.input.count("1.0", "end-1c", "displaylines")
+        except tk.TclError:
+            return
+        if isinstance(count, tuple):
+            count = count[0] if count else 0
+        try:
+            lines = int(count)
+        except (TypeError, ValueError):
+            lines = 1
+        try:
+            self.input.configure(height=max(1, min(5, lines or 1)))
+        except tk.TclError:
+            pass
+
+    def _input_text(self):
+        if self._placeholder_on:
+            return ""
+        try:
+            return self.input.get("1.0", "end-1c")
+        except tk.TclError:
+            return ""
+
+    def _reset_input(self):
+        try:
+            self.input.delete("1.0", "end")
+            self.input.configure(height=1)
+            self.input.edit_modified(False)
+        except tk.TclError:
+            return
+        self._placeholder_on = False
+        self._set_placeholder()
+
     # ---- 显示 ----
     def _append(self, tag, text):
         try:
-            self.transcript.config(state="normal")
-            if self.transcript.index("end-1c") != "1.0":
-                self.transcript.insert("end", "\n")
-            self.transcript.insert("end", text, tag)
-            self.transcript.config(state="disabled")
-            self.transcript.see("end")
+            self.chat_view.add_message(tag, str(text))
         except tk.TclError:
             pass
 
@@ -2049,13 +2157,14 @@ class PetChatDialog(tk.Toplevel):
                 self.notice.pack_forget()
                 self.composer.pack(fill="x")
                 self.status_lbl.pack(anchor="w", pady=(2, 0))
-                self.entry.config(state="disabled" if locked else "normal")
+                self.input.config(state="disabled" if locked else "normal")
                 self.clear_btn.config(
                     state="disabled" if locked else "normal")
                 self.send_btn.config(
                     state="disabled" if (self._busy or locked) else "normal")
                 if not locked:
-                    self.entry.focus_set()
+                    self._set_placeholder()
+                    self.input.focus_set()
             else:
                 self.composer.pack_forget()
                 self.status_lbl.pack_forget()
@@ -2074,6 +2183,15 @@ class PetChatDialog(tk.Toplevel):
         self._send()
         return "break"
 
+    def _on_shift_enter(self, _event):
+        self._clear_placeholder()
+        try:
+            self.input.insert("insert", "\n")
+            self.input.see("insert")
+        except tk.TclError:
+            pass
+        return "break"
+
     def _send(self):
         if self._busy or self._closed or self._closing:
             return
@@ -2081,10 +2199,10 @@ class PetChatDialog(tk.Toplevel):
         if not pet_ai.is_ai_ready(cfg):
             self.on_config_changed()
             return
-        text = self.entry.get().strip()[:self.MAX_INPUT_CHARS]
+        text = self._input_text().strip()[:self.MAX_INPUT_CHARS]
         if not text:
             return
-        self.entry.delete(0, "end")
+        self._reset_input()
         state = getattr(self.app, "_last_state", "working")
         system_prompt = pet_ai.build_chat_system_prompt(
             self.meta, state, reply_length=cfg["chat_reply_length"])
@@ -2092,12 +2210,21 @@ class PetChatDialog(tk.Toplevel):
         if session is not None:
             session.append("user", text)
             session.save()
-        self._append("user", f"你：{text}")
+        self._append("user", text)
         self._busy = True
         self.send_btn.config(state="disabled")
         self._set_status(f"{self._name} 正在思考…", ACCENT)
         self._gen += 1
         gen = self._gen
+        self._reset_stream_state()
+        cancel = threading.Event()
+        self._stream_cancel = cancel
+        try:
+            self._stream_bubble = self.chat_view.add_message("assistant", "")
+            self._typing_visible = True
+            self.chat_view.show_typing()
+        except tk.TclError:
+            self._stream_bubble = None
         snapshot = {
             "cfg": cfg,
             "system_prompt": system_prompt,
@@ -2108,9 +2235,9 @@ class PetChatDialog(tk.Toplevel):
             "name": self._name,
         }
         threading.Thread(target=self._chat_worker,
-                         args=(gen, snapshot), daemon=True).start()
+                         args=(gen, snapshot, cancel), daemon=True).start()
 
-    def _chat_worker(self, gen, snapshot):
+    def _chat_worker(self, gen, snapshot, cancel):
         try:
             plan = pet_ai.plan_context(
                 snapshot["messages"], snapshot["summarized_count"])
@@ -2134,13 +2261,172 @@ class PetChatDialog(tk.Toplevel):
                 snapshot["system_prompt"], summary,
                 plan.request_messages,
                 memory_text=snapshot["memory_text"])
-            reply = pet_ai.chat_completion(snapshot["cfg"], messages)
+            reply = pet_ai.stream_chat_completion(
+                snapshot["cfg"], messages,
+                on_delta=lambda chunk: self._queue.put(
+                    ("delta", gen, chunk)),
+                cancel=cancel)
+        except pet_ai.AICancelled:
+            return
         except pet_ai.AIError as exc:
+            if cancel.is_set():
+                return
             self._queue.put(("err", gen, str(exc)))
         except Exception:
+            if cancel.is_set():
+                return
             self._queue.put(("err", gen, "对话失败，请稍后再试。"))
         else:
             self._queue.put(("ok", gen, reply))
+
+    # ---- 流式显示 ----
+    def _reset_stream_state(self):
+        self._stream_buf = ""
+        self._stream_shown = ""
+        self._stream_done = False
+        self._stream_error = None
+        self._stream_final = ""
+        self._stream_bubble = None
+        self._stream_cancel = None
+        if self._type_id is not None:
+            try:
+                self.after_cancel(self._type_id)
+            except tk.TclError:
+                pass
+            self._type_id = None
+
+    def _cancel_stream(self):
+        cancel = self._stream_cancel
+        if cancel is not None:
+            cancel.set()
+        try:
+            self.chat_view.hide_typing()
+        except tk.TclError:
+            pass
+        self._typing_visible = False
+        self._reset_stream_state()
+
+    def _schedule_type_tick(self, gen):
+        if self._type_id is None:
+            self._type_id = self.after(0, lambda: self._type_tick(gen))
+
+    def _on_delta(self, gen, chunk):
+        chunk = str(chunk or "")
+        if not chunk or self._closed or gen != self._gen:
+            return
+        self._stream_buf += chunk
+        self._schedule_type_tick(gen)
+
+    def _on_stream_ok(self, gen, reply):
+        if self._closed or gen != self._gen:
+            return
+        reply = str(reply or "")
+        self._stream_done = True
+        self._stream_final = reply
+        if not self._stream_buf and not self._stream_shown and reply:
+            self._stream_buf = reply
+        session = self._session
+        if session is not None and reply:
+            session.append("assistant", reply)
+            session.save()
+        self._schedule_type_tick(gen)
+
+    def _on_stream_err(self, gen, message):
+        if self._closed or gen != self._gen:
+            return
+        self._stream_error = str(message or "对话失败，请稍后再试。")
+        self._schedule_type_tick(gen)
+
+    def _type_tick(self, gen):
+        self._type_id = None
+        if self._closed or gen != self._gen:
+            return
+        buf = self._stream_buf
+        if buf:
+            backlog = len(buf)
+            if self._stream_done:
+                step = min(40, max(2, backlog // 4 + 2))
+            else:
+                step = min(10, max(1, 1 + backlog // 8))
+            chunk, self._stream_buf = buf[:step], buf[step:]
+            self._stream_shown += chunk
+            if self._typing_visible:
+                self._typing_visible = False
+                try:
+                    self.chat_view.hide_typing()
+                except tk.TclError:
+                    pass
+            if self._stream_bubble is not None:
+                try:
+                    self.chat_view.set_message_text(
+                        self._stream_bubble, self._stream_shown,
+                        final=False)
+                except tk.TclError:
+                    pass
+            self._type_id = self.after(40, lambda: self._type_tick(gen))
+            return
+        if self._stream_done:
+            self._finish_success()
+        elif self._stream_error is not None:
+            self._finish_error()
+        else:
+            self._type_id = self.after(40, lambda: self._type_tick(gen))
+
+    def _finish_success(self):
+        bubble = self._stream_bubble
+        text = self._stream_final or self._stream_shown
+        if bubble is not None and text:
+            try:
+                self.chat_view.set_message_text(bubble, text, final=True)
+            except tk.TclError:
+                pass
+        try:
+            self.chat_view.hide_typing()
+        except tk.TclError:
+            pass
+        self._typing_visible = False
+        self._reset_stream_state()
+        self._set_idle()
+
+    def _finish_error(self):
+        message = self._stream_error or "对话失败，请稍后再试。"
+        bubble = self._stream_bubble
+        shown = self._stream_shown
+        if shown and bubble is not None:
+            try:
+                self.chat_view.set_message_text(bubble, shown, final=True)
+            except tk.TclError:
+                pass
+            self._append(
+                "hint",
+                f"（回复中断：{pet_ai.short_reply(message, 80)}）")
+        elif bubble is not None:
+            try:
+                self.chat_view.remove_message(bubble)
+            except tk.TclError:
+                pass
+            self._append(
+                "error",
+                f"（暂时无法回复：{pet_ai.short_reply(message, 80)}）")
+        try:
+            self.chat_view.hide_typing()
+        except tk.TclError:
+            pass
+        self._typing_visible = False
+        self._reset_stream_state()
+        self._set_idle()
+
+    def _set_idle(self):
+        self._busy = False
+        if self._closed:
+            return
+        try:
+            self.send_btn.config(state="normal")
+            self.clear_btn.config(state="normal")
+            self.status_lbl.config(text="")
+            self.input.focus_set()
+        except tk.TclError:
+            pass
 
     def _poll(self):
         if self._closed:
@@ -2190,24 +2476,15 @@ class PetChatDialog(tk.Toplevel):
                 "（上下文整理失败，本轮先带最近对话继续："
                 f"{pet_ai.short_reply(str(msg[2]), 60)}）")
             return
-        self._busy = False
-        try:
-            self.send_btn.config(state="normal")
-            self.clear_btn.config(state="normal")
-            self.status_lbl.config(text="")
-        except tk.TclError:
-            pass
+        if kind == "delta":
+            self._on_delta(gen, msg[2])
+            return
         if kind == "ok":
-            reply = msg[2]
-            self._append("assistant", f"{self._name}：{reply}")
-            session = self._session
-            if session is not None:
-                session.append("assistant", reply)
-                session.save()
-        else:
-            self._append(
-                "error",
-                f"（暂时无法回复：{pet_ai.short_reply(str(msg[2]), 80)}）")
+            self._on_stream_ok(gen, msg[2])
+            return
+        if kind == "err":
+            self._on_stream_err(gen, msg[2])
+            return
 
     def _clear(self):
         if self._closed or self._closing:
@@ -2220,15 +2497,17 @@ class PetChatDialog(tk.Toplevel):
         if self._closed:
             return
         self._gen += 1
+        self._cancel_stream()
         self._busy = False
         session.reset()
         session.save()
         try:
-            self.transcript.config(state="normal")
-            self.transcript.delete("1.0", "end")
-            self.transcript.config(state="disabled")
+            self.chat_view.clear()
             self.send_btn.config(state="normal")
+            self.clear_btn.config(state="normal")
             self.status_lbl.config(text="")
+            self._reset_input()
+            self.input.focus_set()
         except tk.TclError:
             pass
 
@@ -2265,8 +2544,8 @@ class PetChatDialog(tk.Toplevel):
             if not ok or self._closed:
                 return None
             self._gen += 1
-            self._busy = False
-            self._set_status("")
+            self._cancel_stream()
+            self._set_idle()
         cfg = pet_ai.clean_ai_config(self.app.cfg.get("ai"))
         if not pet_ai.is_ai_ready(cfg):
             try:
@@ -2313,7 +2592,7 @@ class PetChatDialog(tk.Toplevel):
             "pending_summary": self._pending_memory_summary,
         }
         try:
-            self.entry.config(state="disabled")
+            self.input.config(state="disabled")
             self.send_btn.config(state="disabled")
             self.clear_btn.config(state="disabled")
         except tk.TclError:
@@ -2389,6 +2668,13 @@ class PetChatDialog(tk.Toplevel):
         self._closed = True
         self._gen += 1
         self._save_gen += 1
+        self._cancel_stream()
+        if self._input_resize_id is not None:
+            try:
+                self.after_cancel(self._input_resize_id)
+            except tk.TclError:
+                pass
+            self._input_resize_id = None
         lock = getattr(self, "_save_lock", None)
         cancel = self._save_cancel
         if cancel is not None:
