@@ -394,7 +394,6 @@ class FloatingWindow:
         self._drag_from = None
         self._month_cache_date = None   # 本月已过工作日数的缓存日期
         self._month_past_days = 0       # 本月 1 号 ~ 昨天的工作日数
-        self.slack_active = False       # 是否摸鱼中
         self.moyu_active = False        # 正在看摸鱼网站（前台窗口监测）
         self.pet = None                 # 大肥鱼桌宠
         self._icon_kind = None          # 当前状态图标类型（避免每秒重画）
@@ -519,10 +518,12 @@ class FloatingWindow:
 
     # ---- 状态图标 / 摸鱼按钮 ----
     def _set_icon(self, kind, color):
-        """按状态重画小图标（仅状态变化时重画，避免闪烁）。"""
-        if self._icon_kind == kind:
+        """按状态重画小图标（仅状态/皮肤变化时重画，避免闪烁）。"""
+        skin_key = getattr(self.pet_skin, "cache_key", None) if kind == "slack" else None
+        cache_key = (kind, skin_key)
+        if self._icon_kind == cache_key:
             return
-        self._icon_kind = kind
+        self._icon_kind = cache_key
         cv, t = self.cv, "status_icon"
         cv.delete(t)
         self._icon_photo = None
@@ -582,12 +583,15 @@ class FloatingWindow:
             pass
 
     def _pet_icon_photo(self, color):
-        """20px 桌宠图标：优先皮肤头部裁剪，失败回退迷你鲸鱼。"""
+        """20px 桌宠图标：优先当前皮肤头部裁剪，失败回退迷你鲸鱼。"""
         try:
             from PIL import ImageTk
             from pet_skin import load_or_fallback, render_mini_icon
-            skin = self.pet_skin or load_or_fallback(self._selected_skin_dir())
-            self.pet_skin = skin
+            # 桌宠开着时以它实际加载的皮肤为准，避免切换后图标滞后
+            skin = (getattr(self.pet, "skin", None) or self.pet_skin
+                    or load_or_fallback(self._selected_skin_dir()))
+            if self.pet is None:
+                self.pet_skin = skin
             img = render_mini_icon(skin, 20, bg=CARD)
             if img is None:
                 return self._mini_whale_photo(color)
@@ -609,7 +613,7 @@ class FloatingWindow:
             return None
 
     def _update_pet_btn(self, hover=False):
-        if self.slack_active:
+        if self.pet is not None:
             bg = "#7fd4fa" if hover else ACCENT
             fg = "#10202b"
         else:
@@ -636,7 +640,6 @@ class FloatingWindow:
             self.pet = BigFishPet(self, skin=skin)
         except Exception as exc:
             self.pet = None
-            self.slack_active = False
             try:
                 self._update_pet_btn()
                 self._refresh()
@@ -650,7 +653,6 @@ class FloatingWindow:
                 parent=self.root,
             )
             return
-        self.slack_active = True
         self._update_pet_btn()
         self._refresh()
         if skin.degraded and not self._skin_warned:
@@ -706,7 +708,6 @@ class FloatingWindow:
     def _on_pet_exit(self):
         """桌宠关闭后的回调：恢复状态。"""
         self.pet = None
-        self.slack_active = False
         try:
             self._update_pet_btn()
             self._refresh()
@@ -945,7 +946,7 @@ class FloatingWindow:
                          r3=r3, r4=r4)
         else:  # working / 摸鱼中
             r3, r4 = row2(earned)
-            if self.slack_active or self.moyu_active:
+            if self.moyu_active:
                 state_text, state_fg, icon = "摸鱼中", ACCENT, "slack"
             else:
                 state_text, state_fg, icon = "搬砖中", GREEN, "working"
@@ -1033,16 +1034,19 @@ ACTION_LABELS = {
 ACTION_ORDER = ("waving", "jumping", "run_right", "run_left",
                 "running", "waiting", "review", "failed")
 FALLBACK_ACTIONS = frozenset({"waving", "jumping"})
-# 空闲时按工作状态挑随机动作；重复项 = 权重
+# 空闲时按工作状态挑随机动作；数值 = 权重
 STATE_ACTION_POOL = {
-    "before": ("waiting", "review"),
-    "working": ("review", "review", "waiting", "running", "failed"),
-    "lunch": ("waiting", "review"),
-    "after": ("waving", "jumping", "review"),
-    "rest": ("review", "waving", "jumping"),
+    "before": {"waiting": 4, "review": 4},
+    "working": {"review": 5, "waiting": 3, "running": 3, "failed": 2},
+    "lunch": {"waiting": 4, "review": 4},
+    "after": {"waving": 4, "jumping": 4, "review": 2},
+    "rest": {"review": 4, "waving": 3, "jumping": 3},
 }
+RARE_ACTION_WEIGHT = 1   # 池外动作也参与随机，只占 1 份权重
 # 进入这些状态时只播一次，不做持续状态动画
 STATE_ENTER_ACTION = {"lunch": ("waiting",), "after": ("jumping", "waving")}
+AMBIENT_INTERVAL_MS = (10000, 25000)   # 闲置随机动作间隔
+AMBIENT_ACTION_REPEAT = 2              # 随机动作重复轮数（拉长持续时长）
 
 
 class BigFishPet(tk.Toplevel):
@@ -1166,7 +1170,7 @@ class BigFishPet(tk.Toplevel):
         self._schedule(600, self._bob)
         self._schedule(random.randint(4000, 8000), self._blink_loop)
         self._schedule(random.randint(15000, 25000), self._idle_chat)
-        self._schedule(random.randint(20000, 45000), self._ambient_action_loop)
+        self._schedule(random.randint(*AMBIENT_INTERVAL_MS), self._ambient_action_loop)
 
     # ---- 帧缓存 / 生命周期 ----
     def _photo(self, key):
@@ -1534,7 +1538,7 @@ class BigFishPet(tk.Toplevel):
         """闲置时按当前工作状态随机播一小段动作，保持桌宠有生气。"""
         if self._closed:
             return
-        self._schedule(random.randint(20000, 45000), self._ambient_action_loop)
+        self._schedule(random.randint(*AMBIENT_INTERVAL_MS), self._ambient_action_loop)
         if self._anim != "idle" or self._drag is not None:
             return
         try:
@@ -1543,11 +1547,15 @@ class BigFishPet(tk.Toplevel):
         except tk.TclError:
             return
         state = getattr(self.app, "_last_state", "working")
-        pool = [name for name in STATE_ACTION_POOL.get(
-            state, STATE_ACTION_POOL["working"])
-            if self.skin.actions.get(name)]
+        weights = STATE_ACTION_POOL.get(state, STATE_ACTION_POOL["working"])
+        # 当前状态偏好的动作按权重出现；其余动作各占 1 份，偶尔客串
+        pool = []
+        for name in ACTION_ORDER:
+            if not self.skin.actions.get(name):
+                continue
+            pool += [name] * weights.get(name, RARE_ACTION_WEIGHT)
         if pool:
-            self._play_action(random.choice(pool))
+            self._play_action(random.choice(pool), repeat=AMBIENT_ACTION_REPEAT)
 
     def _on_state_changed(self, old, new):
         """工作状态切换时只播一次动作；不做持续状态动画。"""
