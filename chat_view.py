@@ -13,28 +13,9 @@ import tkinter as tk
 import tkinter.font as tkfont
 import unicodedata
 import webbrowser
-from dataclasses import dataclass
 
 import markdown_lite
-
-
-@dataclass
-class ChatTheme:
-    bg: str = "#20242c"
-    card: str = "#191e26"
-    border: str = "#2c3442"
-    fg: str = "#e8eaed"
-    accent: str = "#4fc3f7"
-    gray: str = "#8b93a1"
-    error: str = "#ff8a80"
-    user_bg: str = "#2d4a5b"
-    user_fg: str = "#eaf6fb"
-    code_bg: str = "#12161c"
-    code_fg: str = "#d8e6ee"
-    input_bg: str = "#2a2f38"
-    body_font: tuple = ("Microsoft YaHei UI", 9)
-    small_font: tuple = ("Microsoft YaHei UI", 8)
-    code_font: tuple = ("Consolas", 9)
+from chat_theme import ChatTheme  # noqa: F401  (re-export 保持旧构造法可用)
 
 
 def rr_points(x1, y1, x2, y2, r):
