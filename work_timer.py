@@ -83,6 +83,7 @@ DEFAULT_CONFIG = {
     "use_holiday_api": True,
     "win_x": None,                # 悬浮窗位置，None=默认屏幕位置
     "win_y": None,
+    "dock_edge": "",              # 悬浮窗贴边："" / "left" / "right"
     "holiday_cache": {},          # {"2026-11-11": true/false}，API 结果按日期缓存
     # 提成记录（按笔存储、按日期归属月份）：
     # [{"date": "2026-11-12", "amount": 500.0, "note": "某单"}]
@@ -158,6 +159,7 @@ def load_config():
     # AI 配置允许缺省/手改错误类型，统一整理成完整结构
     cfg["ai"] = pet_ai.clean_ai_config(cfg.get("ai"))
     cfg["chat_theme"] = chat_theme.normalize_theme_name(cfg.get("chat_theme"))
+    cfg["dock_edge"] = validate_dock_edge(cfg.get("dock_edge"))
     return cfg
 
 
@@ -395,6 +397,56 @@ ALPHA_HIDDEN = 0.08
 
 WT, HT = 340, 258     # 悬浮窗尺寸
 
+# 贴边收缩（左右边缘）：收起=整窗平移出屏，只露一条不透明“把手”
+DOCK_SLIVER = 6             # 收起后露出的边条宽度（px）
+DOCK_SNAP_THRESHOLD = 20    # 松手时距边缘多少 px 内判定贴边
+DOCK_MIN_VISIBLE = 40       # 收起时边条至少可见高度（px，防被任务栏盖住）
+DOCK_RECOLLAPSE_MS = 1200   # 悬停展开后，指针移开多久自动收回
+
+
+def validate_dock_edge(value):
+    """把配置值规范成 "" / "left" / "right"；其它一律视为未贴边。"""
+    text = str(value or "").strip().lower()
+    return text if text in ("left", "right") else ""
+
+
+def snap_edge(x, win_w, screen_w, threshold):
+    """松手位置是否贴近左/右边缘；两侧都超阈值时取更近的一边。"""
+    x, win_w, screen_w = int(x), int(win_w), int(screen_w)
+    left = max(0, x)
+    right = max(0, screen_w - (x + win_w))
+    if left <= threshold and left <= right:
+        return "left"
+    if right <= threshold and right < left:
+        return "right"
+    return None
+
+
+def collapsed_geometry(edge, y, win_w, win_h, screen_w, screen_h,
+                       sliver, min_visible):
+    """贴边收起后的窗口位置：只平移出屏，不改尺寸。"""
+    if edge == "left":
+        x = -(int(win_w) - int(sliver))
+    else:
+        x = int(screen_w) - int(sliver)
+    if y is None:
+        y = 0
+    y = max(0, min(int(y), int(screen_h) - int(min_visible)))
+    return x, y
+
+
+def expanded_x(edge, screen_w, win_w):
+    """贴边状态下展开后的窗口 x。"""
+    if edge == "left":
+        return 0
+    return int(screen_w) - int(win_w)
+
+
+def clamp_window_pos(x, y, w, h, sw, sh, overshoot=10):
+    """未贴边窗口位置的边界钳制（允许少量出屏，与原启动逻辑一致）。"""
+    return (max(0, min(int(x), int(sw) - int(w) + int(overshoot))),
+            max(0, min(int(y), int(sh) - int(h) + int(overshoot))))
+
 
 class FloatingWindow:
     def __init__(self, root):
@@ -404,6 +456,12 @@ class FloatingWindow:
         self.calc = PayCalculator(self.cfg)
         self.hidden = False
         self._drag_from = None
+        self._drag_moved = False
+        self.dock_edge = validate_dock_edge(self.cfg.get("dock_edge"))
+        self.dock_expanded = False             # 贴边后是否处于悬停展开态
+        self._dock_recollapse_id = None        # 自动收回定时器
+        self._dock_handles = {}                # edge -> (背景, 箭头) 画布项
+        self._dock_expand_at = None            # 按下把手触发展开的时间戳
         self._month_cache_date = None   # 本月已过工作日数的缓存日期
         self._month_past_days = 0       # 本月 1 号 ~ 昨天的工作日数
         self.moyu_active = False        # 正在看摸鱼网站（前台窗口监测）
@@ -443,7 +501,13 @@ class FloatingWindow:
             x = sw - 360
         if y is None:
             y = 80
-        r.geometry(f"+{max(0, min(int(x), sw - WT + 10))}+{max(0, min(int(y), sh - HT + 10))}")
+        if self.dock_edge:
+            # 贴边启动：直接收在边上，绕过普通位置的出屏钳制
+            x, y = collapsed_geometry(self.dock_edge, y, WT, HT, sw, sh,
+                                      DOCK_SLIVER, DOCK_MIN_VISIBLE)
+        else:
+            x, y = clamp_window_pos(x, y, WT, HT, sw, sh)
+        r.geometry(f"{WT}x{HT}+{x}+{y}")
 
         self.cv = tk.Canvas(r, width=WT, height=HT, bg=MAGIC,
                             highlightthickness=0, bd=0)
@@ -511,14 +575,26 @@ class FloatingWindow:
         self.cv.tag_bind("moyu_btn", "<Enter>", lambda e: self._update_moyu_btn(hover=True))
         self.cv.tag_bind("moyu_btn", "<Leave>", lambda e: self._update_moyu_btn())
 
+        # 贴边收起的“把手”：贴左时画在画布右缘（可见的是窗口右条），
+        # 贴右时画在画布左缘；细条不透明即可参与命中测试
+        self._dock_handles["right"] = (
+            self._round_rect(2, 12, 5, HT - 12, 1.5, fill=ACCENT, outline=""),)
+        self._dock_handles["left"] = (
+            self._round_rect(WT - 5, 12, WT - 2, HT - 12, 1.5,
+                             fill=ACCENT, outline=""),)
+        self._show_dock_handle()
+
         # 交互：拖动 / 双击隐身 / 右键菜单 / 悬停提亮
         self.cv.bind("<Button-1>", self._press)
         self.cv.bind("<B1-Motion>", self._move)
         self.cv.bind("<ButtonRelease-1>", self._release)
         self.cv.bind("<Double-Button-1>", lambda e: self._toggle_hide())
         self.cv.bind("<Button-3>", self._popup_menu)
-        self.cv.bind("<Enter>", lambda e: not self.hidden and r.attributes("-alpha", ALPHA_HOVER))
-        self.cv.bind("<Leave>", lambda e: not self.hidden and r.attributes("-alpha", ALPHA_NORMAL))
+        self.cv.bind("<Enter>", self._on_hover_enter, add="+")
+        self.cv.bind("<Leave>", self._on_hover_leave, add="+")
+        # 贴边收起时指针静止、geometry 移动不触发 Enter/Leave，
+        # 必须靠 Motion 检测悬停展开
+        self.cv.bind("<Motion>", self._on_hover_motion, add="+")
 
     def _round_rect(self, x1, y1, x2, y2, r, **kw):
         """用平滑多边形画圆角矩形（卡片/进度条共用）。"""
@@ -732,24 +808,211 @@ class FloatingWindow:
         self.menu.add_command(label="桌宠库…", command=self._open_petdex)
         self.menu.add_command(label="设置", command=self._open_settings)
         self.menu.add_command(label="隐藏 / 显示（也可双击）", command=self._toggle_hide)
+        self.menu.add_command(label="取消贴边", command=self._undock)
         self.menu.add_separator()
         self.menu.add_command(label="退出", command=self._quit)
 
-    # ---- 拖动 ----
+    # ---- 拖动 / 贴边 ----
     def _press(self, e):
+        self._cancel_recollapse()
+        if self.dock_edge and not self.dock_expanded:
+            self._expand_dock()      # 收起中直接按把手：先展开再拖
+            self._dock_expand_at = time.monotonic()
         self._drag_from = (e.x_root - self.root.winfo_x(), e.y_root - self.root.winfo_y())
+        self._drag_moved = False
 
     def _move(self, e):
         if self._drag_from:
             self.root.geometry(f"+{e.x_root - self._drag_from[0]}+{e.y_root - self._drag_from[1]}")
+            self._drag_moved = True
 
     def _release(self, e):
-        if self._drag_from:
-            self.cfg["win_x"], self.cfg["win_y"] = self.root.winfo_x(), self.root.winfo_y()
+        if not self._drag_from:
+            return
+        moved = self._drag_moved
+        self._drag_from = None
+        self._drag_moved = False
+        self._cancel_recollapse()
+        if not moved:
+            return              # 只是单击，别把本来就在边缘的窗口误贴边
+        sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
+        edge = snap_edge(self.root.winfo_x(), WT, sw, DOCK_SNAP_THRESHOLD)
+        if edge:
+            self._set_dock(edge)
+            return
+        if self.dock_edge:
+            self._undock(save=False)
+        x, y = clamp_window_pos(self.root.winfo_x(), self.root.winfo_y(),
+                                WT, HT, sw, sh)
+        self.cfg["win_x"], self.cfg["win_y"] = x, y
+        try:
+            self.root.geometry(f"+{x}+{y}")   # 把拖出屏幕的部分收回
+        except tk.TclError:
+            pass
+        save_config(self.cfg)
+
+    def _show_dock_handle(self):
+        for edge, items in self._dock_handles.items():
+            state = ("normal"
+                     if self.dock_edge == edge and not self.dock_expanded
+                     else "hidden")
+            for item in items:
+                try:
+                    self.cv.itemconfig(item, state=state)
+                except tk.TclError:
+                    pass
+
+    def _expand_dock(self):
+        """贴边收起 → 悬停展开（窗口整体移回屏内，y 保持当前高度）。"""
+        if not self.dock_edge or self.dock_expanded:
+            return
+        self._cancel_recollapse()
+        sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
+        y = self.cfg.get("win_y")
+        if y is None:
+            y = 80
+        x, y = clamp_window_pos(expanded_x(self.dock_edge, sw, WT), y,
+                                WT, HT, sw, sh)
+        try:
+            self.root.geometry(f"+{x}+{y}")
+            if not self.hidden:
+                self.root.attributes("-alpha", ALPHA_HOVER)
+        except tk.TclError:
+            return
+        self.dock_expanded = True
+        self._show_dock_handle()
+
+    def _collapse_dock(self):
+        """贴边展开 → 收回边条；y 取当前窗口高度。"""
+        if not self.dock_edge:
+            return
+        self._cancel_recollapse()
+        sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
+        try:
+            y = self.root.winfo_y()
+        except tk.TclError:
+            y = self.cfg.get("win_y") or 0
+        x, y = collapsed_geometry(self.dock_edge, y, WT, HT, sw, sh,
+                                  DOCK_SLIVER, DOCK_MIN_VISIBLE)
+        try:
+            self.root.geometry(f"+{x}+{y}")
+            self.root.attributes("-alpha", ALPHA_NORMAL)
+        except tk.TclError:
+            return
+        self.dock_expanded = False
+        self._show_dock_handle()
+
+    def _set_dock(self, edge):
+        """松手贴边：保存展开位与边，随后收进边条。"""
+        edge = validate_dock_edge(edge)
+        if not edge:
+            return
+        self._cancel_recollapse()
+        sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
+        try:
+            y = self.root.winfo_y()
+        except tk.TclError:
+            y = 80
+        x, y = clamp_window_pos(expanded_x(edge, sw, WT), y, WT, HT, sw, sh)
+        self.cfg["win_x"], self.cfg["win_y"] = x, y
+        self.cfg["dock_edge"] = edge
+        self.dock_edge = edge
+        self.dock_expanded = True    # 此刻仍在展开位，交给 _collapse_dock 收回
+        self._show_dock_handle()
+        self._collapse_dock()
+        save_config(self.cfg)
+
+    def _undock(self, save=True):
+        """取消贴边；收起状态下先把窗口移回屏内。"""
+        self._cancel_recollapse()
+        was_collapsed = bool(self.dock_edge) and not self.dock_expanded
+        sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
+        self.cfg["dock_edge"] = ""
+        self.dock_edge = ""
+        self.dock_expanded = False
+        self._show_dock_handle()
+        if was_collapsed:
+            y = self.cfg.get("win_y")
+            if y is None:
+                y = 80
+            x, y = clamp_window_pos(sw - 360, y, WT, HT, sw, sh)
+            self.cfg["win_x"], self.cfg["win_y"] = x, y
+            try:
+                self.root.geometry(f"+{x}+{y}")
+            except tk.TclError:
+                pass
+        if save:
             save_config(self.cfg)
-            self._drag_from = None
+
+    def _cancel_recollapse(self):
+        if self._dock_recollapse_id is None:
+            return
+        try:
+            self.root.after_cancel(self._dock_recollapse_id)
+        except tk.TclError:
+            pass
+        self._dock_recollapse_id = None
+
+    def _arm_recollapse(self):
+        self._cancel_recollapse()
+        try:
+            self._dock_recollapse_id = self.root.after(
+                DOCK_RECOLLAPSE_MS, self._recollapse_tick)
+        except tk.TclError:
+            self._dock_recollapse_id = None
+
+    def _recollapse_tick(self):
+        """自动收回前复查：拖动中 / 弹窗持 grab / 指针仍在窗口则不收。"""
+        self._dock_recollapse_id = None
+        if not self.dock_edge or not self.dock_expanded:
+            return
+        if self._drag_from:
+            return
+        if self._modal_active():
+            self._arm_recollapse()   # 菜单/弹窗持 grab 时稍后再试
+            return
+        try:
+            px, py = self.root.winfo_pointerx(), self.root.winfo_pointery()
+            wx, wy = self.root.winfo_x(), self.root.winfo_y()
+        except tk.TclError:
+            return
+        if wx <= px < wx + WT and wy <= py < wy + HT:
+            self._arm_recollapse()   # Leave 被菜单等误触发：重新等
+            return
+        self._collapse_dock()
+
+    def _on_hover_enter(self, _e=None):
+        if not self.hidden:
+            try:
+                self.root.attributes("-alpha", ALPHA_HOVER)
+            except tk.TclError:
+                pass
+        self._on_hover_motion()
+
+    def _on_hover_motion(self, _e=None):
+        if self.dock_edge and not self.dock_expanded:
+            self._expand_dock()
+
+    def _on_hover_leave(self, _e=None):
+        if not self.hidden:
+            try:
+                self.root.attributes("-alpha", ALPHA_NORMAL)
+            except tk.TclError:
+                pass
+        if self.dock_edge and self.dock_expanded and not self._drag_from:
+            self._arm_recollapse()
 
     def _toggle_hide(self):
+        # 双击收起中的把手：第一次按下已经触发展开，这里只吞掉双击，不隐身
+        if (self._dock_expand_at is not None
+                and time.monotonic() - self._dock_expand_at < 0.8):
+            self._dock_expand_at = None
+            return
+        if self.dock_edge and not self.dock_expanded:
+            self._expand_dock()      # 收起中的双击 = 展开，不隐身
+            return
+        if self.dock_edge and not self.hidden:
+            self._undock()           # 贴边展开态隐身前先取消贴边
         self.hidden = not self.hidden
         self.root.attributes("-alpha", ALPHA_HIDDEN if self.hidden else ALPHA_NORMAL)
 
@@ -760,7 +1023,18 @@ class FloatingWindow:
             self.menu.grab_release()
 
     def _quit(self):
-        self.cfg["win_x"], self.cfg["win_y"] = self.root.winfo_x(), self.root.winfo_y()
+        sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
+        if self.dock_edge:
+            # 贴边时 win_x/win_y 存的是展开位，直接沿用
+            y = self.cfg.get("win_y")
+            if y is None:
+                y = 80
+            x, y = clamp_window_pos(expanded_x(self.dock_edge, sw, WT), y,
+                                    WT, HT, sw, sh)
+        else:
+            x, y = clamp_window_pos(self.root.winfo_x(), self.root.winfo_y(),
+                                    WT, HT, sw, sh)
+        self.cfg["win_x"], self.cfg["win_y"] = x, y
         save_config(self.cfg)
         if self.pet is not None:
             try:
