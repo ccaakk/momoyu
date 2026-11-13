@@ -696,7 +696,12 @@ def trim_history(messages: Any, max_turns: int = MAX_HISTORY_TURNS,
 def sanitize_chat_messages(messages: Any,
                            max_chars: int = CHAT_MESSAGE_MAX_CHARS
                            ) -> list[dict[str, str]]:
-    """只保留合法的 user/assistant 消息，去掉控制字符并限长。"""
+    """只保留合法的 user/assistant 消息，去掉控制字符并限长。
+
+    MCP / skill 预留：接入工具调用时角色白名单需放行 ``tool``
+    （携带 ``tool_call_id`` 定位），并允许 assistant 消息附带
+    ``tool_calls`` 字段通过清洗。
+    """
     out: list[dict[str, str]] = []
     if not isinstance(messages, (list, tuple)):
         return out
@@ -1043,6 +1048,12 @@ def _content_text(content: Any) -> str:
 
 
 def _extract_stream_delta(data: Mapping[str, Any]) -> str:
+    """取一段增量文本。
+
+    MCP / skill 预留：工具调用需在此累加 ``delta["tool_calls"]``
+    （id / function.name / function.arguments 均为分片下发），
+    当前实现只解析纯文本增量。
+    """
     choices = data.get("choices")
     if not isinstance(choices, list) or not choices:
         return ""
@@ -1143,6 +1154,9 @@ def stream_chat_completion(cfg: Any, messages: Any,
     if cancel is not None and cancel.is_set():
         raise AICancelled("已取消本次回复。")
     limit = cfg["chat_max_tokens"] if max_tokens is None else max_tokens
+    # MCP / skill 预留：未来的工具调用在 payload 注入 "tools": [...]
+    # （OpenAI function-calling schema），并配合 _extract_stream_delta 的
+    # tool_calls 累积分支组成多轮调用循环。
     payload = {
         "model": cfg["model"],
         "messages": list(messages),
@@ -1637,6 +1651,9 @@ class ChatSession:
             pass
 
     def append(self, role: str, content: Any) -> bool:
+        # MCP / skill 预留：角色白名单与消息结构需与
+        # sanitize_chat_messages 同步扩展（tool 角色 + tool_call_id /
+        # tool_calls 字段），供多轮工具调用会话落盘。
         if role not in ("user", "assistant") or not isinstance(content, str):
             return False
         text = re.sub(
