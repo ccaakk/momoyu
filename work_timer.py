@@ -2306,10 +2306,9 @@ class BigFishPet(tk.Toplevel):
                 self._mind, "thought", now, cfg)
         if not spoke:
             self._maybe_express_mood(now)
-        delay_ms = random.randint(15000, 30000)
-        if thought_wait_s is not None:
-            delay_ms = min(
-                delay_ms, max(1000, int(thought_wait_s * 1000) + 300))
+        delay_ms = pet_mind.tick_delay_ms(
+            cfg["thought_interval_s"], thought_wait_s,
+            random.randint(15000, 30000))
         self._schedule(delay_ms, self._mind_tick)
 
     def _mind_retry_delay(self, min_gap_s=MIND_SPEECH_QUIET_S):

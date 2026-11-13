@@ -995,6 +995,15 @@ def min_gap_wait_s(state: dict, kind: str, now: datetime, cfg: Any) -> float:
     return max(0.0, limits.min_gap_s - (now - last).total_seconds())
 
 
+def tick_delay_ms(interval_s: int, wait_s: float | None, normal_ms: int,
+                  *, lead_ms: int = 300, floor_ms: int = 1000) -> int:
+    """下次心智 tick 的延迟：短间隔按期收敛，等待剩余时贴边重试。"""
+    delay = min(normal_ms, max(floor_ms, int(interval_s) * 1000 + lead_ms))
+    if wait_s is not None:
+        delay = min(delay, max(floor_ms, int(wait_s * 1000) + lead_ms))
+    return delay
+
+
 def rate_limit_ok(state: dict, kind: str, now: datetime, cfg: Any) -> bool:
     _roll_counters(state, now)
     limits = rate_limits_for(kind, cfg)

@@ -657,6 +657,32 @@ class RateLimitTests(unittest.TestCase):
             mind(), "thought", NOW, cfg), 0.0)
 
 
+class TickDelayTests(unittest.TestCase):
+    def test_short_interval_caps_normal_tick(self):
+        self.assertEqual(
+            pet_mind.tick_delay_ms(10, None, 20000), 10300)
+
+    def test_long_interval_keeps_normal_tick(self):
+        self.assertEqual(
+            pet_mind.tick_delay_ms(60, None, 20000), 20000)
+
+    def test_wait_tightens_delay(self):
+        self.assertEqual(
+            pet_mind.tick_delay_ms(300, 5.0, 20000), 5300)
+
+    def test_wait_never_extends_normal(self):
+        self.assertEqual(
+            pet_mind.tick_delay_ms(300, 250.0, 20000), 20000)
+
+    def test_delay_has_floor(self):
+        self.assertEqual(
+            pet_mind.tick_delay_ms(10, 0.0, 20000), 1000)
+
+    def test_shorter_normal_is_respected(self):
+        self.assertEqual(
+            pet_mind.tick_delay_ms(10, None, 800), 800)
+
+
 class PoolCooldownTests(unittest.TestCase):
     def test_default_and_boundary(self):
         cfg = pet_mind.clean_mind_config(None)
