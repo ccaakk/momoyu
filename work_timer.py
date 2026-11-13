@@ -26,6 +26,7 @@ try:                      # 桌宠库依赖 Pillow；缺失时主程序仍可正
 except Exception:         # noqa: BLE001 - 任何导入失败都降级为“库不可用”
     petdex = None
 
+import chat_theme         # 聊天界面双主题调色板（纯数据）
 import chat_view          # 聊天气泡视图（可选功能，纯 Tk）
 import pet_ai             # 可选 AI 接入；纯标准库，无网络副作用
 
@@ -85,6 +86,7 @@ DEFAULT_CONFIG = {
     # [{"date": "2026-11-12", "amount": 500.0, "note": "某单"}]
     "commissions": [],
     "pet_skin": "",               # 选中的桌宠目录名；空 = 内置 assets/girl
+    "chat_theme": "dark",         # 聊天窗口主题：dark / light
     # 健康提醒（仅工作时段生效；下次提醒时间等运行时状态不入库）
     "reminder_enabled": True,
     "reminder_interval_min": 60,  # 分钟，5~240
@@ -153,6 +155,7 @@ def load_config():
     cfg["reminder_interval_min"] = max(5, min(240, interval))
     # AI 配置允许缺省/手改错误类型，统一整理成完整结构
     cfg["ai"] = pet_ai.clean_ai_config(cfg.get("ai"))
+    cfg["chat_theme"] = chat_theme.normalize_theme_name(cfg.get("chat_theme"))
     return cfg
 
 
@@ -1923,6 +1926,8 @@ class PetChatDialog(tk.Toplevel):
         self.pet = pet
         self.meta = dict(getattr(pet, "_ai_meta", pet_ai.DEFAULT_META))
         self._name = self.meta.get("display_name") or "桌宠"
+        self._theme_name = chat_theme.load_theme_name(getattr(app, "cfg", {}))
+        self._theme = chat_theme.get_palette(self._theme_name)
         self._closed = False
         self._busy = False
         self._closing = False
@@ -1961,73 +1966,86 @@ class PetChatDialog(tk.Toplevel):
             self._memory_count = 0
             self._memory_omitted = 0
 
+        t = self._theme
         self.title(f"和 {self._name} 聊天")
-        self.configure(bg=BG, padx=12, pady=10)
+        self.configure(bg=t.bg, padx=12, pady=10)
         self.resizable(True, True)
         self.transient(app.root)
         self.attributes("-topmost", True)
         self.protocol("WM_DELETE_WINDOW", self._close)
         self.bind("<Escape>", lambda _e: self._close())
 
-        header = tk.Frame(self, bg=BG)
-        header.pack(fill="x")
-        tk.Label(header, text=self._name, fg=ACCENT, bg=BG,
-                 font=("Microsoft YaHei UI", 12, "bold")).pack(side="left")
-        tk.Label(header, text="AI 桌宠 · 在线", fg=GRAY, bg=BG,
-                 font=("Microsoft YaHei UI", 8)).pack(side="left", padx=(8, 0))
-        tk.Button(header, text="×", width=2, relief="flat", bg=BG, fg=GRAY,
-                  activebackground="#2a2f38", activeforeground=FG,
-                  command=self._close,
-                  font=("Microsoft YaHei UI", 11)).pack(side="right")
+        self._header = tk.Frame(self, bg=t.bg)
+        self._header.pack(fill="x")
+        self._title_lbl = tk.Label(self._header, text=self._name, fg=t.accent,
+                                   bg=t.bg,
+                                   font=("Microsoft YaHei UI", 12, "bold"))
+        self._title_lbl.pack(side="left")
+        self._subtitle_lbl = tk.Label(self._header, text="AI 桌宠 · 在线",
+                                      fg=t.gray, bg=t.bg,
+                                      font=("Microsoft YaHei UI", 8))
+        self._subtitle_lbl.pack(side="left", padx=(8, 0))
+        self.close_btn = tk.Button(
+            self._header, text="×", width=2, relief="flat", bg=t.bg, fg=t.gray,
+            activebackground=t.input_bg, activeforeground=t.fg,
+            command=self._close, font=("Microsoft YaHei UI", 11))
+        self.close_btn.pack(side="right")
+        self.theme_btn = tk.Button(
+            self._header, text=self._theme_btn_text(), width=6, relief="flat",
+            bg=t.btn_bg, fg=t.fg, activebackground=t.card, activeforeground=t.fg,
+            command=self._toggle_theme, font=("Microsoft YaHei UI", 9))
+        self.theme_btn.pack(side="right", padx=(0, 6))
         self.clear_btn = tk.Button(
-            header, text="清空", width=5, relief="flat", bg="#3a4048", fg=FG,
-            activebackground=CARD, activeforeground=FG,
+            self._header, text="清空", width=5, relief="flat", bg=t.btn_bg,
+            fg=t.fg, activebackground=t.card, activeforeground=t.fg,
             command=self._clear, font=("Microsoft YaHei UI", 9))
         self.clear_btn.pack(side="right", padx=(0, 6))
 
-        tk.Frame(self, bg=BORDER, height=1).pack(fill="x", pady=(6, 0))
+        self._divider = tk.Frame(self, bg=t.border, height=1)
+        self._divider.pack(fill="x", pady=(6, 0))
 
-        body = tk.Frame(self, bg=BG)
-        body.pack(fill="both", expand=True, pady=(8, 6))
-        theme = chat_view.ChatTheme(
-            bg=BG, card=CARD, border=BORDER, fg=FG, accent=ACCENT,
-            gray=GRAY, error=P_ERROR)
-        self.chat_view = chat_view.ChatView(body, theme, name=self._name)
+        self._body = tk.Frame(self, bg=t.bg)
+        self._body.pack(fill="both", expand=True, pady=(8, 6))
+        self.chat_view = chat_view.ChatView(self._body, t, name=self._name)
         self.chat_view.pack(fill="both", expand=True)
 
-        self.notice = tk.Frame(self, bg=BG)
-        tk.Label(self.notice, text="还没有启用 AI。配置好后，就能和 TA 聊天啦～",
-                 fg=GRAY, bg=BG,
-                 font=("Microsoft YaHei UI", 9)).pack(anchor="w")
-        tk.Button(self.notice, text="打开设置", relief="flat", bg="#3a4048",
-                  fg=FG, command=self.app._open_settings).pack(
-                      anchor="w", pady=(6, 0))
+        self.notice = tk.Frame(self, bg=t.bg)
+        self._notice_lbl = tk.Label(
+            self.notice, text="还没有启用 AI。配置好后，就能和 TA 聊天啦～",
+            fg=t.gray, bg=t.bg, font=("Microsoft YaHei UI", 9))
+        self._notice_lbl.pack(anchor="w")
+        self._settings_btn = tk.Button(
+            self.notice, text="打开设置", relief="flat", bg=t.btn_bg, fg=t.fg,
+            command=self.app._open_settings)
+        self._settings_btn.pack(anchor="w", pady=(6, 0))
 
-        self.composer = tk.Frame(self, bg=BG)
-        box = tk.Frame(self.composer, bg="#2a2f38",
-                       highlightbackground=BORDER, highlightthickness=1)
-        box.pack(side="left", fill="x", expand=True)
+        self.composer = tk.Frame(self, bg=t.bg)
+        self._input_box = tk.Frame(self.composer, bg=t.input_bg,
+                                   highlightbackground=t.border,
+                                   highlightthickness=1)
+        self._input_box.pack(side="left", fill="x", expand=True)
         self.input = tk.Text(
-            box, height=1, width=1, wrap="word", bg="#2a2f38", fg=FG,
-            insertbackground=FG, relief="flat", bd=0, padx=8, pady=6,
+            self._input_box, height=1, width=1, wrap="word", bg=t.input_bg,
+            fg=t.fg, insertbackground=t.fg, relief="flat", bd=0, padx=8, pady=6,
             font=("Microsoft YaHei UI", 9))
         self.input.pack(fill="x", expand=True)
-        self.input.tag_configure("placeholder", foreground=GRAY)
+        self.input.tag_configure("placeholder", foreground=t.gray)
         self.input.bind("<Key>", self._on_input_key)
         self.input.bind("<Return>", self._on_enter)
         self.input.bind("<Shift-Return>", self._on_shift_enter)
         self.input.bind("<<Modified>>", self._on_input_modified)
         self.input.bind("<FocusOut>", self._on_input_focus_out)
         self.send_btn = tk.Button(
-            self.composer, text="发送", width=6, relief="flat", bg=ACCENT,
-            fg="#111", activebackground=ACCENT, activeforeground="#111",
-            command=self._send)
+            self.composer, text="发送", width=6, relief="flat", bg=t.accent,
+            fg=t.accent_fg, activebackground=t.accent,
+            activeforeground=t.accent_fg, command=self._send)
         self.send_btn.pack(side="left", padx=(6, 0))
-        self.status_lbl = tk.Label(self, text="", fg=GRAY, bg=BG,
+        self.status_lbl = tk.Label(self, text="", fg=t.gray, bg=t.bg,
                                    font=("Microsoft YaHei UI", 8))
-        tk.Label(self, text="Enter 发送 · Shift+Enter 换行 · Esc 关闭",
-                 fg=GRAY, bg=BG,
-                 font=("Microsoft YaHei UI", 8)).pack(anchor="w", pady=(4, 0))
+        self._hint_lbl = tk.Label(
+            self, text="Enter 发送 · Shift+Enter 换行 · Esc 关闭",
+            fg=t.gray, bg=t.bg, font=("Microsoft YaHei UI", 8))
+        self._hint_lbl.pack(anchor="w", pady=(4, 0))
 
         self.update_idletasks()
         sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
@@ -2049,6 +2067,56 @@ class PetChatDialog(tk.Toplevel):
                 hint += "，更早记忆已省略"
             hint += "）"
         self._append("hint", hint)
+
+    # ---- 主题 ----
+    def _theme_btn_text(self) -> str:
+        return "☀ 浅色" if self._theme_name == "dark" else "☾ 深色"
+
+    def _toggle_theme(self) -> None:
+        self._theme_name = ("light" if self._theme_name == "dark"
+                            else "dark")
+        self._theme = chat_theme.get_palette(self._theme_name)
+        try:
+            self.app.cfg["chat_theme"] = self._theme_name
+            save_config(self.app.cfg)
+        except Exception:      # noqa: BLE001 - 存盘失败不影响本次换肤
+            pass
+        self._apply_theme()
+
+    def _apply_theme(self) -> None:
+        """把当前调色板应用到对话框外壳与全部聊天消息。"""
+        t = self._theme
+        self.configure(bg=t.bg)
+        self._header.configure(bg=t.bg)
+        self._title_lbl.configure(bg=t.bg, fg=t.accent)
+        self._subtitle_lbl.configure(bg=t.bg, fg=t.gray)
+        self.close_btn.configure(bg=t.bg, fg=t.gray,
+                                 activebackground=t.input_bg,
+                                 activeforeground=t.fg)
+        self.theme_btn.configure(bg=t.btn_bg, fg=t.fg,
+                                 activebackground=t.card,
+                                 activeforeground=t.fg,
+                                 text=self._theme_btn_text())
+        self.clear_btn.configure(bg=t.btn_bg, fg=t.fg,
+                                 activebackground=t.card,
+                                 activeforeground=t.fg)
+        self._divider.configure(bg=t.border)
+        self._body.configure(bg=t.bg)
+        self.notice.configure(bg=t.bg)
+        self._notice_lbl.configure(bg=t.bg, fg=t.gray)
+        self._settings_btn.configure(bg=t.btn_bg, fg=t.fg)
+        self.composer.configure(bg=t.bg)
+        self._input_box.configure(bg=t.input_bg,
+                                  highlightbackground=t.border)
+        self.input.configure(bg=t.input_bg, fg=t.fg,
+                             insertbackground=t.fg)
+        self.input.tag_configure("placeholder", foreground=t.gray)
+        self.send_btn.configure(bg=t.accent, fg=t.accent_fg,
+                                activebackground=t.accent,
+                                activeforeground=t.accent_fg)
+        self.status_lbl.configure(bg=t.bg, fg=t.gray)
+        self._hint_lbl.configure(bg=t.bg, fg=t.gray)
+        self.chat_view.set_theme(t)
 
     # ---- 输入框 ----
     def _set_placeholder(self):
