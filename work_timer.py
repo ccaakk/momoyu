@@ -30,6 +30,7 @@ except Exception:         # noqa: BLE001 - 任何导入失败都降级为“库�
 import chat_theme         # 聊天界面双主题调色板（纯数据）
 import chat_view          # 聊天气泡视图（可选功能，纯 Tk）
 import pet_ai             # 可选 AI 接入；纯标准库，无网络副作用
+import pet_mind           # 桌宠心智：心情/好感/内心台词调度（纯逻辑）
 import stream_pacing      # 流式打字机节奏（纯数值，无 Tk）
 
 
@@ -95,6 +96,8 @@ DEFAULT_CONFIG = {
     "reminder_interval_min": 60,  # 分钟，5~240
     # 可选 AI 接入（OpenAI 兼容）；enabled=False 时完全不发请求
     "ai": dict(pet_ai.DEFAULT_AI_CONFIG),
+    # 桌宠心智：心情/好感/内心独白；大部分行为零 token
+    "mind": dict(pet_mind.DEFAULT_MIND_CONFIG),
 }
 
 # 健康提醒文案：每次随机挑一条
@@ -158,6 +161,7 @@ def load_config():
     cfg["reminder_interval_min"] = max(5, min(240, interval))
     # AI 配置允许缺省/手改错误类型，统一整理成完整结构
     cfg["ai"] = pet_ai.clean_ai_config(cfg.get("ai"))
+    cfg["mind"] = pet_mind.clean_mind_config(cfg.get("mind"))
     cfg["chat_theme"] = chat_theme.normalize_theme_name(cfg.get("chat_theme"))
     cfg["dock_edge"] = validate_dock_edge(cfg.get("dock_edge"))
     return cfg
@@ -448,6 +452,34 @@ def clamp_window_pos(x, y, w, h, sw, sh, overshoot=10):
             max(0, min(int(y), int(sh) - int(h) + int(overshoot))))
 
 
+def user_idle_seconds() -> int:
+    """距离最后一次键鼠输入的秒数；非 Windows 或失败时返回 0（宁可不发心跳）。"""
+    if not sys.platform.startswith("win"):
+        return 0
+    try:
+        import ctypes
+
+        class _LastInputInfo(ctypes.Structure):
+            _fields_ = [("cbSize", ctypes.c_uint),
+                        ("dwTime", ctypes.c_uint)]
+
+        info = _LastInputInfo()
+        info.cbSize = ctypes.sizeof(_LastInputInfo)
+        user32 = ctypes.windll.user32
+        if not user32.GetLastInputInfo(ctypes.byref(info)):
+            return 0
+        kernel32 = ctypes.windll.kernel32
+        kernel32.GetTickCount.restype = ctypes.c_uint
+        now_ticks = int(kernel32.GetTickCount())
+        # 32 位 tick 约 49.7 天回绕一次，用无符号差值处理
+        elapsed = (now_ticks - int(info.dwTime)) & 0xFFFFFFFF
+        if elapsed > 0x7FFFFFFF:
+            return 0
+        return elapsed // 1000
+    except Exception:
+        return 0
+
+
 class FloatingWindow:
     def __init__(self, root):
         self.root = root
@@ -652,6 +684,19 @@ class FloatingWindow:
             return resolve_skin_dir(self.cfg.get("pet_skin"))
         except Exception:
             return None
+
+    def _pet_meta(self):
+        """当前角色的描述；桌宠未打开时也能从磁盘皮肤推导。"""
+        try:
+            if self.pet is not None and not getattr(self.pet, "_closed", True):
+                return dict(getattr(self.pet, "_ai_meta", pet_ai.DEFAULT_META))
+            from pet_skin import load_or_fallback
+            path = self._selected_skin_dir()
+            skin = load_or_fallback(path)
+            name = str(skin.manifest.get("display_name") or "")
+            return pet_ai.character_meta(path, display_name=name)
+        except Exception:
+            return dict(pet_ai.DEFAULT_META)
 
     def _upgrade_skin_if_needed(self, path):
         """旧 petdex 皮肤用本地 source 精灵图补全动作；失败保持原样。"""
@@ -1312,6 +1357,7 @@ class FloatingWindow:
         if pet is not None and not getattr(pet, "_closed", True):
             try:
                 pet.on_ai_config_changed()
+                pet.on_mind_config_changed()
             except Exception:
                 pass
         for win in list(self.root.winfo_children()):
@@ -1352,6 +1398,7 @@ RARE_ACTION_WEIGHT = 1   # 池外动作也参与随机，只占 1 份权重
 STATE_ENTER_ACTION = {"lunch": ("waiting",), "after": ("jumping", "waving")}
 AMBIENT_INTERVAL_MS = (10000, 25000)   # 闲置随机动作间隔
 AMBIENT_ACTION_MS = (4000, 7000)       # 单次随机动作持续时长
+MIND_SPEECH_QUIET_S = 30               # 距上一次气泡的最小间隔，避免抢话
 # 动作专属台词：动作开始时说一句；长动作整段只触发一次
 ACTION_QUOTES = {
     "waving": ("嗨～", "挥挥！", "嘿嘿！", "这边～", "你好呀～"),
@@ -1453,6 +1500,23 @@ class BigFishPet(tk.Toplevel):
         self._ai_gen_token = 0
         self._chat_dialog = None
         self._init_ai_state()
+        # 心智：心情/好感/内心台词与低频心跳
+        self._mind = {}
+        self._mind_pool = {}
+        self._mind_used = {}
+        self._mind_queue = queue.Queue()
+        self._mind_gen_token = 0
+        self._heartbeat_pending = False
+        self._pool_generating = False
+        self._mind_poll_scheduled = False
+        self._companion_was_off = False
+        self._bubble_priority = 0
+        self._bubble_serial = 0
+        self._last_any_bubble_at = 0.0
+        self._last_expression_at = 0.0
+        self._mind_dirty = False
+        self._mind_saved_at = 0.0
+        self._init_mind_state()
 
         self.overrideredirect(True)
         self.attributes("-topmost", True)
@@ -1495,6 +1559,7 @@ class BigFishPet(tk.Toplevel):
         self._schedule(600, self._bob)
         self._schedule(random.randint(4000, 8000), self._blink_loop)
         self._schedule(random.randint(15000, 25000), self._idle_chat)
+        self._schedule(random.randint(20000, 35000), self._mind_tick)
         self._schedule(random.randint(*AMBIENT_INTERVAL_MS), self._ambient_action_loop)
 
     # ---- 帧缓存 / 生命周期 ----
@@ -1522,9 +1587,16 @@ class BigFishPet(tk.Toplevel):
         self._afters.append(aid)
 
     def destroy(self):
+        try:
+            self._save_mind_if_due(datetime.now(), force=True)
+        except Exception:
+            pass
         self._closed = True
         self._ai_generating = False
         self._ai_gen_token += 1
+        self._mind_gen_token += 1
+        self._heartbeat_pending = False
+        self._pool_generating = False
         dlg = getattr(self, "_chat_dialog", None)
         if dlg is not None:
             try:
@@ -1609,10 +1681,22 @@ class BigFishPet(tk.Toplevel):
             label="桌宠库…",
             command=lambda: self.app.root.after(20, self.app._open_petdex))
         menu.add_cascade(label="动作", menu=self._build_action_menu(menu))
-        menu.add_command(
-            label="和 TA 聊天…",
-            command=lambda: self.app.root.after(20, self._open_chat))
         ready = pet_ai.is_ai_ready(self.app.cfg.get("ai"))
+        if ready:
+            chat_label, chat_state = "和 TA 聊天…", "normal"
+        else:
+            chat_label, chat_state = "和 TA 聊天…（需先配置 AI）", "disabled"
+        menu.add_command(label=chat_label, state=chat_state,
+                         command=lambda: self.app.root.after(
+                             20, self._open_chat))
+        companion_on = bool(self._mind_config()["enabled"])
+        self._companion_var = tk.BooleanVar(master=self, value=companion_on)
+        menu.add_checkbutton(
+            label="陪伴",
+            variable=self._companion_var,
+            command=lambda: self.app.root.after(
+                20, lambda: self.set_companion_enabled(
+                    bool(self._companion_var.get()))))
         if self._ai_generating:
             gen_label, gen_state = "正在生成专属台词…", "disabled"
         elif ready:
@@ -1623,6 +1707,23 @@ class BigFishPet(tk.Toplevel):
         menu.add_command(label=gen_label, state=gen_state,
                          command=lambda: self.app.root.after(
                              20, self._generate_ai_quotes))
+        if self._pool_generating:
+            mind_label, mind_state = "正在整理当前时段素材…", "disabled"
+        elif ready and companion_on:
+            mind_label, mind_state = "生成当前时段内心素材…", "normal"
+        elif ready:
+            mind_label, mind_state = (
+                "生成当前时段内心素材…（陪伴已关闭）", "disabled")
+        else:
+            mind_label = "生成当前时段内心素材…（需先配置 AI）"
+            mind_state = "disabled"
+        menu.add_command(
+            label=mind_label, state=mind_state,
+            command=lambda: self.app.root.after(
+                20, lambda: self._start_pool_generation()))
+        menu.add_command(
+            label="重置心情/好感",
+            command=lambda: self.app.root.after(20, self.reset_mind))
         menu.add_separator()
         menu.add_cascade(label="切换桌宠", menu=switch)
         menu.add_separator()
@@ -1859,7 +1960,9 @@ class BigFishPet(tk.Toplevel):
     def _idle_chat(self):
         if self._closed:
             return
-        self._say(self._pick_quote())
+        # 心智开启时由 _mind_tick 统一控制说话节奏，避免两个定时器抢气泡
+        if not self._mind_config()["enabled"]:
+            self._say(self._pick_quote())
         self._schedule(random.randint(25000, 45000), self._idle_chat)
 
     def _pick_quote(self):
@@ -1917,7 +2020,14 @@ class BigFishPet(tk.Toplevel):
             return
         self._ai_gen_token += 1
         self._ai_generating = False
+        self._mind_gen_token += 1
+        self._heartbeat_pending = False
+        self._pool_generating = False
         self._load_ai_quotes()
+        try:
+            self._load_mind_pool()
+        except Exception:
+            pass
         dlg = self._chat_dialog
         if dlg is not None and not getattr(dlg, "_closed", True):
             try:
@@ -1991,8 +2101,508 @@ class BigFishPet(tk.Toplevel):
         if self._ai_generating:
             self._schedule(120, self._poll_ai_quotes)
 
+    # ---- 心智：心情 / 内心独白 / 低频心跳 ----
+    def _mind_config(self):
+        return pet_mind.clean_mind_config(self.app.cfg.get("mind"))
+
+    def _init_mind_state(self):
+        """载入角色心情与总素材池；失败时静默使用内置静态池。"""
+        meta = dict(getattr(self, "_ai_meta", pet_ai.DEFAULT_META))
+        try:
+            self._mind = pet_ai.load_mind_state(meta)
+        except Exception:
+            self._mind = pet_mind.empty_mind_state()
+        self._load_mind_pool()
+        self._companion_was_off = not self._mind_config()["enabled"]
+        self._maybe_auto_pool()
+
+    def _maybe_auto_pool(self, delay_ms=None):
+        """当前时段未用素材不足且 AI 就绪时，开机后自动补一次。"""
+        cfg = self._mind_config()
+        if self._closed or not cfg["enabled"]:
+            return False
+        try:
+            if not pet_ai.is_ai_ready(self.app.cfg.get("ai")):
+                return False
+        except Exception:
+            return False
+        now = datetime.now()
+        state = getattr(self.app, "_last_state", "working")
+        if not pet_mind.needs_pool_supplement(
+                self._mind_pool, self._mind, state, now, cfg):
+            return False
+        if not pet_mind.pool_cooldown_ok(self._mind, state, now, cfg):
+            return False
+        delay = (random.randint(20000, 30000) if delay_ms is None
+                 else int(delay_ms))
+        self._schedule(
+            delay,
+            lambda: self._start_pool_generation(auto=True, state=state))
+        return True
+
+    def _load_mind_pool(self):
+        meta = dict(getattr(self, "_ai_meta", pet_ai.DEFAULT_META))
+        try:
+            self._mind_pool, self._mind_used = pet_ai.load_mind_pool_pair(
+                meta, now=datetime.now())
+        except Exception:
+            self._mind_pool = {}
+            self._mind_used = pet_mind.empty_used()
+        return self._mind_pool
+
+    def reload_mind(self, *, say=False):
+        """设置页/菜单改动后重新载入心情与素材池。"""
+        if self._closed:
+            return
+        meta = dict(getattr(self, "_ai_meta", pet_ai.DEFAULT_META))
+        try:
+            self._mind = pet_ai.load_mind_state(meta)
+        except Exception:
+            self._mind = pet_mind.empty_mind_state()
+        self._load_mind_pool()
+        self._heartbeat_pending = False
+        self._mind_dirty = False
+        if say:
+            self._say("心情和记忆已刷新～", priority=1)
+
+    def reload_mind_pool(self):
+        """只重载总素材池，不覆盖尚未落盘的心情状态。"""
+        if self._closed:
+            return
+        self._load_mind_pool()
+
+    def reset_mind(self, *, say=True):
+        if self._closed:
+            return
+        now = datetime.now()
+        self._mind = pet_mind.empty_mind_state(now)
+        self._mind_dirty = True
+        try:
+            pet_ai.save_mind_state(self._ai_meta, self._mind)
+        except Exception:
+            pass
+        try:
+            pool, used, _ = pet_ai.reset_cached_mind_pool_usage(
+                self._ai_meta, now=now)
+            if pool:
+                self._mind_pool = pool
+            self._mind_used = used
+        except Exception:
+            pass
+        if say:
+            self._say("我们重新认识一下吧～", priority=1)
+
+    def on_mind_config_changed(self):
+        if self._closed:
+            return
+        cfg = self._mind_config()
+        enabled = bool(cfg["enabled"])
+        reopening = enabled and self._companion_was_off
+        self._companion_was_off = not enabled
+        if not enabled or not cfg["ai_heartbeat_enabled"]:
+            self._heartbeat_pending = False
+        if not enabled:
+            self._pool_generating = False
+            self._mind_gen_token += 1   # 丢弃在途心跳/素材池结果
+            self._clear_bubble()
+        self._load_mind_pool()
+        if reopening:
+            # 从关闭切到开启：按当前时段的冷却决定是否补一次
+            self._maybe_auto_pool(delay_ms=3000)
+
+    def set_companion_enabled(self, enabled):
+        """右键“陪伴”开关：关闭后不再产生任何心智相关的 Token 消耗。"""
+        if self._closed:
+            return
+        enabled = bool(enabled)
+        self.app.cfg["mind"] = pet_mind.with_enabled(
+            self.app.cfg.get("mind"), enabled)
+        save_config(self.app.cfg)
+        if not enabled:
+            self._save_mind_if_due(datetime.now(), force=True)
+        self.on_mind_config_changed()
+        if enabled:
+            self._say("陪伴模式已开启～", priority=1)
+        else:
+            self._say("陪伴模式已关闭", priority=1)
+
+    def _save_mind_if_due(self, now, force=False):
+        if not self._mind or self._closed:
+            return
+        mono = time.monotonic()
+        if not force and not self._mind_dirty:
+            return
+        if not force and mono - self._mind_saved_at < 60:
+            return
+        try:
+            pet_ai.save_mind_state(self._ai_meta, self._mind)
+        except Exception:
+            return
+        self._mind_saved_at = mono
+        self._mind_dirty = False
+
+    def _note_mind_event(self, event, *, state_name=None):
+        if self._closed:
+            return
+        now = datetime.now()
+        state = state_name or getattr(self.app, "_last_state", "working")
+        try:
+            self._mind = pet_mind.note_event(
+                self._mind, event, now, state_name=state)
+        except Exception:
+            return
+        self._mind_dirty = True
+        self._save_mind_if_due(now)
+
+    def _mind_tick(self):
+        """心智主循环：本地决策优先，AI 心跳只在长时间空闲时偶尔发生。"""
+        if self._closed:
+            return
+        cfg = self._mind_config()
+        if not cfg["enabled"] or not self._mind:
+            self._schedule(random.randint(25000, 45000), self._mind_tick)
+            return
+        now = datetime.now()
+        state = getattr(self.app, "_last_state", "working")
+        self._mind = pet_mind.decay_mind(self._mind, now, state)
+        self._mind_dirty = True
+        self._save_mind_if_due(now)
+        self._maybe_supplement_pool(now, state)
+
+        if not self._can_speak_now():
+            self._maybe_express_mood(now)
+            self._schedule(self._mind_retry_delay(), self._mind_tick)
+            return
+
+        spoke = False
+        if self._should_heartbeat(now, state):
+            self._start_heartbeat(now, state)
+            spoke = True
+        elif pet_mind.rate_limit_ok(self._mind, "thought", now, cfg):
+            spoke = self._speak_thought(now, state)
+        if not spoke:
+            self._maybe_express_mood(now)
+        self._schedule(random.randint(15000, 30000), self._mind_tick)
+
+    def _mind_retry_delay(self):
+        """临时阻塞（气泡/动作/静默窗口）就尽快重试；窗口类阻塞按常规间隔。"""
+        normal = random.randint(15000, 30000)
+        dlg = self._chat_dialog
+        chat_open = dlg is not None and not getattr(dlg, "_closed", True)
+        try:
+            modal = bool(self.app._modal_active())
+        except Exception:
+            modal = True
+        if (bool(getattr(self.app, "hidden", False)) or modal or chat_open
+                or getattr(self.app, "_reminder_dialog", None) is not None
+                or self._drag is not None):
+            return normal
+        try:
+            if self.cv.find_withtag("bubble"):
+                return random.randint(1500, 3000)
+        except tk.TclError:
+            return normal
+        if self._anim != "idle":
+            return random.randint(3000, 6000)
+        quiet_left = MIND_SPEECH_QUIET_S - (
+            time.monotonic() - self._last_any_bubble_at)
+        if quiet_left > 0:
+            return int(min(15000, max(1500, quiet_left * 1000)))
+        return normal
+
+    def _can_speak_now(self):
+        try:
+            if self.cv.find_withtag("bubble"):
+                return False
+        except tk.TclError:
+            return False
+        dlg = self._chat_dialog
+        chat_open = dlg is not None and not getattr(dlg, "_closed", True)
+        try:
+            modal = bool(self.app._modal_active())
+        except Exception:
+            modal = True
+        if not pet_mind.can_proactively_speak(
+                hidden=bool(getattr(self.app, "hidden", False)),
+                modal=modal,
+                dragging=self._drag is not None,
+                anim=self._anim,
+                bubble_visible=False,
+                chat_open=chat_open,
+                reminder_open=(getattr(self.app, "_reminder_dialog", None)
+                               is not None)):
+            return False
+        return (time.monotonic() - self._last_any_bubble_at
+                ) >= MIND_SPEECH_QUIET_S
+
+    def _speak_thought(self, now, state):
+        text = pet_mind.select_thought(
+            self._mind_pool, self._mind, state, now=now)
+        if not text:
+            # 未用素材耗尽：从已用池随机复用
+            text = pet_mind.select_recycled_thought(
+                self._mind_used, self._mind, state, now=now)
+        if not text:
+            # 两个池都为空/全部过期时，用内置静态台词兜底
+            text = pet_mind.select_thought(
+                pet_mind.static_pool(), self._mind, state, now=now)
+        if not text:
+            return False
+        if not self._say(text, kind="thought", priority=0):
+            return False
+        try:
+            pool, used, _ = pet_ai.mark_thought_used_in_cache(
+                self._ai_meta, text, now=now)
+            self._mind_pool = pool
+            self._mind_used = used
+        except Exception:
+            pass
+        self._mind = pet_mind.note_spoken(
+            self._mind, text, "thought", now)
+        self._mind_dirty = True
+        # 内心话消费要立刻落盘，避免重启后重复
+        self._save_mind_if_due(now, force=True)
+        return True
+
+    def _maybe_express_mood(self, now=None, *, force=False):
+        if not self._mind or self._closed:
+            return
+        cfg = self._mind_config()
+        if not cfg["expressions"] or not cfg["enabled"]:
+            return
+        if self._anim != "idle" or self._drag is not None:
+            return
+        mono = time.monotonic()
+        if (not force and mono - self._last_expression_at
+                < pet_mind.EXPRESSION_MIN_GAP_S):
+            return
+        try:
+            if self.cv.find_withtag("bubble") and not force:
+                return
+        except tk.TclError:
+            return
+        mood = pet_mind.classify_mood(
+            float(self._mind.get("mood") or 0.0),
+            float(self._mind.get("energy") or 0.7))
+        expression = pet_mind.expression_for_mood(mood, self.skin.actions)
+        if expression["action"]:
+            self._play_action(expression["action"], repeat=1)
+        self._emit_fx(kind=expression["fx"])
+        self._last_expression_at = mono
+
+    # ---- 低频 AI 心跳（默认每天最多 2 次，只带极小上下文）----
+    def _should_heartbeat(self, now, state):
+        cfg = self._mind_config()
+        if not cfg["enabled"] or not cfg["ai_heartbeat_enabled"]:
+            return False
+        if self._heartbeat_pending or self._pool_generating:
+            return False
+        if state not in ("before", "working", "lunch", "after"):
+            return False
+        try:
+            if not pet_ai.is_ai_ready(self.app.cfg.get("ai")):
+                return False
+        except Exception:
+            return False
+        start = pet_mind.parse_clock_minutes(cfg["quiet_start"], 23 * 60)
+        end = pet_mind.parse_clock_minutes(cfg["quiet_end"], 7 * 60)
+        if pet_mind.is_quiet_time(now, start, end):
+            return False
+        idle = user_idle_seconds()
+        if idle < cfg["heartbeat_idle_min"] * 60:
+            return False
+        return pet_mind.rate_limit_ok(self._mind, "heartbeat", now, cfg)
+
+    def _start_heartbeat(self, now, state):
+        cfg = pet_ai.clean_ai_config(self.app.cfg.get("ai"))
+        token = self._mind_gen_token
+        recent = [item.get("text") or ""
+                  for item in (self._mind.get("recent_says") or ())][-3:]
+        snapshot = {
+            "state": state,
+            "mood": pet_mind.classify_mood(
+                float(self._mind.get("mood") or 0.0),
+                float(self._mind.get("energy") or 0.7)),
+            "recent": recent,
+        }
+        # 先记次数再请求：失败也不重试，避免刷 token
+        self._heartbeat_pending = True
+        self._mind = pet_mind.note_spoken(
+            self._mind, "", "heartbeat", now)
+        self._mind_dirty = True
+        self._save_mind_if_due(now, force=True)
+        self._say("…", kind="thinking", priority=1, duration_ms=5000)
+        threading.Thread(
+            target=self._heartbeat_worker,
+            args=(cfg, dict(self._ai_meta), snapshot, token),
+            daemon=True).start()
+        self._ensure_mind_poll()
+
+    def _heartbeat_worker(self, cfg, meta, snapshot, token):
+        try:
+            result = pet_ai.generate_heartbeat(cfg, meta, snapshot)
+        except pet_ai.AIError as exc:
+            self._mind_queue.put(("heartbeat_err", token, str(exc)))
+        except Exception:
+            self._mind_queue.put(("heartbeat_err", token, "心跳失败"))
+        else:
+            self._mind_queue.put(("heartbeat_ok", token, result))
+
+    # ---- 一次性内心素材池 / 用完自动补充 ----
+    def _mind_pool_avoid(self):
+        """给生成提示词准备一小段“别再重复”的样本。"""
+        avoid: list[str] = []
+        try:
+            recent = (self._mind.get("recent_says") or ())
+            avoid += [str(item.get("text") or "") for item in recent][-8:]
+            for group in pet_mind.STATES + ("common",):
+                lines = ((self._mind_pool.get("thoughts") or {})
+                         .get(group) or ())
+                if lines:
+                    avoid.append(lines[0])
+        except Exception:
+            pass
+        return [text for text in avoid if text][:12]
+
+    def _maybe_supplement_pool(self, now, state):
+        """当前时段素材低水位时静默补充；每个时段独立冷却。"""
+        if self._closed or self._pool_generating or self._heartbeat_pending:
+            return False
+        cfg = self._mind_config()
+        if not cfg["enabled"]:
+            return False
+        try:
+            if not pet_ai.is_ai_ready(self.app.cfg.get("ai")):
+                return False
+        except Exception:
+            return False
+        if not pet_mind.needs_pool_supplement(
+                self._mind_pool, self._mind, state, now, cfg):
+            return False
+        if not pet_mind.pool_cooldown_ok(self._mind, state, now, cfg):
+            return False
+        self._start_pool_generation(auto=True, state=state)
+        return True
+
+    def _ensure_mind_poll(self):
+        """心跳和素材池共用一个 200ms 轮询链，避免重复调度叠加。"""
+        if self._closed or self._mind_poll_scheduled:
+            return
+        self._mind_poll_scheduled = True
+        self._schedule(200, self._poll_mind)
+
+    def _start_pool_generation(self, auto=False, state=None):
+        if self._closed or self._pool_generating:
+            return
+        if not self._mind_config()["enabled"]:
+            if not auto:
+                self._say("先打开「陪伴」再生成内心素材吧～", priority=1)
+            return
+        cfg = pet_ai.clean_ai_config(self.app.cfg.get("ai"))
+        if not pet_ai.is_ai_ready(cfg):
+            if not auto:
+                self._say("还没有配置 AI 呀，先去设置里填一下吧～", priority=1)
+            return
+        now = datetime.now()
+        state = state or getattr(self.app, "_last_state", "working")
+        mind_cfg = self._mind_config()
+        if auto and self._mind:
+            if not pet_mind.pool_cooldown_ok(
+                    self._mind, state, now, mind_cfg):
+                return
+        self._pool_generating = True
+        token = self._mind_gen_token
+        if self._mind:
+            # 先记一次补充尝试：即使失败/重启也不会在冷却内重试
+            self._mind = pet_mind.note_pool_attempt(
+                self._mind, state, now)
+            self._mind_dirty = True
+            self._save_mind_if_due(now, force=True)
+        if not auto:
+            self._say(
+                f"正在整理「{pet_ai.STATE_CN.get(state, state)}」"
+                "内心素材…", priority=1)
+        threading.Thread(
+            target=self._mind_pool_worker,
+            args=(cfg, dict(self._ai_meta), token, auto,
+                  self._mind_pool_avoid(), state),
+            daemon=True).start()
+        self._ensure_mind_poll()
+
+    def _mind_pool_worker(self, cfg, meta, token, auto, avoid, state):
+        try:
+            pool = pet_ai.generate_mind_pool(
+                cfg, meta, avoid=avoid, state=state)
+        except pet_ai.AIError as exc:
+            self._mind_queue.put(("pool_err", token, str(exc), auto))
+        except Exception:
+            self._mind_queue.put(
+                ("pool_err", token, "生成内心素材失败", auto))
+        else:
+            self._mind_queue.put(("pool_ok", token, auto, pool))
+
+    def _poll_mind(self):
+        if self._closed:
+            return
+        self._mind_poll_scheduled = False
+        try:
+            while True:
+                msg = self._mind_queue.get_nowait()
+                kind, token = msg[0], msg[1]
+                if token != self._mind_gen_token:
+                    continue
+                if kind == "heartbeat_ok":
+                    self._heartbeat_pending = False
+                    result = msg[2]
+                    self._mind = pet_mind.apply_mood_hint(
+                        self._mind, result.get("mood"), datetime.now())
+                    self._mind_dirty = True
+                    self._say(result.get("text") or "", priority=1)
+                    self._mind = pet_mind.note_spoken(
+                        self._mind, result.get("text") or "",
+                        "heartbeat", datetime.now(), count=False)
+                    self._save_mind_if_due(datetime.now(), force=True)
+                    self._maybe_express_mood(force=True)
+                elif kind == "heartbeat_err":
+                    self._heartbeat_pending = False
+                elif kind == "pool_ok":
+                    self._pool_generating = False
+                    auto, addition = msg[2], msg[3]
+                    merged = addition
+                    ok = False
+                    try:
+                        cfg = pet_ai.clean_ai_config(self.app.cfg.get("ai"))
+                        merged, ok = pet_ai.merge_and_save_cached_mind_pool(
+                            self._ai_meta, addition, self._mind,
+                            model=str(cfg.get("model") or ""),
+                            now=datetime.now())
+                    except Exception:
+                        try:
+                            merged = pet_mind.merge_pool_batch(
+                                self._mind_pool, addition, self._mind,
+                                datetime.now(), used=self._mind_used)
+                        except Exception:
+                            pass
+                    # 缓存写失败也先在本进程内生效
+                    if merged:
+                        self._mind_pool = merged
+                    if not auto and ok:
+                        self._say("内心素材已更新～", priority=1)
+                    elif not auto:
+                        self._say("素材已生效，但缓存写入失败", priority=1)
+                elif kind == "pool_err":
+                    self._pool_generating = False
+                    if not msg[3]:
+                        self._say(pet_ai.short_reply(str(msg[2]), 40),
+                                  priority=1)
+        except queue.Empty:
+            pass
+        if self._heartbeat_pending or self._pool_generating:
+            self._ensure_mind_poll()
+
     # ---- 互动 ----
     def _interact(self):
+        self._note_mind_event("pet")
         if not self.skin.actions:
             action = random.choice(("talk", "jump", "emote"))
         else:
@@ -2042,11 +2652,30 @@ class BigFishPet(tk.Toplevel):
             # 按目标时长折算完整循环轮数，动作连续播放一段后自然回待机
             cycle_ms = self._action_cycle_ms(name)
             repeat = max(1, round(random.randint(*AMBIENT_ACTION_MS) / cycle_ms))
-            self._play_action(name, repeat=repeat, say_quote=True)
+            try:
+                # 陪伴开启时由 _mind_tick 统一冒话，动作不再抢气泡
+                speak = not self._mind_config()["enabled"]
+            except Exception:
+                speak = True
+            self._play_action(name, repeat=repeat, say_quote=speak)
 
     def _on_state_changed(self, old, new):
         """工作状态切换时只播一次动作；不做持续状态动画。"""
-        if self._closed or self._drag is not None or self._anim != "idle":
+        if self._closed:
+            return
+        try:
+            now = datetime.now()
+            self._mind = pet_mind.apply_state_change(
+                self._mind, old, new, now)
+            self._mind_dirty = True
+            self._save_mind_if_due(now)
+        except Exception:
+            pass
+        # 进入新时段后检查该时段自己的素材是否不足
+        self._schedule(
+            2500,
+            lambda: self._maybe_supplement_pool(datetime.now(), new))
+        if self._drag is not None or self._anim != "idle":
             return
         for name in STATE_ENTER_ACTION.get(new, ()):
             if self.skin.actions.get(name):
@@ -2055,7 +2684,8 @@ class BigFishPet(tk.Toplevel):
 
     def _react_to_reminder(self, text):
         """健康提醒：说一句并挥手（无挥手帧时用沮丧/按压）。"""
-        self._say(text)
+        self._note_mind_event("reminder")
+        self._say(text, priority=3)
         if self._anim != "idle":
             return
         if self.skin.actions.get("waving"):
@@ -2065,39 +2695,64 @@ class BigFishPet(tk.Toplevel):
         elif not self.skin.actions:
             self._press_effect()
 
-    def _say(self, text):
-        """头顶弹出对话气泡，按 head_box 定位，自动换行并控制停留时长。"""
+    def _say(self, text, *, kind="normal", priority=0, duration_ms=None):
+        """头顶弹出对话气泡；高优先级气泡不会被低优先级内容覆盖。"""
+        if self._closed:
+            return False
+        text = str(text or "")
+        if not text:
+            return False
         try:
+            if self.cv.find_withtag("bubble") and priority < self._bubble_priority:
+                return False
             self.cv.delete("bubble")
             hx1, hy1, hx2, _ = self.skin.head_box
             anchor_x = max(28, min(self.W - 28, (hx1 + hx2) // 2))
             top = self.skin.bubble_top
             pad = self.skin.bubble_pad
             max_w = max(80, min(self.skin.bubble_max_width, self.W - 44))
+            if kind == "thinking":
+                fg, fill, outline = "#6b7785", "#eef2f7", "#c9d3df"
+                tags = ("bubble", "thinking")
+            else:
+                fg, fill, outline = "#20303c", "#f4f8ff", "#cfe0f0"
+                tags = ("bubble", kind)
             t = self.cv.create_text(
-                anchor_x, top + 14, text=text, fill="#20303c", tags="bubble",
+                anchor_x, top + 14, text=text, fill=fg, tags=tags,
                 font=("Microsoft YaHei UI", 9), width=max_w, justify="center")
             bbox = self.cv.bbox(t)
             if not bbox:
-                return
+                return False
             x1, y1 = max(8, bbox[0] - pad), max(top, bbox[1] - 9)
             x2, y2 = min(self.W - 8, bbox[2] + pad), bbox[3] + 9
             tail_x = min(max(x1 + 18, bbox[0] + 12), x2 - 26)
             tail_tip_y = min(y2 + 13, max(y2 + 8, hy1 - 4))
             self.cv.create_polygon(rr_points(x1, y1, x2, y2, 10), smooth=True,
-                                   fill="#f4f8ff", outline="#cfe0f0", tags="bubble")
+                                   fill=fill, outline=outline, tags=tags)
             self.cv.create_polygon(tail_x, y2 - 1, tail_x + 9, tail_tip_y,
                                    tail_x + 18, y2 - 1,
-                                   fill="#f4f8ff", outline="#cfe0f0", tags="bubble")
+                                   fill=fill, outline=outline, tags=tags)
             self.cv.tag_raise(t)
-            self._schedule(max(2200, min(4200, 120 * len(text))),
-                           self._clear_bubble)
+            self._bubble_priority = int(priority)
+            self._bubble_serial += 1
+            serial = self._bubble_serial
+            self._last_any_bubble_at = time.monotonic()
+            stay = duration_ms if duration_ms is not None else max(
+                2200, min(4200, 120 * len(text)))
+            self._schedule(stay, lambda: self._clear_bubble(serial))
+            return True
         except tk.TclError:
-            pass
+            return False
 
-    def _clear_bubble(self):
+    def _clear_bubble(self, serial=None):
         try:
+            if serial is not None and serial != self._bubble_serial:
+                return
             self.cv.delete("bubble")
+            self._bubble_priority = 0
+            if serial is None:
+                # 手动清除时作废仍在等待的旧定时器
+                self._bubble_serial += 1
         except tk.TclError:
             pass
 
@@ -2134,9 +2789,11 @@ class BigFishPet(tk.Toplevel):
 
         step()
 
-    def _emit_fx(self):
-        """按皮肤配置从嘴部/胸口发射泡泡、爱心或星星。"""
-        kind = self.skin.fx_kind
+    def _emit_fx(self, kind=None):
+        """按皮肤配置或心情指定，从嘴部/胸口发射粒子。"""
+        kind = str(kind or self.skin.fx_kind or "")
+        if kind in ("", "auto"):
+            kind = self.skin.fx_kind
         lo, hi = self.skin.fx_count
         count = random.randint(max(1, int(lo)), max(1, int(hi)))
         mx, my = self.skin.mouth_point
@@ -2145,6 +2802,10 @@ class BigFishPet(tk.Toplevel):
             x = mx + random.randint(-10, 12)
             y = my + random.randint(-10, 8)
             color = random.choice(colors)
+            if kind == "sweat":
+                color = "#7fb8e6"
+            elif kind == "zzz":
+                color = "#8a9bb5"
             tag = f"fx{self._fx_id}"
             self._fx_id += 1
             try:
@@ -2154,11 +2815,26 @@ class BigFishPet(tk.Toplevel):
                                         outline=color, width=2, tags=tag)
                 elif kind == "stars":
                     self._draw_star(x, y, color, tag)
+                elif kind == "sweat":
+                    self._draw_sweat(x, y, color, tag)
+                elif kind == "zzz":
+                    self._draw_zzz(x, y, color, tag)
                 else:
                     self._draw_heart(x, y, color, tag)
             except tk.TclError:
                 return
             self._animate_fx(tag, random.uniform(-0.8, 0.8), 0)
+
+    def _draw_sweat(self, x, y, color, tag):
+        r = random.randint(3, 5)
+        self.cv.create_oval(x - r, y - r, x + r, y + r,
+                            fill=color, outline="", tags=tag)
+        self.cv.create_polygon(x - r + 1, y, x, y - r - 4,
+                               x + r - 1, y, fill=color, outline="", tags=tag)
+
+    def _draw_zzz(self, x, y, color, tag):
+        self.cv.create_text(x, y, text="Z", fill=color, tags=tag,
+                            font=("Arial", random.randint(8, 12), "bold"))
 
     def _draw_heart(self, x, y, color, tag):
         r = random.randint(4, 7)
@@ -2547,6 +3223,10 @@ class PetChatDialog(tk.Toplevel):
         text = self._input_text().strip()[:self.MAX_INPUT_CHARS]
         if not text:
             return
+        try:
+            self.pet._note_mind_event("chat")
+        except Exception:
+            pass
         self._reset_input()
         state = getattr(self.app, "_last_state", "working")
         system_prompt = pet_ai.build_chat_system_prompt(
@@ -3084,8 +3764,28 @@ class SettingsDialog(tk.Toplevel):
                    background=[("active", BG)],
                    foreground=[("active", ACCENT), ("selected", ACCENT)])
 
+        # 固定窗口大小；内容超出时用滚轮 / 滚动条查看
+        sc_w, sc_h = self.winfo_screenwidth(), self.winfo_screenheight()
+        self.geometry(f"{min(560, sc_w - 80)}x{min(720, sc_h - 120)}")
+        scroll_host = tk.Frame(self, bg=BG)
+        scroll_host.pack(fill="both", expand=True)
+        self._canvas = tk.Canvas(scroll_host, bg=BG, highlightthickness=0,
+                                 bd=0)
+        self._canvas.pack(side="left", fill="both", expand=True)
+        vbar = tk.Scrollbar(scroll_host, orient="vertical",
+                            command=self._canvas.yview)
+        vbar.pack(side="right", fill="y")
+        self._canvas.configure(yscrollcommand=vbar.set)
+        body = tk.Frame(self._canvas, bg=BG)
+        self._body_window = self._canvas.create_window(
+            (0, 0), window=body, anchor="nw")
+        body.bind("<Configure>", lambda _e: self._canvas.configure(
+            scrollregion=self._canvas.bbox("all")))
+        self._canvas.bind("<Configure>", lambda e: self._canvas.itemconfigure(
+            self._body_window, width=e.width))
+
         def row(label):
-            f = tk.Frame(self, bg=BG)
+            f = tk.Frame(body, bg=BG)
             f.pack(fill="x", pady=3)
             tk.Label(f, text=label, fg=FG, bg=BG, width=14, anchor="w",
                      font=("Microsoft YaHei UI", 9)).pack(side="left")
@@ -3093,7 +3793,7 @@ class SettingsDialog(tk.Toplevel):
 
         def airow(label):
             """AI 区行距更紧凑，避免设置窗口在小屏上被截断。"""
-            f = tk.Frame(self, bg=BG)
+            f = tk.Frame(body, bg=BG)
             f.pack(fill="x", pady=1)
             tk.Label(f, text=label, fg=FG, bg=BG, width=14, anchor="w",
                      font=("Microsoft YaHei UI", 9)).pack(side="left")
@@ -3179,16 +3879,19 @@ class SettingsDialog(tk.Toplevel):
                  font=("Microsoft YaHei UI", 8)).pack(side="left")
 
         # ---- AI 接入（可选，OpenAI 兼容）----
-        tk.Frame(self, bg="#3a4048", height=1).pack(fill="x", pady=(8, 6))
-        tk.Label(self, text="AI 接入（可选）", fg=ACCENT, bg=BG,
-                 font=("Microsoft YaHei UI", 10, "bold")).pack(anchor="w")
+        tk.Frame(body, bg="#3a4048", height=1).pack(fill="x", pady=(8, 6))
         ai = pet_ai.clean_ai_config(c.get("ai"))
+        head = tk.Frame(body, bg=BG)
+        head.pack(fill="x")
+        tk.Label(head, text="AI 接入（可选）", fg=ACCENT, bg=BG,
+                 font=("Microsoft YaHei UI", 10, "bold")).pack(side="left")
         self.ai_enabled_var = tk.BooleanVar(value=bool(ai["enabled"]))
-        tk.Checkbutton(self, text="启用 AI：聊天与专属台词（默认关闭）",
-                       variable=self.ai_enabled_var, fg=FG, bg=BG,
-                       selectcolor="#2a2f38", activebackground=BG,
-                       activeforeground=FG,
-                       font=("Microsoft YaHei UI", 9)).pack(anchor="w", pady=(2, 2))
+        self.ai_enabled_chk = tk.Checkbutton(
+            head, text="启用 AI（总开关）", variable=self.ai_enabled_var,
+            command=self._refresh_ai_edit_state, fg=FG, bg=BG,
+            selectcolor="#2a2f38", activebackground=BG,
+            activeforeground=FG, font=("Microsoft YaHei UI", 9))
+        self.ai_enabled_chk.pack(side="right")
 
         f = airow("服务预设")
         self.ai_provider_var = tk.StringVar(value=ai["provider"])
@@ -3232,12 +3935,12 @@ class SettingsDialog(tk.Toplevel):
             fg=FG, insertbackground=FG, relief="flat")
         self.ai_key_entry.pack(side="left")
         self.ai_key_show_var = tk.BooleanVar(value=False)
-        tk.Checkbutton(f, text="显示", variable=self.ai_key_show_var,
-                       command=self._toggle_ai_key, fg=FG, bg=BG,
-                       selectcolor="#2a2f38", activebackground=BG,
-                       activeforeground=FG,
-                       font=("Microsoft YaHei UI", 8)).pack(
-                           side="left", padx=(6, 0))
+        self.ai_key_show_chk = tk.Checkbutton(
+            f, text="显示", variable=self.ai_key_show_var,
+            command=self._toggle_ai_key, fg=FG, bg=BG,
+            selectcolor="#2a2f38", activebackground=BG,
+            activeforeground=FG, font=("Microsoft YaHei UI", 8))
+        self.ai_key_show_chk.pack(side="left", padx=(6, 0))
 
         f = airow("回复长度")
         self.ai_reply_length_var = tk.StringVar(value=ai["chat_reply_length"])
@@ -3257,15 +3960,16 @@ class SettingsDialog(tk.Toplevel):
                  font=("Microsoft YaHei UI", 8)).pack(side="left", padx=(6, 0))
         self._set_ai_reply_length(ai["chat_reply_length"])
 
-        f = tk.Frame(self, bg=BG)
+        f = tk.Frame(body, bg=BG)
         f.pack(fill="x", pady=(4, 0))
         tk.Label(f, text="超时", fg=FG, bg=BG,
                  font=("Microsoft YaHei UI", 9)).pack(side="left")
         self.ai_timeout_var = tk.StringVar(value=str(ai["timeout_s"]))
-        tk.Spinbox(f, from_=5, to=60, textvariable=self.ai_timeout_var, width=4,
-                   bg="#2a2f38", fg=FG, buttonbackground="#3a4048",
-                   insertbackground=FG, relief="flat").pack(
-                       side="left", padx=(4, 0))
+        self.ai_timeout_spin = tk.Spinbox(
+            f, from_=5, to=60, textvariable=self.ai_timeout_var, width=4,
+            bg="#2a2f38", fg=FG, buttonbackground="#3a4048",
+            insertbackground=FG, relief="flat")
+        self.ai_timeout_spin.pack(side="left", padx=(4, 0))
         tk.Label(f, text="秒", fg=GRAY, bg=BG,
                  font=("Microsoft YaHei UI", 8)).pack(side="left", padx=(2, 8))
         self.ai_test_btn = tk.Button(
@@ -3276,7 +3980,7 @@ class SettingsDialog(tk.Toplevel):
             f, text="", fg=GRAY, bg=BG, font=("Microsoft YaHei UI", 8))
         self.ai_test_lbl.pack(side="left", padx=(8, 0))
 
-        tk.Label(self, text="API Key 以明文保存在本机 worktimer_config.json；"
+        tk.Label(body, text="API Key 以明文保存在本机 worktimer_config.json；"
                             "建议使用专用 Key，或用环境变量 WORKTIMER_AI_API_KEY 覆盖。",
                  fg=GRAY, bg=BG, wraplength=430, justify="left",
                  font=("Microsoft YaHei UI", 8)).pack(anchor="w", pady=(2, 6))
@@ -3284,17 +3988,114 @@ class SettingsDialog(tk.Toplevel):
         self._ai_queue = queue.Queue()
         self._ai_test_poll = None
         self._ai_testing = False
+        self._ai_edit_widgets = [
+            self.ai_preset_btn, self.ai_doc_btn,
+            self.ai_base_entry, self.ai_model_entry,
+            self.ai_key_entry, self.ai_key_show_chk,
+            self.ai_reply_btn, self.ai_timeout_spin, self.ai_test_btn,
+        ]
         self._apply_ai_preset(
             pet_ai.preset_by_id(ai["provider"]), reset_base=False,
             set_model=False)
+        self._refresh_ai_edit_state()
+
+        # ---- 桌宠心智（本地为主，AI 只用于素材池与低频心跳）----
+        tk.Frame(body, bg="#3a4048", height=1).pack(fill="x", pady=(8, 6))
+        tk.Label(body, text="桌宠陪伴（大部分行为不消耗 Token）",
+                 fg=ACCENT, bg=BG,
+                 font=("Microsoft YaHei UI", 10, "bold")).pack(anchor="w")
+        mind_cfg = pet_mind.clean_mind_config(c.get("mind"))
+        self.mind_enabled_var = tk.BooleanVar(value=bool(mind_cfg["enabled"]))
+        tk.Checkbutton(body, text="启用陪伴（心情 / 好感 / 内心独白）",
+                       variable=self.mind_enabled_var, fg=FG, bg=BG,
+                       selectcolor="#2a2f38", activebackground=BG,
+                       activeforeground=FG,
+                       font=("Microsoft YaHei UI", 9)).pack(
+                           anchor="w", pady=(2, 0))
+        self.mind_heartbeat_var = tk.BooleanVar(
+            value=bool(mind_cfg["ai_heartbeat_enabled"]))
+        tk.Checkbutton(body, text="启用低频 AI 心跳（仅长时间空闲，每次 ≤120 tokens）",
+                       variable=self.mind_heartbeat_var, fg=FG, bg=BG,
+                       selectcolor="#2a2f38", activebackground=BG,
+                       activeforeground=FG,
+                       font=("Microsoft YaHei UI", 9)).pack(anchor="w")
+
+        f = airow("心跳上限")
+        self.mind_heartbeat_day_var = tk.StringVar(
+            value=str(mind_cfg["heartbeat_per_day"]))
+        tk.Spinbox(f, from_=0, to=10, textvariable=self.mind_heartbeat_day_var,
+                   width=3, bg="#2a2f38", fg=FG, buttonbackground="#3a4048",
+                   insertbackground=FG, relief="flat").pack(side="left")
+        tk.Label(f, text="次/天 · 空闲", fg=GRAY, bg=BG,
+                 font=("Microsoft YaHei UI", 8)).pack(side="left", padx=(4, 0))
+        self.mind_idle_var = tk.StringVar(
+            value=str(mind_cfg["heartbeat_idle_min"]))
+        tk.Spinbox(f, from_=1, to=60, textvariable=self.mind_idle_var,
+                   width=3, bg="#2a2f38", fg=FG, buttonbackground="#3a4048",
+                   insertbackground=FG, relief="flat").pack(side="left")
+        tk.Label(f, text="分钟后 · 安静时段", fg=GRAY, bg=BG,
+                 font=("Microsoft YaHei UI", 8)).pack(side="left", padx=(4, 0))
+        self.mind_quiet_start_var = tk.StringVar(
+            value=mind_cfg["quiet_start"])
+        tk.Entry(f, textvariable=self.mind_quiet_start_var, width=6,
+                 bg="#2a2f38", fg=FG, insertbackground=FG,
+                 relief="flat").pack(side="left")
+        tk.Label(f, text="-", fg=GRAY, bg=BG).pack(side="left", padx=2)
+        self.mind_quiet_end_var = tk.StringVar(value=mind_cfg["quiet_end"])
+        tk.Entry(f, textvariable=self.mind_quiet_end_var, width=6,
+                 bg="#2a2f38", fg=FG, insertbackground=FG,
+                 relief="flat").pack(side="left")
+
+        self.mind_supplement_var = tk.BooleanVar(
+            value=bool(mind_cfg["auto_pool_supplement"]))
+        tk.Checkbutton(
+            body, text="素材不足时自动补充（每个时段独立冷却，用完后复用已用素材）",
+            variable=self.mind_supplement_var, fg=FG, bg=BG,
+            selectcolor="#2a2f38", activebackground=BG,
+            activeforeground=FG,
+            font=("Microsoft YaHei UI", 9)).pack(anchor="w")
+        f = airow("补充冷却")
+        self.mind_pool_cooldown_var = tk.StringVar(
+            value=str(mind_cfg["pool_cooldown_min"]))
+        tk.Spinbox(f, from_=5, to=180,
+                   textvariable=self.mind_pool_cooldown_var,
+                   width=4, bg="#2a2f38", fg=FG, buttonbackground="#3a4048",
+                   insertbackground=FG, relief="flat").pack(side="left")
+        tk.Label(f, text="分钟/每个时段 · 每次约 1.2k tokens", fg=GRAY, bg=BG,
+                 font=("Microsoft YaHei UI", 8)).pack(side="left", padx=(4, 0))
+
+        f = tk.Frame(body, bg=BG)
+        f.pack(fill="x", pady=(4, 0))
+        self.mind_pool_btn = tk.Button(
+            f, text="生成内心素材…", width=14, relief="flat",
+            bg="#3a4048", fg=FG, command=self._generate_mind_pool)
+        self.mind_pool_btn.pack(side="left")
+        self.mind_reset_btn = tk.Button(
+            f, text="重置心情/好感", width=11, relief="flat",
+            bg="#3a4048", fg=FG, command=self._reset_mind_state)
+        self.mind_reset_btn.pack(side="left", padx=(6, 0))
+        self.mind_status_lbl = tk.Label(
+            f, text="", fg=GRAY, bg=BG, font=("Microsoft YaHei UI", 8))
+        self.mind_status_lbl.pack(side="left", padx=(8, 0))
+        self._mind_queue = queue.Queue()
+        self._mind_poll = None
+        self._mind_busy = False
+
+        tk.Label(body, text="内心素材按角色存入未用池，说过的进入已用回收池；"
+                            "保留 30 天、各最多 400 条；未用素材不足时只补充"
+                            "当前时段 + common，每个时段独立冷却；"
+                            "用完后按最久未用顺序复用，最后使用内置台词。"
+                            "心跳每次 ≤120 tokens；其余全部本地完成。",
+                 fg=GRAY, bg=BG, wraplength=430, justify="left",
+                 font=("Microsoft YaHei UI", 8)).pack(anchor="w", pady=(2, 6))
 
         self.api_var = tk.BooleanVar(value=bool(c["use_holiday_api"]))
-        tk.Checkbutton(self, text="启用节假日 API（自动判断工作日/调休/节假日）",
+        tk.Checkbutton(body, text="启用节假日 API（自动判断工作日/调休/节假日）",
                        variable=self.api_var, fg=FG, bg=BG, selectcolor="#2a2f38",
                        activebackground=BG, activeforeground=FG,
                        font=("Microsoft YaHei UI", 9)).pack(anchor="w", pady=(8, 4))
 
-        self.tip_lbl = tk.Label(self, fg=GRAY, bg=BG, font=("Microsoft YaHei UI", 8),
+        self.tip_lbl = tk.Label(body, fg=GRAY, bg=BG, font=("Microsoft YaHei UI", 8),
                                 justify="left", anchor="w", text="")
         self.tip_lbl.pack(anchor="w", pady=(0, 8))
         self._sync_mode_fields()
@@ -3304,8 +4105,16 @@ class SettingsDialog(tk.Toplevel):
             var.trace_add("write", lambda *_: self._update_tip())
         self.mode_var.trace_add("write", lambda *_: self._sync_mode_fields())
 
-        tk.Label(self, text="小提示：左键拖动移动窗口，双击临时隐身，右键打开本菜单。",
+        tk.Label(body, text="小提示：左键拖动移动窗口，双击临时隐身，右键打开本菜单。",
                  fg=GRAY, bg=BG, font=("Microsoft YaHei UI", 8)).pack(anchor="w", pady=(0, 8))
+
+        def _bind_wheel(widget):
+            widget.bind("<MouseWheel>", self._on_settings_wheel)
+            for child in widget.winfo_children():
+                _bind_wheel(child)
+
+        _bind_wheel(body)
+        self._canvas.bind("<MouseWheel>", self._on_settings_wheel)
 
         btns = tk.Frame(self, bg=BG)
         btns.pack(fill="x")
@@ -3368,6 +4177,18 @@ class SettingsDialog(tk.Toplevel):
         finally:
             self._updating = False
 
+    def _on_settings_wheel(self, event):
+        """设置内容区滚轮：内容未超出时不动，避免无意义的抖动。"""
+        try:
+            bbox = self._canvas.bbox("all")
+            if not bbox or bbox[3] - bbox[1] <= self._canvas.winfo_height():
+                return
+            step = -1 if event.delta > 0 else 1
+            self._canvas.yview_scroll(step, "units")
+        except (tk.TclError, AttributeError):
+            return
+        return "break"
+
     # ---- AI 接入 ----
     def _apply_ai_preset(self, preset, reset_base=True, set_model=True):
         self.ai_provider_var.set(preset.id)
@@ -3378,6 +4199,25 @@ class SettingsDialog(tk.Toplevel):
             self.ai_model_var.set(preset.suggested_model)
         self.ai_model_hint.config(text=preset.model_hint)
         self.ai_doc_btn.config(state="normal" if preset.docs_url else "disabled")
+
+    def _refresh_ai_edit_state(self):
+        """总开关：勾选后可编辑 AI 配置，未勾选则整块置灰。"""
+        editable = bool(self.ai_enabled_var.get())
+        state = "normal" if editable else "disabled"
+        for widget in getattr(self, "_ai_edit_widgets", []):
+            try:
+                widget.config(state=state)
+            except tk.TclError:
+                pass
+        if editable:
+            preset = pet_ai.preset_by_id(self.ai_provider_var.get())
+            self.ai_doc_btn.config(
+                state="normal" if preset.docs_url else "disabled")
+        else:
+            try:
+                self.ai_test_lbl.config(text="")
+            except tk.TclError:
+                pass
 
     def _open_ai_docs(self):
         preset = pet_ai.preset_by_id(self.ai_provider_var.get())
@@ -3457,6 +4297,156 @@ class SettingsDialog(tk.Toplevel):
         except tk.TclError:
             pass
 
+    def _generate_mind_pool(self):
+        if getattr(self, "_mind_busy", False):
+            return
+        if not self.mind_enabled_var.get():
+            self.mind_status_lbl.config(
+                text="请先启用陪伴，避免无谓的 Token 消耗", fg=P_ERROR)
+            return
+        cfg = self._ai_cfg_from_fields(enabled=True)
+        try:
+            pet_ai.validate_base_url(cfg["base_url"])
+        except pet_ai.AIError as exc:
+            self.mind_status_lbl.config(text=str(exc), fg=P_ERROR)
+            return
+        if not pet_ai.is_ai_configured(cfg):
+            self.mind_status_lbl.config(
+                text="请填写模型名和 API Key（本地模型可留空 Key）",
+                fg=P_ERROR)
+            return
+
+        now = datetime.now()
+        meta = self.app._pet_meta()
+        pet = self.app.pet
+        pet_alive = pet is not None and not getattr(pet, "_closed", True)
+        try:
+            mind = (dict(getattr(pet, "_mind", {}) or {})
+                    if pet_alive else pet_ai.load_mind_state(meta))
+        except Exception:
+            mind = pet_mind.empty_mind_state(now)
+        state = getattr(self.app, "_last_state", "working")
+        mind = pet_mind.note_pool_attempt(mind, state, now)
+        if pet_alive:
+            try:
+                pet._mind = mind
+                pet._mind_dirty = True
+                pet._save_mind_if_due(now, force=True)
+            except Exception:
+                pass
+        else:
+            try:
+                pet_ai.save_mind_state(meta, mind)
+            except Exception:
+                pass
+
+        self._mind_busy = True
+        self.mind_pool_btn.config(state="disabled")
+        state_name = pet_ai.STATE_CN.get(state, state)
+        self.mind_status_lbl.config(
+            text=f"正在生成「{state_name}」内心素材…", fg=ACCENT)
+        self._mind_pending_meta = meta
+        self._mind_pending_mind = dict(mind)
+        self._mind_pending_model = str(cfg.get("model") or "")
+        try:
+            before = pet_ai.load_mind_pool_info(meta)
+            self._mind_pending_before = int(before.get("total") or 0)
+        except Exception:
+            self._mind_pending_before = 0
+        try:
+            avoid = pet._mind_pool_avoid() if pet_alive else []
+        except Exception:
+            avoid = []
+
+        def worker():
+            try:
+                addition = pet_ai.generate_mind_pool(
+                    cfg, meta, avoid=avoid, state=state)
+            except pet_ai.AIError as exc:
+                self._mind_queue.put(("err", str(exc)))
+            except Exception:
+                self._mind_queue.put(("err", "生成失败，请稍后再试。"))
+            else:
+                self._mind_queue.put(("ok", addition))
+
+        threading.Thread(target=worker, daemon=True).start()
+        self._mind_poll = self.after(100, self._poll_mind_pool)
+
+    def _poll_mind_pool(self):
+        self._mind_poll = None
+        try:
+            msg = self._mind_queue.get_nowait()
+        except queue.Empty:
+            self._mind_poll = self.after(100, self._poll_mind_pool)
+            return
+        self._mind_busy = False
+        try:
+            self.mind_pool_btn.config(state="normal")
+        except tk.TclError:
+            return
+        if msg[0] == "ok":
+            addition = msg[1]
+            meta = getattr(self, "_mind_pending_meta", None)
+            mind = getattr(self, "_mind_pending_mind", None)
+            model = getattr(self, "_mind_pending_model", "")
+            before = getattr(self, "_mind_pending_before", 0)
+            merged: dict = {}
+            ok = False
+            try:
+                merged, ok = pet_ai.merge_and_save_cached_mind_pool(
+                    meta, addition, mind or pet_mind.empty_mind_state(),
+                    model=model, now=datetime.now())
+            except Exception:
+                pass
+            total = sum(
+                len(lines) for lines in (merged.get("thoughts") or {}).values())
+            added = max(0, total - before)
+            text = (f"已并入 {added} 条"
+                    f"（未用池 {total} 条 / {pet_mind.POOL_MAX_ENTRIES}）")
+            if not ok:
+                text += "（缓存写入失败）"
+            self.mind_status_lbl.config(text=text,
+                                        fg=GREEN if ok else P_ERROR)
+            pet = self.app.pet
+            if pet is not None and not getattr(pet, "_closed", True):
+                try:
+                    pet.reload_mind_pool()
+                except Exception:
+                    pass
+        else:
+            self.mind_status_lbl.config(
+                text="失败：" + pet_ai.short_reply(str(msg[1]), 60),
+                fg=P_ERROR)
+
+    def _reset_mind_state(self):
+        if not messagebox.askyesno(
+                "WorkTimer", "重置当前桌宠的心情、好感和内心记录？",
+                parent=self):
+            return
+        meta = self.app._pet_meta()
+        try:
+            ok = pet_ai.save_mind_state(
+                meta, pet_mind.empty_mind_state())
+        except Exception:
+            ok = False
+        pet = self.app.pet
+        if pet is not None and not getattr(pet, "_closed", True):
+            try:
+                pet.reset_mind(say=True)
+            except Exception:
+                pass
+        else:
+            try:
+                pet_ai.reset_cached_mind_pool_usage(meta)
+            except Exception:
+                pass
+        try:
+            self.mind_status_lbl.config(
+                text="已重置" if ok else "重置失败",
+                fg=GREEN if ok else P_ERROR)
+        except tk.TclError:
+            pass
+
     def destroy(self):
         if self._ai_test_poll is not None:
             try:
@@ -3464,6 +4454,12 @@ class SettingsDialog(tk.Toplevel):
             except tk.TclError:
                 pass
             self._ai_test_poll = None
+        if getattr(self, "_mind_poll", None) is not None:
+            try:
+                self.after_cancel(self._mind_poll)
+            except tk.TclError:
+                pass
+            self._mind_poll = None
         super().destroy()
 
     def _save(self):
@@ -3522,6 +4518,26 @@ class SettingsDialog(tk.Toplevel):
                 parent=self)
             return
 
+        quiet_start = self.mind_quiet_start_var.get().strip()
+        quiet_end = self.mind_quiet_end_var.get().strip()
+        if (parse_hhmm(quiet_start, -1) < 0
+                or parse_hhmm(quiet_end, -1) < 0):
+            messagebox.showwarning(
+                "WorkTimer",
+                "安静时段请使用 HH:MM，例如 23:00 - 07:00",
+                parent=self)
+            return
+        mind_cfg = pet_mind.clean_mind_config({
+            "enabled": bool(self.mind_enabled_var.get()),
+            "ai_heartbeat_enabled": bool(self.mind_heartbeat_var.get()),
+            "heartbeat_per_day": self.mind_heartbeat_day_var.get(),
+            "heartbeat_idle_min": self.mind_idle_var.get(),
+            "quiet_start": quiet_start,
+            "quiet_end": quiet_end,
+            "auto_pool_supplement": bool(self.mind_supplement_var.get()),
+            "pool_cooldown_min": self.mind_pool_cooldown_var.get(),
+        })
+
         new_cfg = dict(self.app.cfg)
         new_cfg.update({
             "pay_mode": "monthly" if self.mode_var.get() == "月薪" else "hourly",
@@ -3538,6 +4554,7 @@ class SettingsDialog(tk.Toplevel):
             "reminder_enabled": bool(self.reminder_var.get()),
             "reminder_interval_min": reminder_min,
             "ai": ai_cfg,
+            "mind": mind_cfg,
         })
         # 校验时间格式
         for key in ("work_start", "work_end", "lunch_start", "lunch_end"):
@@ -3794,7 +4811,7 @@ class BonusDialog(tk.Toplevel):
         pet = getattr(self.app, "pet", None)
         if pet is not None:
             try:
-                pet._say(f"提成 +¥{amount:,.0f}！")
+                pet._say(f"提成 +¥{amount:,.0f}！", priority=2)
             except Exception:
                 pass
 
@@ -4109,7 +5126,7 @@ class PetdexDialog(tk.Toplevel):
                 pet = getattr(self.app, "pet", None)
                 if pet is not None:
                     try:
-                        pet._say("你好呀！")
+                        pet._say("你好呀！", priority=2)
                     except Exception:
                         pass
             else:
@@ -4399,10 +5416,26 @@ class PetdexDialog(tk.Toplevel):
     def _delete(self, skin_id, display):
         if self._busy:
             return
-        if not messagebox.askyesno(
-                "WorkTimer", f"删除「{display}」？\n本地素材会被移除。",
-                parent=self):
+        choice = messagebox.askyesnocancel(
+            "WorkTimer",
+            f"删除「{display}」？\n\n"
+            "是：删除桌宠，并删除聊天记录、长期记忆、台词和内心素材缓存\n"
+            "否：仅删除桌宠，保留缓存\n"
+            "取消：不删除任何内容",
+            parent=self, default="cancel")
+        if choice is None:          # 取消 或 右上角 X
             return
+        drop_cache = choice is True
+        meta = None
+        if drop_cache:
+            try:
+                from pet_skin import resolve_skin_dir
+                skin_dir = resolve_skin_dir(skin_id)
+                if skin_dir:
+                    meta = pet_ai.character_meta(
+                        skin_dir, display_name=display)
+            except Exception:
+                meta = None
         try:
             petdex.uninstall(skin_id)
         except Exception as exc:
@@ -4410,8 +5443,14 @@ class PetdexDialog(tk.Toplevel):
             return
         if self.app.cfg.get("pet_skin") == skin_id:
             self.app.apply_skin("")
+        note = ""
+        if drop_cache:
+            if meta is not None and pet_ai.delete_character_cache(meta):
+                note = "，已删除缓存"
+            else:
+                note = "，缓存删除失败"
         self._refresh_installed()
-        self._status(f"已删除 {display}")
+        self._status(f"已删除 {display}{note}")
         self._rerender_current()
 
     # ---- 生命周期 ----

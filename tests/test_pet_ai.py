@@ -1439,5 +1439,625 @@ class StreamTests(unittest.TestCase):
         self.assertEqual(result, "答")
 
 
+class MindPromptTests(unittest.TestCase):
+    def test_pool_prompt_contains_thoughts_only_and_safety(self):
+        prompt = pet_ai.build_mind_pool_prompt(pet_ai.DEFAULT_META)
+        for key in ("thoughts", "before", "working",
+                    "lunch", "after", "rest", "common"):
+            self.assertIn(key, prompt)
+        self.assertNotIn("questions", prompt)
+        self.assertIn("不要生成问题", prompt)
+        self.assertIn("不问真实姓名", prompt)
+        self.assertIn("不提 AI", prompt)
+
+    def test_pool_prompt_supports_avoid_list(self):
+        prompt = pet_ai.build_mind_pool_prompt(
+            pet_ai.DEFAULT_META, avoid=["重复一", "重复二"])
+        self.assertIn("避免", prompt)
+        self.assertIn("重复一", prompt)
+        self.assertIn("重复二", prompt)
+
+    def test_pool_prompt_caps_avoid_list(self):
+        base = pet_ai.build_mind_pool_prompt(pet_ai.DEFAULT_META)
+        prompt = pet_ai.build_mind_pool_prompt(
+            pet_ai.DEFAULT_META, avoid=["很" * 200] * 30)
+        self.assertLess(len(prompt) - len(base), 500)
+
+    def test_pool_prompt_state_mode_only_state_and_common(self):
+        prompt = pet_ai.build_mind_pool_prompt(
+            pet_ai.DEFAULT_META, state="working")
+        self.assertIn('"working"', prompt)
+        self.assertIn('"common"', prompt)
+        for other in ("before", "lunch", "after", "rest"):
+            self.assertNotIn(f'"{other}"', prompt)
+        self.assertIn(str(pet_ai.MIND_POOL_STATE_LINES), prompt)
+        self.assertIn(str(pet_ai.MIND_POOL_COMMON_LINES), prompt)
+        self.assertIn("上班摸鱼时段", prompt)
+
+    def test_heartbeat_prompt_is_compact_without_history(self):
+        messages = pet_ai.build_heartbeat_messages(
+            pet_ai.DEFAULT_META,
+            {"state": "working", "mood": "curious",
+             "recent": ["第一句", "第二句"]})
+        self.assertEqual(len(messages), 2)
+        self.assertEqual(messages[0]["role"], "system")
+        self.assertNotIn("长期记忆", messages[0]["content"])
+        self.assertNotIn("摘要", messages[0]["content"])
+        self.assertIn("第一句", messages[1]["content"])
+        self.assertIn("curious", messages[1]["content"])
+
+    def test_heartbeat_prompt_handles_empty_recent(self):
+        messages = pet_ai.build_heartbeat_messages(
+            pet_ai.DEFAULT_META, {"state": "rest", "mood": "neutral"})
+        self.assertIn("（无）", messages[1]["content"])
+
+
+class MindParseTests(unittest.TestCase):
+    POOL = {
+        "thoughts": {"working": ["认真干活中"], "common": ["慢慢来"]},
+    }
+
+    def test_pool_plain_json(self):
+        pool = pet_ai.parse_mind_pool_response(
+            json.dumps(self.POOL, ensure_ascii=False))
+        self.assertEqual(pool["thoughts"]["working"], ["认真干活中"])
+        self.assertNotIn("questions", pool)
+
+    def test_questions_only_response_returns_empty(self):
+        raw = json.dumps(
+            {"questions": [{"text": "今天累不累？"}]}, ensure_ascii=False)
+        self.assertEqual(pet_ai.parse_mind_pool_response(raw), {})
+
+    def test_pool_code_fence(self):
+        body = "```json\n" + json.dumps(self.POOL, ensure_ascii=False) + "\n```"
+        self.assertEqual(pet_ai.parse_mind_pool_response(
+            body)["thoughts"]["common"], ["慢慢来"])
+
+    def test_pool_invalid_returns_empty(self):
+        for raw in (None, "不是 JSON", "{坏掉", 42):
+            self.assertEqual(pet_ai.parse_mind_pool_response(raw), {})
+
+    def test_quotes_parser_prefers_object_after_bracket_preamble(self):
+        body = '[说明] {"waving": ["嗨"]}'
+        self.assertEqual(pet_ai.parse_quotes_response(body)["waving"], ("嗨",))
+
+    def test_heartbeat_accepts_json(self):
+        result = pet_ai.parse_heartbeat_response(
+            '{"text":"该歇一会儿啦","mood":"curious"}')
+        self.assertEqual(result["text"], "该歇一会儿啦")
+        self.assertEqual(result["mood"], "curious")
+
+    def test_heartbeat_rejects_bad_text(self):
+        for raw in (None, "不是 JSON", '{"mood":"happy"}',
+                    '{"text":""}', '{"text":"a\\nb"}'):
+            self.assertIsNone(pet_ai.parse_heartbeat_response(raw))
+
+    def test_heartbeat_mood_whitelist(self):
+        result = pet_ai.parse_heartbeat_response(
+            '{"text":"嗯嗯","mood":"angry"}')
+        self.assertEqual(result["mood"], "neutral")
+
+    def test_heartbeat_caps_text(self):
+        result = pet_ai.parse_heartbeat_response(
+            '{"text":"' + "很" * 100 + '"}')
+        self.assertLessEqual(len(result["text"]),
+                             pet_ai.HEARTBEAT_MAX_TEXT_CHARS)
+
+
+class MindGenerateTests(unittest.TestCase):
+    POOL_JSON = json.dumps(MindParseTests.POOL, ensure_ascii=False)
+
+    def test_pool_generation_uses_1200_max_tokens(self):
+        with mock.patch.object(
+                pet_ai, "_complete", return_value=self.POOL_JSON) as complete:
+            pool = pet_ai.generate_mind_pool(cfg(), pet_ai.DEFAULT_META)
+        self.assertTrue(pool["thoughts"]["working"])
+        self.assertEqual(complete.call_args.kwargs["max_tokens"], 1200)
+        messages = complete.call_args.args[1]
+        self.assertEqual(len(messages), 2)
+
+    def test_pool_generation_passes_avoid_list(self):
+        with mock.patch.object(
+                pet_ai, "_complete", return_value=self.POOL_JSON) as complete:
+            pet_ai.generate_mind_pool(
+                cfg(), pet_ai.DEFAULT_META, avoid=["别再说这句"])
+        messages = complete.call_args.args[1]
+        self.assertIn("别再说这句", messages[1]["content"])
+
+    def test_pool_generation_passes_state(self):
+        with mock.patch.object(
+                pet_ai, "_complete", return_value=self.POOL_JSON) as complete:
+            pet_ai.generate_mind_pool(
+                cfg(), pet_ai.DEFAULT_META, state="working")
+        prompt = complete.call_args.args[1][1]["content"]
+        self.assertIn('"working"', prompt)
+        self.assertNotIn('"lunch"', prompt)
+
+    def test_pool_generation_requires_ready_ai(self):
+        with self.assertRaises(pet_ai.AIError):
+            pet_ai.generate_mind_pool(cfg(enabled=False), pet_ai.DEFAULT_META)
+
+    def test_heartbeat_uses_120_tokens_and_8s_timeout(self):
+        with mock.patch.object(
+                pet_ai, "_complete",
+                return_value='{"text":"喝口水吧","mood":"curious"}') as complete:
+            result = pet_ai.generate_heartbeat(
+                cfg(timeout_s=30), pet_ai.DEFAULT_META,
+                {"state": "working", "mood": "neutral"})
+        self.assertEqual(result["text"], "喝口水吧")
+        self.assertEqual(complete.call_args.kwargs["max_tokens"], 120)
+        self.assertEqual(complete.call_args.args[0]["timeout_s"], 8)
+        self.assertEqual(len(complete.call_args.args[1]), 2)
+
+    def test_heartbeat_invalid_output_raises(self):
+        with mock.patch.object(pet_ai, "_complete", return_value="不是 JSON"):
+            with self.assertRaises(pet_ai.AIError):
+                pet_ai.generate_heartbeat(
+                    cfg(), pet_ai.DEFAULT_META, {"state": "working"})
+
+
+class MindCacheTests(unittest.TestCase):
+    NOW = datetime(2026, 11, 13, 12, 0)
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = self.tmp.name
+        self.meta = {"display_name": "测试角色", "slug": "test-char"}
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _pool_path(self):
+        return pet_ai.character_mind_pool_path(self.meta, root=self.root)
+
+    def _used_path(self):
+        return pet_ai.character_mind_used_path(self.meta, root=self.root)
+
+    def _state_path(self):
+        return pet_ai.character_mind_state_path(self.meta, root=self.root)
+
+    def _write(self, path, data):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            if isinstance(data, str):
+                f.write(data)
+            else:
+                json.dump(data, f, ensure_ascii=False)
+
+    def _read(self, path=None):
+        try:
+            with open(path or self._pool_path(), "r",
+                      encoding="utf-8") as f:
+                return json.load(f)
+        except FileNotFoundError:
+            return {}
+
+    def _read_used(self):
+        return self._read(self._used_path())
+
+    def _mind(self, **overrides):
+        state = pet_ai.pet_mind.empty_mind_state(self.NOW)
+        state.update(overrides)
+        return state
+
+    def _fail_write_to(self, target):
+        real = pet_ai._atomic_write_json
+        target = os.path.normcase(os.path.abspath(target))
+
+        def fake(path, payload):
+            if os.path.normcase(os.path.abspath(path)) == target:
+                return False
+            return real(path, payload)
+
+        return mock.patch.object(
+            pet_ai, "_atomic_write_json", side_effect=fake)
+
+    def test_pool_roundtrip_schema3_without_used(self):
+        pool = {"thoughts": {"working": ["一句", "两句"]}}
+        self.assertTrue(pet_ai.save_cached_mind_pool(
+            self.meta, pool, model="test-model", root=self.root,
+            now=self.NOW))
+        saved = self._read()
+        self.assertEqual(saved["schema"], pet_ai.MIND_POOL_SCHEMA)
+        self.assertNotIn("used", saved)
+        loaded = pet_ai.load_cached_mind_pool(
+            self.meta, root=self.root, now=self.NOW)
+        self.assertEqual(loaded["thoughts"]["working"], ["一句", "两句"])
+        self.assertTrue(loaded["added"])
+        self.assertEqual(loaded.get("used") or {}, {})
+        info = pet_ai.load_mind_pool_info(self.meta, root=self.root)
+        self.assertEqual(info["model"], "test-model")
+        self.assertEqual(info["total"], 2)
+        self.assertEqual(info["used"], 0)
+        self.assertEqual(info["unused"], 2)
+
+        updated_pool, used, ok = pet_ai.mark_thought_used_in_cache(
+            self.meta, "一句", root=self.root,
+            now=self.NOW + timedelta(hours=1))
+        self.assertTrue(ok)
+        tid = pet_ai.pet_mind.thought_id("一句")
+        self.assertEqual(updated_pool["thoughts"]["working"], ["两句"])
+        self.assertEqual(used["used"][tid]["count"], 1)
+        self.assertEqual(used["used"][tid]["text"], "一句")
+        reloaded = pet_ai.load_cached_mind_pool(
+            self.meta, root=self.root, now=self.NOW)
+        self.assertEqual(reloaded["thoughts"]["working"], ["两句"])
+        info = pet_ai.load_mind_pool_info(self.meta, root=self.root)
+        self.assertEqual((info["total"], info["used"], info["unused"]),
+                         (1, 1, 1))
+
+    def test_mark_used_moves_last_line_and_persists_empty_pool(self):
+        pet_ai.save_cached_mind_pool(
+            self.meta, {"thoughts": {"working": ["一句"]}},
+            root=self.root, now=self.NOW)
+        pool, used, ok = pet_ai.mark_thought_used_in_cache(
+            self.meta, "一句", root=self.root,
+            now=self.NOW + timedelta(hours=1))
+        self.assertTrue(ok)
+        self.assertEqual(pool["thoughts"]["working"], [])
+        tid = pet_ai.pet_mind.thought_id("一句")
+        self.assertIn(tid, used["used"])
+        saved_pool = self._read()
+        self.assertEqual(saved_pool["schema"], 3)
+        self.assertNotIn("used", saved_pool)
+        self.assertEqual(saved_pool["thoughts"]["working"], [])
+        saved_used = self._read_used()
+        self.assertEqual(saved_used["schema"], pet_ai.MIND_USED_SCHEMA)
+        self.assertEqual(saved_used["used"][tid]["group"], "working")
+        self.assertEqual(pet_ai.load_cached_mind_pool(
+            self.meta, root=self.root, now=self.NOW), {})
+
+    def test_schema2_used_migrates_and_persists(self):
+        tid = pet_ai.pet_mind.thought_id("甲")
+        self._write(self._pool_path(), {
+            "schema": 2,
+            "version": 2,
+            "model": "old-model",
+            "generated_at": (self.NOW - timedelta(days=1)).isoformat(),
+            "thoughts": {"working": ["甲", "乙"]},
+            "added": {
+                tid: (self.NOW - timedelta(days=1)).isoformat(),
+                pet_ai.pet_mind.thought_id("乙"):
+                    (self.NOW - timedelta(days=1)).isoformat(),
+            },
+            "used": {tid: {"at": self.NOW.isoformat(), "count": 3}},
+            "legacy_consumed_migrated": True,
+        })
+        pool, used = pet_ai.load_mind_pool_pair(
+            self.meta, root=self.root, now=self.NOW)
+        self.assertEqual(pool["thoughts"]["working"], ["乙"])
+        self.assertEqual(pool.get("used") or {}, {})
+        self.assertEqual(used["used"][tid]["text"], "甲")
+        self.assertEqual(used["used"][tid]["group"], "working")
+        self.assertEqual(used["used"][tid]["count"], 3)
+        saved_pool = self._read()
+        self.assertEqual(saved_pool["schema"], 3)
+        self.assertNotIn("used", saved_pool)
+        self.assertEqual(saved_pool["thoughts"]["working"], ["乙"])
+        saved_used = self._read_used()
+        self.assertIn(tid, saved_used["used"])
+
+    def test_migration_used_write_failure_keeps_pool_sentence(self):
+        tid = pet_ai.pet_mind.thought_id("甲")
+        self._write(self._pool_path(), {
+            "schema": 2,
+            "version": 2,
+            "thoughts": {"working": ["甲", "乙"]},
+            "added": {},
+            "used": {tid: {"at": self.NOW.isoformat(), "count": 1}},
+            "legacy_consumed_migrated": True,
+        })
+        with self._fail_write_to(self._used_path()):
+            pool, used = pet_ai.load_mind_pool_pair(
+                self.meta, root=self.root, now=self.NOW)
+        self.assertEqual(pool["thoughts"]["working"], ["甲", "乙"])
+        self.assertEqual(used["used"], {})
+        self.assertFalse(os.path.exists(self._used_path()))
+        disk = self._read()
+        self.assertEqual(disk["thoughts"]["working"], ["甲", "乙"])
+
+    def test_reset_pool_write_failure_keeps_used_file(self):
+        pet_ai.save_cached_mind_pool(
+            self.meta, {"thoughts": {"working": ["一句"]}},
+            root=self.root, now=self.NOW)
+        pet_ai.mark_thought_used_in_cache(
+            self.meta, "一句", root=self.root, now=self.NOW)
+        with self._fail_write_to(self._pool_path()):
+            pool, used, ok = pet_ai.reset_cached_mind_pool_usage(
+                self.meta, root=self.root, now=self.NOW)
+        self.assertFalse(ok)
+        self.assertEqual(pool["thoughts"]["working"], [])
+        self.assertEqual(len(used["used"]), 1)
+        self.assertEqual(len(self._read_used()["used"]), 1)
+        self.assertEqual(self._read()["thoughts"]["working"], [])
+
+    def test_mark_used_write_failure_leaves_both_files_unchanged(self):
+        pet_ai.save_cached_mind_pool(
+            self.meta, {"thoughts": {"working": ["一句"]}},
+            root=self.root, now=self.NOW)
+        with self._fail_write_to(self._used_path()):
+            pool, used, ok = pet_ai.mark_thought_used_in_cache(
+                self.meta, "一句", root=self.root, now=self.NOW)
+        self.assertFalse(ok)
+        self.assertEqual(pool["thoughts"]["working"], ["一句"])
+        self.assertEqual(used["used"], {})
+        self.assertEqual(self._read()["thoughts"]["working"], ["一句"])
+        self.assertEqual(self._read_used().get("used", {}), {})
+
+    def test_schema1_pool_load_migrates(self):
+        generated = (self.NOW - timedelta(days=1)).isoformat()
+        self._write(self._pool_path(), {
+            "schema": 1,
+            "version": 1,
+            "model": "old-model",
+            "generated_at": generated,
+            "thoughts": {"working": ["旧一句"]},
+            "questions": [{"text": "旧问题"}],
+        })
+        loaded = pet_ai.load_cached_mind_pool(
+            self.meta, root=self.root, now=self.NOW)
+        self.assertEqual(loaded["schema"], pet_ai.MIND_POOL_SCHEMA)
+        self.assertEqual(loaded["thoughts"]["working"], ["旧一句"])
+        self.assertNotIn("questions", loaded)
+        tid = pet_ai.pet_mind.thought_id("旧一句")
+        self.assertEqual(loaded["added"][tid], generated)
+        self.assertEqual(loaded.get("used") or {}, {})
+
+    def test_questions_only_schema1_returns_empty(self):
+        self._write(self._pool_path(), {
+            "schema": 1,
+            "thoughts": {},
+            "questions": [{"text": "只有问题"}],
+        })
+        self.assertEqual(pet_ai.load_cached_mind_pool(
+            self.meta, root=self.root), {})
+
+    def test_pool_wrong_schema_returns_empty(self):
+        self._write(self._pool_path(), {
+            "schema": 999, "thoughts": {"working": ["x"]}})
+        self.assertEqual(pet_ai.load_cached_mind_pool(
+            self.meta, root=self.root), {})
+
+    def test_pool_corrupt_returns_empty(self):
+        self._write(self._pool_path(), "{not json")
+        self.assertEqual(pet_ai.load_cached_mind_pool(
+            self.meta, root=self.root), {})
+
+    def test_empty_pool_save_returns_false(self):
+        self.assertFalse(pet_ai.save_cached_mind_pool(
+            self.meta, {}, root=self.root))
+        self.assertFalse(pet_ai.save_cached_mind_pool(
+            self.meta, {"thoughts": {}}, root=self.root))
+
+    def test_allow_empty_pool_save_writes(self):
+        self.assertTrue(pet_ai.save_cached_mind_pool(
+            self.meta, {"thoughts": {}}, root=self.root,
+            now=self.NOW, allow_empty=True))
+        self.assertEqual(
+            self._read()["thoughts"]["working"], [])
+
+    def test_merge_and_save_skips_used_and_recent(self):
+        self.assertTrue(pet_ai.save_cached_mind_pool(
+            self.meta, {"thoughts": {"working": ["旧一"]}},
+            model="old", root=self.root, now=self.NOW))
+        pet_ai.mark_thought_used_in_cache(
+            self.meta, "旧一", root=self.root,
+            now=self.NOW - timedelta(hours=1))
+        addition = {
+            "thoughts": {"working": ["旧一", "新一", "刚说过"]},
+            "generated_at": (self.NOW + timedelta(hours=1)).isoformat(),
+            "model": "new",
+        }
+        state = self._mind(recent_says=[
+            {"text": "刚说过", "kind": "thought", "at": ""}])
+        merged, ok = pet_ai.merge_and_save_cached_mind_pool(
+            self.meta, addition, state, model="new", root=self.root,
+            now=self.NOW + timedelta(hours=1))
+        self.assertTrue(ok)
+        self.assertEqual(merged["thoughts"]["working"], ["新一"])
+        old_tid = pet_ai.pet_mind.thought_id("旧一")
+        self.assertNotIn(
+            old_tid,
+            pet_ai.pet_mind._all_thought_ids(merged))
+        used = pet_ai.load_cached_mind_used(
+            self.meta, root=self.root, now=self.NOW)
+        self.assertIn(old_tid, used["used"])
+        self.assertEqual(merged["generated_at"],
+                         (self.NOW + timedelta(hours=1)).isoformat())
+        loaded = pet_ai.load_cached_mind_pool(
+            self.meta, root=self.root, now=self.NOW + timedelta(hours=1))
+        self.assertEqual(loaded["thoughts"]["working"], ["新一"])
+
+    def test_mark_used_preserves_generated_at(self):
+        pet_ai.save_cached_mind_pool(
+            self.meta, {"thoughts": {"working": ["甲", "乙"]}},
+            root=self.root, now=self.NOW)
+        first = pet_ai.load_cached_mind_pool(
+            self.meta, root=self.root, now=self.NOW)
+        generated = first["generated_at"]
+        pet_ai.mark_thought_used_in_cache(
+            self.meta, "甲", root=self.root,
+            now=self.NOW + timedelta(hours=1))
+        second = pet_ai.load_cached_mind_pool(
+            self.meta, root=self.root, now=self.NOW + timedelta(hours=2))
+        self.assertEqual(second["generated_at"], generated)
+
+    def test_mark_used_on_static_does_not_write(self):
+        pet_ai.save_cached_mind_pool(
+            self.meta, {"thoughts": {"working": ["甲"]}},
+            root=self.root, now=self.NOW)
+        before_pool = self._read()
+        before_used = self._read_used()
+        pool, used, ok = pet_ai.mark_thought_used_in_cache(
+            self.meta, "静态台词", root=self.root,
+            now=self.NOW + timedelta(hours=1))
+        self.assertFalse(ok)
+        self.assertEqual(used["used"], {})
+        self.assertEqual(self._read(), before_pool)
+        self.assertEqual(self._read_used(), before_used)
+
+    def test_reset_moves_used_back_to_pool(self):
+        pet_ai.save_cached_mind_pool(
+            self.meta, {"thoughts": {"working": ["甲"]}},
+            root=self.root, now=self.NOW)
+        pet_ai.mark_thought_used_in_cache(
+            self.meta, "甲", root=self.root, now=self.NOW)
+        pool, used, ok = pet_ai.reset_cached_mind_pool_usage(
+            self.meta, root=self.root, now=self.NOW)
+        self.assertTrue(ok)
+        self.assertEqual(pool["thoughts"]["working"], ["甲"])
+        self.assertEqual(used["used"], {})
+        loaded = pet_ai.load_cached_mind_pool(
+            self.meta, root=self.root, now=self.NOW)
+        self.assertEqual(loaded["thoughts"]["working"], ["甲"])
+        self.assertEqual(self._read_used()["used"], {})
+
+    def test_pool_400_entries_roundtrip(self):
+        thoughts = [f"话{i}" for i in range(400)]
+        self.assertTrue(pet_ai.save_cached_mind_pool(
+            self.meta, {"thoughts": {"working": thoughts}},
+            root=self.root, now=self.NOW))
+        loaded = pet_ai.load_cached_mind_pool(
+            self.meta, root=self.root, now=self.NOW)
+        self.assertEqual(len(loaded["thoughts"]["working"]), 400)
+
+    def test_pool_file_over_limit_returns_empty(self):
+        self._write(self._pool_path(),
+                    "x" * (pet_ai.MIND_POOL_MAX_BYTES + 1))
+        self.assertEqual(pet_ai.load_cached_mind_pool(
+            self.meta, root=self.root), {})
+
+    def test_used_file_corrupt_returns_empty_used(self):
+        pet_ai.save_cached_mind_pool(
+            self.meta, {"thoughts": {"working": ["甲"]}},
+            root=self.root, now=self.NOW)
+        self._write(self._used_path(), "{not json")
+        pool, used = pet_ai.load_mind_pool_pair(
+            self.meta, root=self.root, now=self.NOW)
+        self.assertEqual(pool["thoughts"]["working"], ["甲"])
+        self.assertEqual(used["used"], {})
+
+    def test_used_file_wrong_schema_returns_empty_used(self):
+        pet_ai.save_cached_mind_pool(
+            self.meta, {"thoughts": {"working": ["甲"]}},
+            root=self.root, now=self.NOW)
+        self._write(self._used_path(), {
+            "schema": 999,
+            "used": {pet_ai.pet_mind.thought_id("甲"): {
+                "text": "甲", "group": "working",
+                "at": self.NOW.isoformat(), "count": 1}},
+        })
+        _, used = pet_ai.load_mind_pool_pair(
+            self.meta, root=self.root, now=self.NOW)
+        self.assertEqual(used["used"], {})
+
+    def test_used_file_over_limit_returns_empty(self):
+        pet_ai.save_cached_mind_pool(
+            self.meta, {"thoughts": {"working": ["甲"]}},
+            root=self.root, now=self.NOW)
+        self._write(
+            self._used_path(), "x" * (pet_ai.MIND_USED_MAX_BYTES + 1))
+        _, used = pet_ai.load_mind_pool_pair(
+            self.meta, root=self.root, now=self.NOW)
+        self.assertEqual(used["used"], {})
+
+    def test_legacy_consumed_thoughts_migrate(self):
+        tid = pet_ai.pet_mind.thought_id("甲")
+        self._write(self._pool_path(), {
+            "schema": 2,
+            "version": 2,
+            "thoughts": {"working": ["甲", "乙"]},
+            "added": {
+                tid: (self.NOW - timedelta(hours=2)).isoformat(),
+                pet_ai.pet_mind.thought_id("乙"):
+                    (self.NOW - timedelta(hours=2)).isoformat(),
+            },
+            "used": {},
+            "legacy_consumed_migrated": False,
+        })
+        self._write(self._state_path(), {
+            "consumed_thoughts": {
+                tid: (self.NOW - timedelta(hours=1)).isoformat()},
+        })
+        pool, used = pet_ai.load_mind_pool_pair(
+            self.meta, root=self.root, now=self.NOW)
+        self.assertIn(tid, used["used"])
+        self.assertEqual(used["used"][tid]["text"], "甲")
+        self.assertEqual(pool["thoughts"]["working"], ["乙"])
+        self.assertTrue(pool["legacy_consumed_migrated"])
+        self.assertIn(tid, self._read_used()["used"])
+
+    def test_state_roundtrip(self):
+        self.assertTrue(pet_ai.save_mind_state(
+            self.meta, {
+                "mood": 0.42, "affinity": 7,
+                "pool_last_at": {
+                    "working": self.NOW.isoformat()},
+            }, root=self.root))
+        loaded = pet_ai.load_mind_state(self.meta, root=self.root)
+        self.assertAlmostEqual(loaded["mood"], 0.42)
+        self.assertEqual(loaded["affinity"], 7)
+        self.assertEqual(
+            loaded["pool_last_at"]["working"], self.NOW.isoformat())
+        self.assertEqual(loaded["pool_last_at"]["lunch"], "")
+
+    def test_state_corrupt_returns_defaults(self):
+        self._write(self._state_path(), "[]")
+        loaded = pet_ai.load_mind_state(self.meta, root=self.root)
+        self.assertEqual(loaded["schema"], pet_ai.pet_mind.MIND_SCHEMA)
+
+    def test_paths_are_under_character_dir(self):
+        base = pet_ai.character_dir(self.meta, root=self.root)
+        self.assertTrue(pet_ai.character_mind_pool_path(
+            self.meta, root=self.root).startswith(base))
+        self.assertTrue(pet_ai.character_mind_used_path(
+            self.meta, root=self.root).startswith(base))
+        self.assertTrue(pet_ai.character_mind_state_path(
+            self.meta, root=self.root).startswith(base))
+
+
+class CharacterCacheTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = self.tmp.name
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_delete_character_cache_removes_all_files(self):
+        meta = {"display_name": "甲", "slug": "pet-a"}
+        pet_ai.save_cached_mind_pool(
+            meta, {"thoughts": {"working": ["一句"]}}, root=self.root)
+        pet_ai.save_cached_mind_used(meta, {}, root=self.root)
+        directory = pet_ai.character_dir(meta, root=self.root)
+        self.assertTrue(os.path.isdir(directory))
+        self.assertTrue(pet_ai.delete_character_cache(
+            meta, root=self.root))
+        self.assertFalse(os.path.exists(directory))
+
+    def test_delete_character_cache_missing_returns_false(self):
+        self.assertFalse(pet_ai.delete_character_cache(
+            {"slug": "nope"}, root=self.root))
+
+    def test_delete_character_cache_keeps_other_characters(self):
+        keep = {"slug": "keep"}
+        drop = {"slug": "drop"}
+        pet_ai.save_cached_mind_pool(
+            keep, {"thoughts": {"working": ["留着"]}}, root=self.root)
+        pet_ai.save_cached_mind_pool(
+            drop, {"thoughts": {"working": ["删掉"]}}, root=self.root)
+        self.assertTrue(pet_ai.delete_character_cache(
+            drop, root=self.root))
+        self.assertTrue(os.path.isdir(
+            pet_ai.character_dir(keep, root=self.root)))
+        self.assertFalse(os.path.exists(
+            pet_ai.character_dir(drop, root=self.root)))
+
+    def test_delete_character_cache_never_leaves_characters_root(self):
+        self.assertFalse(pet_ai.delete_character_cache(
+            {"slug": "..\\..\\evil"}, root=self.root))
+        self.assertTrue(os.path.isdir(self.root))
+
+
 if __name__ == "__main__":
     unittest.main()
