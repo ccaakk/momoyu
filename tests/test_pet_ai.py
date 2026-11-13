@@ -12,6 +12,7 @@ from datetime import datetime, timedelta
 from unittest import mock
 
 import pet_ai
+import pet_mind
 
 
 def cfg(**overrides):
@@ -802,6 +803,135 @@ class MemoryStoreTests(unittest.TestCase):
         self.assertEqual(len(files), 1)
 
 
+class ListChatMemoriesTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.chars = os.path.join(self.tmp.name, "characters")
+        self.memory_dir = pet_ai.chat_memory_dir(
+            SESSION_META, root=self.chars)
+        self.env = mock.patch.dict(os.environ, {
+            "WORKTIMER_AI_CHARACTERS_DIR": self.chars,
+        })
+        self.env.start()
+        self.addCleanup(self.env.stop)
+
+    def _write_raw(self, name, body):
+        os.makedirs(self.memory_dir, exist_ok=True)
+        path = os.path.join(self.memory_dir, name)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(body)
+        return path
+
+    def _write(self, name, **overrides):
+        data = {
+            "schema": pet_ai.CHAT_MEMORY_SCHEMA,
+            "kind": "memory",
+            "created_at": "2026-01-02T10:00:00",
+            "character": {"slug": "boba"},
+            "summary": "摘要",
+            "message_count": 3,
+            "session_id": "",
+        }
+        data.update(overrides)
+        return self._write_raw(name, json.dumps(data, ensure_ascii=False))
+
+    def test_fields_and_newest_first(self):
+        pet_ai.save_chat_memory(
+            SESSION_META, "旧的", session_id="s1", message_count=2,
+            now=datetime(2026, 1, 1, 10))
+        pet_ai.save_chat_memory(
+            SESSION_META, "新的", session_id="s2", message_count=6,
+            now=datetime(2026, 1, 2, 10))
+        entries = pet_ai.list_chat_memories(
+            SESSION_META, now=datetime(2026, 1, 10))
+        self.assertEqual([e.summary for e in entries], ["新的", "旧的"])
+        newest = entries[0]
+        self.assertTrue(newest.memory_id)
+        self.assertTrue(os.path.isfile(newest.path))
+        self.assertEqual(newest.created_at, datetime(2026, 1, 2, 10))
+        self.assertEqual(newest.message_count, 6)
+        self.assertEqual(newest.session_id, "s2")
+
+    def test_filters_slug_and_expiry(self):
+        pet_ai.save_chat_memory(
+            SESSION_META, "保留", now=datetime(2026, 1, 2))
+        pet_ai.save_chat_memory(
+            SESSION_META, "过期", now=datetime(2025, 12, 1))
+        pet_ai.save_chat_memory(
+            dict(SESSION_META, slug="other"), "别人的",
+            now=datetime(2026, 1, 3))
+        entries = pet_ai.list_chat_memories(
+            SESSION_META, now=datetime(2026, 1, 10))
+        self.assertEqual([e.summary for e in entries], ["保留"])
+
+    def test_future_time_clamped_to_now(self):
+        pet_ai.save_chat_memory(
+            SESSION_META, "未来", now=datetime(2026, 2, 1))
+        now = datetime(2026, 1, 10)
+        entries = pet_ai.list_chat_memories(SESSION_META, now=now)
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0].created_at, now)
+
+    def test_skips_corrupt_wrong_schema_and_empty(self):
+        self._write_raw("memory-bad.json", "{oops")
+        self._write("memory-schema.json",
+                    schema=pet_ai.CHAT_MEMORY_SCHEMA + 1)
+        self._write("memory-kind.json", kind="session")
+        self._write("memory-nochar.json", character=None)
+        self._write("memory-other.json", character={"slug": "other"})
+        self._write("memory-empty.json", summary="   ")
+        self.assertEqual(pet_ai.list_chat_memories(SESSION_META), [])
+
+    def test_message_count_defaults_to_zero(self):
+        path = self._write("memory-missing.json")
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump({
+                "schema": pet_ai.CHAT_MEMORY_SCHEMA,
+                "kind": "memory",
+                "created_at": "2026-01-02T10:00:00",
+                "character": {"slug": "boba"},
+                "summary": "缺省",
+            }, f, ensure_ascii=False)
+        self._write("memory-negative.json", message_count=-5)
+        self._write("memory-text.json", message_count="abc")
+        entries = pet_ai.list_chat_memories(
+            SESSION_META, now=datetime(2026, 1, 10))
+        self.assertEqual({e.message_count for e in entries}, {0})
+
+    def test_dedupes_nonempty_session_id_keeps_newest(self):
+        self._write("memory-same-old.json", session_id="same",
+                    created_at="2026-01-01T10:00:00", summary="旧")
+        self._write("memory-same-new.json", session_id="same",
+                    created_at="2026-01-02T10:00:00", summary="新")
+        now = datetime(2026, 1, 10)
+        entries = pet_ai.list_chat_memories(SESSION_META, now=now)
+        self.assertEqual([e.summary for e in entries], ["新"])
+        self._write("memory-empty-a.json", summary="A")
+        self._write("memory-empty-b.json", summary="B")
+        entries = pet_ai.list_chat_memories(SESSION_META, now=now)
+        self.assertEqual(len(entries), 3)
+
+    def test_directory_override_still_filters_slug(self):
+        pet_ai.save_chat_memory(SESSION_META, "本角色")
+        entries = pet_ai.list_chat_memories(
+            SESSION_META, directory=self.memory_dir)
+        self.assertEqual([e.summary for e in entries], ["本角色"])
+        other_dir = pet_ai.chat_memory_dir(
+            dict(SESSION_META, slug="other"), root=self.chars)
+        self.assertEqual(
+            pet_ai.list_chat_memories(SESSION_META, directory=other_dir),
+            [])
+
+    def test_format_chat_memory(self):
+        entry = pet_ai.ChatMemory(
+            memory_id="id", path="p", created_at=datetime(2026, 1, 2, 3),
+            message_count=4, summary="用户喜欢茶")
+        line = pet_ai.format_chat_memory(entry)
+        self.assertEqual(line, "- [2026-01-02] 用户喜欢茶")
+        self.assertNotIn(pet_ai.CHAT_MEMORY_TITLE, line)
+
+
 class ContextPlanTests(unittest.TestCase):
     def test_under_threshold_returns_all(self):
         msgs = dialog_msgs(2)
@@ -1473,6 +1603,17 @@ class MindPromptTests(unittest.TestCase):
         self.assertIn(str(pet_ai.MIND_POOL_STATE_LINES), prompt)
         self.assertIn(str(pet_ai.MIND_POOL_COMMON_LINES), prompt)
         self.assertIn("上班摸鱼时段", prompt)
+
+    def test_pool_prompt_requests_ten_lines_for_every_state(self):
+        self.assertEqual(pet_ai.MIND_POOL_STATE_LINES, 10)
+        for state in pet_mind.STATES:
+            prompt = pet_ai.build_mind_pool_prompt(
+                pet_ai.DEFAULT_META, state=state)
+            self.assertIn(
+                f"（{pet_ai.STATE_CN[state]}）"
+                f"{pet_ai.MIND_POOL_STATE_LINES} 条和 common "
+                f"{pet_ai.MIND_POOL_COMMON_LINES} 条",
+                prompt)
 
     def test_heartbeat_prompt_is_compact_without_history(self):
         messages = pet_ai.build_heartbeat_messages(

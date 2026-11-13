@@ -1989,20 +1989,36 @@ def save_chat_memory(meta: Mapping[str, Any] | None, summary: Any, *,
     return path if _atomic_write_json(path, payload) else None
 
 
-def load_chat_memories(meta: Mapping[str, Any] | None, *,
-                       max_chars: int = CHAT_MEMORY_MAX_CHARS,
+@dataclass(frozen=True)
+class ChatMemory:
+    """一条已保存的聊天记忆摘要，供「导入历史对话」选择器展示与选择。"""
+    memory_id: str
+    path: str
+    created_at: datetime
+    message_count: int
+    summary: str
+    session_id: str = ""
+
+
+def _clean_message_count(value: Any) -> int:
+    try:
+        return max(0, int(value))
+    except (TypeError, ValueError):
+        return 0
+
+
+def list_chat_memories(meta: Mapping[str, Any] | None, *,
                        max_age_days: int = CHAT_MEMORY_MAX_AGE_DAYS,
                        now: datetime | None = None,
                        directory: str | None = None,
-                       root: str | None = None
-                       ) -> tuple[str, int, int]:
-    """载入当前角色的记忆摘要；返回 (文本块, 条数, 省略条数)。"""
+                       root: str | None = None) -> list[ChatMemory]:
+    """列出当前角色 30 天内可导入的记忆摘要，按时间倒序。"""
     now_dt = now or _now()
     cutoff = now_dt - timedelta(days=max_age_days)
     target = (os.path.abspath(directory) if directory
               else chat_memory_dir(meta, root=root))
     slug = character_key(meta)
-    entries: list[tuple[datetime, str, str]] = []
+    entries: list[ChatMemory] = []
     for path in _iter_prefixed_json(target, "memory-"):
         data = _read_json_bounded(path, CHAT_MEMORY_MAX_FILE_BYTES)
         if not data:
@@ -2027,16 +2043,53 @@ def load_chat_memories(meta: Mapping[str, Any] | None, *,
             created = now_dt
         if created <= cutoff:
             continue
-        entries.append((created, path, summary))
+        entries.append(ChatMemory(
+            memory_id=os.path.splitext(os.path.basename(path))[0],
+            path=path,
+            created_at=created,
+            message_count=_clean_message_count(data.get("message_count")),
+            summary=summary,
+            session_id=_clean_text(data.get("session_id"), 120),
+        ))
+    entries.sort(key=lambda item: (item.created_at, item.path),
+                 reverse=True)
+    seen: set[str] = set()
+    unique: list[ChatMemory] = []
+    for entry in entries:
+        if entry.session_id:
+            if entry.session_id in seen:
+                continue
+            seen.add(entry.session_id)
+        unique.append(entry)
+    return unique
+
+
+def format_chat_memory(entry: ChatMemory) -> str:
+    """把选中的一条记忆格式化为 memory_text 中的一行。"""
+    return f"- [{entry.created_at.strftime('%Y-%m-%d')}] {entry.summary}"
+
+
+def load_chat_memories(meta: Mapping[str, Any] | None, *,
+                       max_chars: int = CHAT_MEMORY_MAX_CHARS,
+                       max_age_days: int = CHAT_MEMORY_MAX_AGE_DAYS,
+                       now: datetime | None = None,
+                       directory: str | None = None,
+                       root: str | None = None
+                       ) -> tuple[str, int, int]:
+    """载入当前角色的记忆摘要；返回 (文本块, 条数, 省略条数)。"""
+    entries = list_chat_memories(
+        meta, max_age_days=max_age_days, now=now,
+        directory=directory, root=root)
     if not entries:
         return "", 0, 0
 
-    entries.sort(key=lambda item: (item[0], item[1]), reverse=True)
     limit = max(1, int(max_chars))
     lines: list[str] = []
     used = 0
     omitted = 0
-    for index, (created, _path, summary) in enumerate(entries):
+    for index, entry in enumerate(entries):
+        created = entry.created_at
+        summary = entry.summary
         prefix = f"- [{created.strftime('%Y-%m-%d')}] "
         line = prefix + summary
         extra = len(line) + (1 if lines else 0)

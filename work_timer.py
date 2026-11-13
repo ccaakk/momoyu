@@ -480,6 +480,24 @@ def user_idle_seconds() -> int:
         return 0
 
 
+def pet_window_open(app):
+    """桌宠窗口是否已打开且未关闭（用于 UI 可用性判断）。"""
+    pet = getattr(app, "pet", None)
+    return pet is not None and not getattr(pet, "_closed", True)
+
+
+def pet_is_live(app, pet):
+    """异步回调归属校验：实例未关闭，且仍是 app 当前持有的桌宠。
+
+    BigFishPet.__init__ 内的 _maybe_auto_pool 会先于 ``app.pet = ...`` 执行，
+    此时 owner 为 None，按存活处理；真正发请求前还会再校验一次。
+    """
+    if pet is None or getattr(pet, "_closed", True):
+        return False
+    owner = getattr(app, "pet", None)
+    return owner is None or owner is pet
+
+
 class FloatingWindow:
     def __init__(self, root):
         self.root = root
@@ -1682,7 +1700,9 @@ class BigFishPet(tk.Toplevel):
             command=lambda: self.app.root.after(20, self.app._open_petdex))
         menu.add_cascade(label="动作", menu=self._build_action_menu(menu))
         ready = pet_ai.is_ai_ready(self.app.cfg.get("ai"))
-        if ready:
+        dlg = getattr(self, "_chat_dialog", None)
+        dlg_open = dlg is not None and not getattr(dlg, "_closed", True)
+        if dlg_open or ready:
             chat_label, chat_state = "和 TA 聊天…", "normal"
         else:
             chat_label, chat_state = "和 TA 聊天…（需先配置 AI）", "disabled"
@@ -2041,16 +2061,14 @@ class BigFishPet(tk.Toplevel):
         dlg = self._chat_dialog
         if dlg is not None and not getattr(dlg, "_closed", True):
             try:
-                dlg.deiconify()
-                dlg.lift()
-                dlg.focus_force()
+                dlg.show()
                 return
             except tk.TclError:
                 self._chat_dialog = None
         self._chat_dialog = PetChatDialog(self.app, self)
 
     def _generate_ai_quotes(self):
-        if self._closed or self._ai_generating:
+        if not pet_is_live(self.app, self) or self._ai_generating:
             return
         cfg = pet_ai.clean_ai_config(self.app.cfg.get("ai"))
         if not pet_ai.is_ai_ready(cfg):
@@ -2119,7 +2137,7 @@ class BigFishPet(tk.Toplevel):
     def _maybe_auto_pool(self, delay_ms=None):
         """当前时段未用素材不足且 AI 就绪时，开机后自动补一次。"""
         cfg = self._mind_config()
-        if self._closed or not cfg["enabled"]:
+        if not pet_is_live(self.app, self) or not cfg["enabled"]:
             return False
         try:
             if not pet_ai.is_ai_ready(self.app.cfg.get("ai")):
@@ -2256,7 +2274,7 @@ class BigFishPet(tk.Toplevel):
 
     def _mind_tick(self):
         """心智主循环：本地决策优先，AI 心跳只在长时间空闲时偶尔发生。"""
-        if self._closed:
+        if not pet_is_live(self.app, self):
             return
         cfg = self._mind_config()
         if not cfg["enabled"] or not self._mind:
@@ -2414,6 +2432,8 @@ class BigFishPet(tk.Toplevel):
         return pet_mind.rate_limit_ok(self._mind, "heartbeat", now, cfg)
 
     def _start_heartbeat(self, now, state):
+        if not pet_is_live(self.app, self):
+            return
         cfg = pet_ai.clean_ai_config(self.app.cfg.get("ai"))
         token = self._mind_gen_token
         recent = [item.get("text") or ""
@@ -2444,7 +2464,7 @@ class BigFishPet(tk.Toplevel):
         except pet_ai.AIError as exc:
             self._mind_queue.put(("heartbeat_err", token, str(exc)))
         except Exception:
-            self._mind_queue.put(("heartbeat_err", token, "心跳失败"))
+            self._mind_queue.put(("heartbeat_err", token, "情绪反馈失败"))
         else:
             self._mind_queue.put(("heartbeat_ok", token, result))
 
@@ -2466,7 +2486,8 @@ class BigFishPet(tk.Toplevel):
 
     def _maybe_supplement_pool(self, now, state):
         """当前时段素材低水位时静默补充；每个时段独立冷却。"""
-        if self._closed or self._pool_generating or self._heartbeat_pending:
+        if (not pet_is_live(self.app, self) or self._pool_generating
+                or self._heartbeat_pending):
             return False
         cfg = self._mind_config()
         if not cfg["enabled"]:
@@ -2492,7 +2513,7 @@ class BigFishPet(tk.Toplevel):
         self._schedule(200, self._poll_mind)
 
     def _start_pool_generation(self, auto=False, state=None):
-        if self._closed or self._pool_generating:
+        if not pet_is_live(self.app, self) or self._pool_generating:
             return
         if not self._mind_config()["enabled"]:
             if not auto:
@@ -2867,8 +2888,162 @@ class BigFishPet(tk.Toplevel):
         self._schedule(50, lambda: self._animate_fx(item, dx, steps + 1))
 
 
+class MemoryPickerDialog(tk.Toplevel):
+    """从当前角色的历史摘要中单选一条，作为本次聊天的参考上下文。"""
+
+    WIDTH = 480
+    HEIGHT = 360
+
+    def __init__(self, parent, theme, entries, *, current_id=None):
+        super().__init__(parent)
+        self.theme = theme
+        self.entries = list(entries)
+        self.result = None
+        self._index = -1
+
+        self.title("导入历史对话")
+        self.configure(bg=theme.bg, padx=14, pady=12)
+        self.resizable(False, False)
+        self.transient(parent)
+        self.attributes("-topmost", True)
+        self.protocol("WM_DELETE_WINDOW", self._cancel)
+        self.bind("<Escape>", lambda _e: self._cancel())
+
+        tk.Label(
+            self, text="选择一条历史摘要作为本次聊天的参考上下文：",
+            bg=theme.bg, fg=theme.fg, anchor="w",
+            font=("Microsoft YaHei UI", 9)).pack(fill="x")
+        tk.Label(
+            self, text="同一时刻只会带入一条，可随时更换或清除。",
+            bg=theme.bg, fg=theme.gray, anchor="w",
+            font=("Microsoft YaHei UI", 8)).pack(fill="x", pady=(2, 8))
+
+        list_frame = tk.Frame(self, bg=theme.bg)
+        list_frame.pack(fill="both", expand=True)
+        self.listbox = tk.Listbox(
+            list_frame, height=9, selectmode="browse",
+            exportselection=False, activestyle="none", relief="flat", bd=0,
+            bg=theme.input_bg, fg=theme.fg,
+            selectbackground=theme.user_bg,
+            selectforeground=theme.user_fg,
+            highlightbackground=theme.border, highlightthickness=1,
+            font=("Microsoft YaHei UI", 9))
+        scroll = tk.Scrollbar(
+            list_frame, command=self.listbox.yview,
+            bg=theme.btn_bg, activebackground=theme.card,
+            troughcolor=theme.input_bg, relief="flat", bd=0)
+        self.listbox.configure(yscrollcommand=scroll.set)
+        scroll.pack(side="right", fill="y")
+        self.listbox.pack(side="left", fill="both", expand=True)
+        self.listbox.bind("<<ListboxSelect>>", self._on_select)
+        self.listbox.bind("<Double-Button-1>", self._accept)
+        self.listbox.bind("<Return>", self._accept)
+
+        self.preview = tk.Label(
+            self, text="", bg=theme.card, fg=theme.fg, justify="left",
+            anchor="nw", padx=10, pady=8,
+            wraplength=self.WIDTH - 60,
+            font=("Microsoft YaHei UI", 9))
+        self.preview.pack(fill="x", pady=(8, 8))
+
+        btns = tk.Frame(self, bg=theme.bg)
+        btns.pack(fill="x")
+        self.clear_btn = tk.Button(
+            btns, text="清除导入", relief="flat", bg=theme.btn_bg,
+            fg=theme.fg, activebackground=theme.card,
+            activeforeground=theme.fg, command=self._clear,
+            state="normal" if current_id else "disabled")
+        self.clear_btn.pack(side="left")
+        cancel_btn = tk.Button(
+            btns, text="取消", width=6, relief="flat", bg=theme.btn_bg,
+            fg=theme.fg, activebackground=theme.card,
+            activeforeground=theme.fg, command=self._cancel)
+        cancel_btn.pack(side="right")
+        self.ok_btn = tk.Button(
+            btns, text="导入", width=6, relief="flat", bg=theme.accent,
+            fg=theme.accent_fg, activebackground=theme.accent,
+            activeforeground=theme.accent_fg, command=self._accept)
+        self.ok_btn.pack(side="right", padx=(0, 6))
+
+        for entry in self.entries:
+            self.listbox.insert("end", self._row_text(entry))
+        if self.entries:
+            index = 0
+            if current_id:
+                for i, entry in enumerate(self.entries):
+                    if entry.memory_id == current_id:
+                        index = i
+                        break
+            self.listbox.selection_set(index)
+            self.listbox.activate(index)
+            self.listbox.see(index)
+            self._show_preview(index)
+        else:
+            self.listbox.configure(state="disabled")
+            self.ok_btn.config(state="disabled")
+            self.preview.config(
+                text="还没有可导入的记忆摘要。"
+                     "关闭聊天窗口时选择“是”即可保存一条。",
+                fg=theme.gray)
+
+        self.update_idletasks()
+        x = parent.winfo_rootx() + max(
+            0, (parent.winfo_width() - self.WIDTH) // 2)
+        y = parent.winfo_rooty() + max(
+            0, (parent.winfo_height() - self.HEIGHT) // 3)
+        self.geometry(f"{self.WIDTH}x{self.HEIGHT}+{x}+{y}")
+        self.lift()
+        self.grab_set()
+        self.listbox.focus_set()
+
+    @staticmethod
+    def _row_text(entry):
+        snippet = entry.summary.replace("\n", " ")
+        if len(snippet) > 32:
+            snippet = snippet[:32] + "…"
+        return (f"{entry.created_at.strftime('%Y-%m-%d')} · "
+                f"{entry.message_count} 条 · {snippet}")
+
+    def _on_select(self, _event=None):
+        selection = self.listbox.curselection()
+        if not selection:
+            return
+        self._show_preview(int(selection[0]))
+
+    def _show_preview(self, index):
+        if index < 0 or index >= len(self.entries):
+            return
+        self._index = index
+        entry = self.entries[index]
+        stamp = entry.created_at.strftime("%Y-%m-%d %H:%M")
+        self.preview.config(
+            text=f"{stamp} · {entry.message_count} 条消息\n\n"
+                 f"{entry.summary}",
+            fg=self.theme.fg)
+
+    def _accept(self, _event=None):
+        if self._index < 0 or self._index >= len(self.entries):
+            return "break"
+        self._finish(("select", self.entries[self._index]))
+        return "break"
+
+    def _clear(self):
+        self._finish(("clear", None))
+
+    def _cancel(self):
+        self._finish(None)
+
+    def _finish(self, result):
+        self.result = result
+        try:
+            self.grab_release()
+        except tk.TclError:
+            pass
+        self.destroy()
+
+
 class PetChatDialog(tk.Toplevel):
-    """和当前桌宠聊天：近期原文 + 早期摘要 + 长期记忆，请求都在后台线程。"""
+    """和当前桌宠聊天：近期原文 + 早期摘要 + 手动导入的历史摘要。"""
 
     MAX_INPUT_CHARS = 2000
 
@@ -2889,9 +3064,8 @@ class PetChatDialog(tk.Toplevel):
         self._save_cancel = None
         self._save_lock = threading.Lock()
         self._pending_memory_summary = ""
+        self._imported_memory = None
         self._memory_text = ""
-        self._memory_count = 0
-        self._memory_omitted = 0
         self._session = None
         self._queue = queue.Queue()
         self._poll_id = None
@@ -2911,19 +3085,13 @@ class PetChatDialog(tk.Toplevel):
         try:
             pet_ai.cleanup_stale_chat_sessions()
             pet_ai.cleanup_old_chat_memories()
-            (self._memory_text,
-             self._memory_count,
-             self._memory_omitted) = pet_ai.load_chat_memories(self.meta)
         except Exception:
-            self._memory_text = ""
-            self._memory_count = 0
-            self._memory_omitted = 0
+            pass
 
         t = self._theme
         self.title(f"和 {self._name} 聊天")
         self.configure(bg=t.bg, padx=12, pady=10)
         self.resizable(True, True)
-        self.transient(app.root)
         self.attributes("-topmost", True)
         self.protocol("WM_DELETE_WINDOW", self._close)
         self.bind("<Escape>", lambda _e: self._close())
@@ -2938,11 +3106,6 @@ class PetChatDialog(tk.Toplevel):
                                       fg=t.gray, bg=t.bg,
                                       font=("Microsoft YaHei UI", 8))
         self._subtitle_lbl.pack(side="left", padx=(8, 0))
-        self.close_btn = tk.Button(
-            self._header, text="×", width=2, relief="flat", bg=t.bg, fg=t.gray,
-            activebackground=t.input_bg, activeforeground=t.fg,
-            command=self._close, font=("Microsoft YaHei UI", 11))
-        self.close_btn.pack(side="right")
         self.theme_btn = tk.Button(
             self._header, text=self._theme_btn_text(), width=6, relief="flat",
             bg=t.btn_bg, fg=t.fg, activebackground=t.card, activeforeground=t.fg,
@@ -2953,6 +3116,12 @@ class PetChatDialog(tk.Toplevel):
             fg=t.fg, activebackground=t.card, activeforeground=t.fg,
             command=self._clear, font=("Microsoft YaHei UI", 9))
         self.clear_btn.pack(side="right", padx=(0, 6))
+        self.import_btn = tk.Button(
+            self._header, text="导入历史对话", width=8, relief="flat",
+            bg=t.btn_bg, fg=t.fg, activebackground=t.card,
+            activeforeground=t.fg, command=self._open_memory_picker,
+            font=("Microsoft YaHei UI", 9))
+        self.import_btn.pack(side="right", padx=(0, 6))
 
         self._divider = tk.Frame(self, bg=t.border, height=1)
         self._divider.pack(fill="x", pady=(6, 0))
@@ -3013,13 +3182,10 @@ class PetChatDialog(tk.Toplevel):
             self._session = None
         self._poll_id = self.after(100, self._poll)
         self.on_config_changed()
-        hint = f"和 {self._name} 说点什么吧～"
-        if self._memory_count:
-            hint += f"（已载入 {self._memory_count} 条长期记忆"
-            if self._memory_omitted:
-                hint += "，更早记忆已省略"
-            hint += "）"
-        self._append("hint", hint)
+        self._append(
+            "hint",
+            f"和 {self._name} 说点什么吧～"
+            "（点右上角「导入历史对话」可带入一条历史摘要）")
 
     # ---- 主题 ----
     def _theme_btn_text(self) -> str:
@@ -3043,9 +3209,6 @@ class PetChatDialog(tk.Toplevel):
         self._header.configure(bg=t.bg)
         self._title_lbl.configure(bg=t.bg, fg=t.accent)
         self._subtitle_lbl.configure(bg=t.bg, fg=t.gray)
-        self.close_btn.configure(bg=t.bg, fg=t.gray,
-                                 activebackground=t.input_bg,
-                                 activeforeground=t.fg)
         self.theme_btn.configure(bg=t.btn_bg, fg=t.fg,
                                  activebackground=t.card,
                                  activeforeground=t.fg,
@@ -3053,6 +3216,9 @@ class PetChatDialog(tk.Toplevel):
         self.clear_btn.configure(bg=t.btn_bg, fg=t.fg,
                                  activebackground=t.card,
                                  activeforeground=t.fg)
+        self.import_btn.configure(bg=t.btn_bg, fg=t.fg,
+                                  activebackground=t.card,
+                                  activeforeground=t.fg)
         self._divider.configure(bg=t.border)
         self._body.configure(bg=t.bg)
         self.notice.configure(bg=t.bg)
@@ -3180,6 +3346,8 @@ class PetChatDialog(tk.Toplevel):
                 self.status_lbl.pack(anchor="w", pady=(2, 0))
                 self.input.config(state="disabled" if locked else "normal")
                 self.clear_btn.config(
+                    state="disabled" if locked else "normal")
+                self.import_btn.config(
                     state="disabled" if locked else "normal")
                 self.send_btn.config(
                     state="disabled" if (self._busy or locked) else "normal")
@@ -3521,6 +3689,64 @@ class PetChatDialog(tk.Toplevel):
             self._on_stream_err(gen, msg[2])
             return
 
+    # ---- 导入历史对话 ----
+    def _open_memory_picker(self):
+        if self._closed or self._closing:
+            return
+        try:
+            entries = pet_ai.list_chat_memories(self.meta)
+        except Exception:
+            entries = []
+        current_id = (self._imported_memory.memory_id
+                      if self._imported_memory is not None else None)
+        dialog = MemoryPickerDialog(self, self._theme, entries,
+                                    current_id=current_id)
+        try:
+            self.wait_window(dialog)
+        except tk.TclError:
+            return
+        if self._closed or self._closing:
+            return
+        result = dialog.result
+        if not result:
+            return
+        action, entry = result
+        if action == "clear":
+            self._clear_imported_memory()
+        elif action == "select" and entry is not None:
+            self._set_imported_memory(entry)
+
+    def _set_imported_memory(self, entry):
+        self._imported_memory = entry
+        self._memory_text = pet_ai.format_chat_memory(entry)
+        self._update_context_ui()
+        self._append(
+            "hint",
+            f"已导入 {entry.created_at.strftime('%Y-%m-%d')} 的上下文"
+            f"（{entry.message_count} 条消息），之后的回复会参考这条摘要。")
+
+    def _clear_imported_memory(self):
+        if self._imported_memory is None:
+            return
+        self._imported_memory = None
+        self._memory_text = ""
+        self._update_context_ui()
+        self._append("hint", "已清除导入的上下文，之后的回复不再参考历史摘要。")
+
+    def _update_context_ui(self):
+        entry = self._imported_memory
+        try:
+            if entry is None:
+                self.import_btn.config(text="导入历史对话")
+                self._subtitle_lbl.config(text="AI 桌宠 · 在线")
+            else:
+                self.import_btn.config(text="更换上下文")
+                self._subtitle_lbl.config(
+                    text="AI 桌宠 · 上下文 "
+                         + entry.created_at.strftime("%Y-%m-%d"))
+        except tk.TclError:
+            pass
+
     def _clear(self):
         if self._closed or self._closing:
             return
@@ -3538,6 +3764,9 @@ class PetChatDialog(tk.Toplevel):
         session.save()
         try:
             self.chat_view.clear()
+            if self._imported_memory is not None:
+                self._append(
+                    "hint", "已清空对话，导入的上下文仍会生效。")
             self.send_btn.config(state="normal")
             self.clear_btn.config(state="normal")
             self.status_lbl.config(text="")
@@ -3547,6 +3776,19 @@ class PetChatDialog(tk.Toplevel):
             pass
 
     # ---- 生命周期 ----
+    def show(self):
+        """从最小化/后台状态恢复；不清空会话或流式状态。"""
+        if self._closed:
+            return
+        self.deiconify()
+        self.lift()
+        self.focus_force()
+        if not self._closing:
+            try:
+                self.input.focus_set()
+            except tk.TclError:
+                pass
+
     def _close(self):
         if self._closed or self._closing or self._prompting:
             return
@@ -3804,6 +4046,20 @@ class SettingsDialog(tk.Toplevel):
                 ttk.Radiobutton(parent, text=text, variable=var, value=text,
                                 style="wt.TRadiobutton").pack(side="left", padx=(0, 14))
 
+        def section(title, divider=True):
+            """统一的大分组标题；返回标题 Frame，便于在右侧追加控件。"""
+            if divider:
+                tk.Frame(body, bg="#3a4048",
+                         height=1).pack(fill="x", pady=(8, 6))
+            head = tk.Frame(body, bg=BG)
+            head.pack(fill="x")
+            tk.Label(head, text=title, fg=ACCENT, bg=BG,
+                     font=("Microsoft YaHei UI", 10, "bold")).pack(side="left")
+            return head
+
+        # ---- 工作时间 ----
+        section("工作时间", divider=False)
+
         # 休息制度（单选按钮，替代无法与 grab 共存的 Combobox）
         def weekend_text(cfg):
             if cfg.get("weekend_mode") != "single":
@@ -3813,27 +4069,6 @@ class SettingsDialog(tk.Toplevel):
         f = row("休息制度")
         self.weekend_var = tk.StringVar(value=weekend_text(c))
         radios(f, self.weekend_var, ["双休", "单休（休周日）", "单休（休周六）"])
-
-        # 薪资模式
-        f = row("薪资模式")
-        self.mode_var = tk.StringVar(value="月薪" if c["pay_mode"] == "monthly" else "时薪")
-        radios(f, self.mode_var, ["月薪", "时薪"])
-
-        f = row("月薪（元/月）")
-        self.monthly_var = tk.StringVar(value=str(c["monthly_salary"]))
-        self.monthly_entry = tk.Entry(f, textvariable=self.monthly_var, width=20,
-                                      bg="#2a2f38", fg=FG, insertbackground=FG,
-                                      readonlybackground="#2a2f38",
-                                      relief="flat")
-        self.monthly_entry.pack(side="left")
-
-        f = row("时薪（元/小时）")
-        self.hourly_var = tk.StringVar(value=str(c["hourly_salary"]))
-        self.hourly_entry = tk.Entry(f, textvariable=self.hourly_var, width=20,
-                                     bg="#2a2f38", fg=FG, insertbackground=FG,
-                                     readonlybackground="#2a2f38",
-                                     relief="flat")
-        self.hourly_entry.pack(side="left")
 
         f = row("上班时间")
         self.start_var = tk.StringVar(value=c["work_start"])
@@ -3856,6 +4091,30 @@ class SettingsDialog(tk.Toplevel):
         tk.Entry(lf, textvariable=self.lunch2_var, width=8, bg="#2a2f38", fg=FG,
                  insertbackground=FG, relief="flat").pack(side="left")
 
+        # ---- 薪资统计 ----
+        section("薪资统计")
+
+        # 薪资模式
+        f = row("薪资模式")
+        self.mode_var = tk.StringVar(value="月薪" if c["pay_mode"] == "monthly" else "时薪")
+        radios(f, self.mode_var, ["月薪", "时薪"])
+
+        f = row("月薪（元/月）")
+        self.monthly_var = tk.StringVar(value=str(c["monthly_salary"]))
+        self.monthly_entry = tk.Entry(f, textvariable=self.monthly_var, width=20,
+                                      bg="#2a2f38", fg=FG, insertbackground=FG,
+                                      readonlybackground="#2a2f38",
+                                      relief="flat")
+        self.monthly_entry.pack(side="left")
+
+        f = row("时薪（元/小时）")
+        self.hourly_var = tk.StringVar(value=str(c["hourly_salary"]))
+        self.hourly_entry = tk.Entry(f, textvariable=self.hourly_var, width=20,
+                                     bg="#2a2f38", fg=FG, insertbackground=FG,
+                                     readonlybackground="#2a2f38",
+                                     relief="flat")
+        self.hourly_entry.pack(side="left")
+
         f = row("发薪日（每月）")
         self.payday_var = tk.StringVar(value=str(c.get("payday", 15)))
         tk.Spinbox(f, from_=1, to=31, textvariable=self.payday_var, width=5,
@@ -3864,9 +4123,37 @@ class SettingsDialog(tk.Toplevel):
         tk.Label(f, text=" 日（小月自动取月末）", fg=GRAY, bg=BG,
                  font=("Microsoft YaHei UI", 8)).pack(side="left")
 
-        f = row("健康提醒")
+        self.api_var = tk.BooleanVar(value=bool(c["use_holiday_api"]))
+        tk.Checkbutton(body, text="启用节假日 API（自动判断工作日/调休/节假日）",
+                       variable=self.api_var, fg=FG, bg=BG, selectcolor="#2a2f38",
+                       activebackground=BG, activeforeground=FG,
+                       font=("Microsoft YaHei UI", 9)).pack(anchor="w", pady=(4, 2))
+
+        self.tip_lbl = tk.Label(body, fg=GRAY, bg=BG, font=("Microsoft YaHei UI", 8),
+                                justify="left", anchor="w", text="")
+        self.tip_lbl.pack(anchor="w", pady=(0, 2))
+        self._sync_mode_fields()
+        # 时间/制度/薪资字段变动时刷新提示里的有效时薪
+        for var in (self.start_var, self.end_var, self.lunch1_var, self.lunch2_var,
+                    self.weekend_var, self.monthly_var, self.hourly_var):
+            var.trace_add("write", lambda *_: self._update_tip())
+        self.mode_var.trace_add("write", lambda *_: self._sync_mode_fields())
+
+        # ---- 桌宠陪伴（本地为主，AI 只用于素材池与低频情绪反馈）----
+        section("桌宠陪伴（大部分行为不消耗 Token）")
+        mind_cfg = pet_mind.clean_mind_config(c.get("mind"))
+        self.mind_enabled_var = tk.BooleanVar(value=bool(mind_cfg["enabled"]))
+        tk.Checkbutton(body, text="启用陪伴（心情 / 好感 / 内心独白）",
+                       variable=self.mind_enabled_var, fg=FG, bg=BG,
+                       selectcolor="#2a2f38", activebackground=BG,
+                       activeforeground=FG,
+                       font=("Microsoft YaHei UI", 9)).pack(
+                           anchor="w", pady=(2, 0))
+
+        # 监控管理（健康提醒）
+        f = row("监控管理")
         self.reminder_var = tk.BooleanVar(value=bool(c.get("reminder_enabled", True)))
-        tk.Checkbutton(f, text="每", variable=self.reminder_var, fg=FG, bg=BG,
+        tk.Checkbutton(f, text="健康提醒：每", variable=self.reminder_var, fg=FG, bg=BG,
                        selectcolor="#2a2f38", activebackground=BG,
                        activeforeground=FG,
                        font=("Microsoft YaHei UI", 9)).pack(side="left")
@@ -3878,13 +4165,92 @@ class SettingsDialog(tk.Toplevel):
         tk.Label(f, text=" 分钟（仅上班时段）", fg=GRAY, bg=BG,
                  font=("Microsoft YaHei UI", 8)).pack(side="left")
 
+        self.mind_heartbeat_var = tk.BooleanVar(
+            value=bool(mind_cfg["ai_heartbeat_enabled"]))
+        tk.Checkbutton(body, text="启用低频 AI 情绪反馈（仅长时间空闲，每次 ≤120 tokens）",
+                       variable=self.mind_heartbeat_var, fg=FG, bg=BG,
+                       selectcolor="#2a2f38", activebackground=BG,
+                       activeforeground=FG,
+                       font=("Microsoft YaHei UI", 9)).pack(anchor="w")
+
+        f = airow("情绪反馈")
+        self.mind_heartbeat_day_var = tk.StringVar(
+            value=str(mind_cfg["heartbeat_per_day"]))
+        tk.Spinbox(f, from_=0, to=10, textvariable=self.mind_heartbeat_day_var,
+                   width=3, bg="#2a2f38", fg=FG, buttonbackground="#3a4048",
+                   insertbackground=FG, relief="flat").pack(side="left")
+        tk.Label(f, text="次/天 · 空闲", fg=GRAY, bg=BG,
+                 font=("Microsoft YaHei UI", 8)).pack(side="left", padx=(4, 0))
+        self.mind_idle_var = tk.StringVar(
+            value=str(mind_cfg["heartbeat_idle_min"]))
+        tk.Spinbox(f, from_=1, to=60, textvariable=self.mind_idle_var,
+                   width=3, bg="#2a2f38", fg=FG, buttonbackground="#3a4048",
+                   insertbackground=FG, relief="flat").pack(side="left")
+        tk.Label(f, text="分钟后 · 安静时段", fg=GRAY, bg=BG,
+                 font=("Microsoft YaHei UI", 8)).pack(side="left", padx=(4, 0))
+        self.mind_quiet_start_var = tk.StringVar(
+            value=mind_cfg["quiet_start"])
+        tk.Entry(f, textvariable=self.mind_quiet_start_var, width=6,
+                 bg="#2a2f38", fg=FG, insertbackground=FG,
+                 relief="flat").pack(side="left")
+        tk.Label(f, text="-", fg=GRAY, bg=BG).pack(side="left", padx=2)
+        self.mind_quiet_end_var = tk.StringVar(value=mind_cfg["quiet_end"])
+        tk.Entry(f, textvariable=self.mind_quiet_end_var, width=6,
+                 bg="#2a2f38", fg=FG, insertbackground=FG,
+                 relief="flat").pack(side="left")
+
+        self.mind_supplement_var = tk.BooleanVar(
+            value=bool(mind_cfg["auto_pool_supplement"]))
+        tk.Checkbutton(
+            body, text="素材不足时自动补充（每个时段独立冷却，用完后复用已用素材）",
+            variable=self.mind_supplement_var, fg=FG, bg=BG,
+            selectcolor="#2a2f38", activebackground=BG,
+            activeforeground=FG,
+            font=("Microsoft YaHei UI", 9)).pack(anchor="w")
+        f = airow("补充冷却")
+        self.mind_pool_cooldown_var = tk.StringVar(
+            value=str(mind_cfg["pool_cooldown_min"]))
+        tk.Spinbox(f, from_=5, to=180,
+                   textvariable=self.mind_pool_cooldown_var,
+                   width=4, bg="#2a2f38", fg=FG, buttonbackground="#3a4048",
+                   insertbackground=FG, relief="flat").pack(side="left")
+        tk.Label(f, text="分钟/每个时段 · 每次约 1.2k tokens", fg=GRAY, bg=BG,
+                 font=("Microsoft YaHei UI", 8)).pack(side="left", padx=(4, 0))
+
+        f = tk.Frame(body, bg=BG)
+        f.pack(fill="x", pady=(4, 0))
+        pet_open = pet_window_open(self.app)
+        self.mind_pool_btn = tk.Button(
+            f, text="生成内心素材…", width=14, relief="flat",
+            bg="#3a4048", fg=FG, command=self._generate_mind_pool)
+        self.mind_pool_btn.pack(side="left")
+        if not pet_open:
+            self.mind_pool_btn.config(state="disabled")
+        self.mind_reset_btn = tk.Button(
+            f, text="重置心情/好感", width=11, relief="flat",
+            bg="#3a4048", fg=FG, command=self._reset_mind_state)
+        self.mind_reset_btn.pack(side="left", padx=(6, 0))
+        self.mind_status_lbl = tk.Label(
+            f, text="", fg=GRAY, bg=BG, font=("Microsoft YaHei UI", 8))
+        self.mind_status_lbl.pack(side="left", padx=(8, 0))
+        if not pet_open:
+            self.mind_status_lbl.config(
+                text="桌宠未打开，打开桌宠后才能生成内心素材")
+        self._mind_queue = queue.Queue()
+        self._mind_poll = None
+        self._mind_busy = False
+
+        tk.Label(body, text="内心素材按角色存入未用池，说过的进入已用回收池；"
+                            "保留 30 天、各最多 400 条；未用素材不足时只补充"
+                            "当前时段 + common（每次 10 条），每个时段独立冷却；"
+                            "用完后按最久未用顺序复用，最后使用内置台词。"
+                            "情绪反馈每次 ≤120 tokens；其余全部本地完成。",
+                 fg=GRAY, bg=BG, wraplength=430, justify="left",
+                 font=("Microsoft YaHei UI", 8)).pack(anchor="w", pady=(2, 6))
+
         # ---- AI 接入（可选，OpenAI 兼容）----
-        tk.Frame(body, bg="#3a4048", height=1).pack(fill="x", pady=(8, 6))
+        head = section("AI 接入（可选）")
         ai = pet_ai.clean_ai_config(c.get("ai"))
-        head = tk.Frame(body, bg=BG)
-        head.pack(fill="x")
-        tk.Label(head, text="AI 接入（可选）", fg=ACCENT, bg=BG,
-                 font=("Microsoft YaHei UI", 10, "bold")).pack(side="left")
         self.ai_enabled_var = tk.BooleanVar(value=bool(ai["enabled"]))
         self.ai_enabled_chk = tk.Checkbutton(
             head, text="启用 AI（总开关）", variable=self.ai_enabled_var,
@@ -3998,112 +4364,6 @@ class SettingsDialog(tk.Toplevel):
             pet_ai.preset_by_id(ai["provider"]), reset_base=False,
             set_model=False)
         self._refresh_ai_edit_state()
-
-        # ---- 桌宠心智（本地为主，AI 只用于素材池与低频心跳）----
-        tk.Frame(body, bg="#3a4048", height=1).pack(fill="x", pady=(8, 6))
-        tk.Label(body, text="桌宠陪伴（大部分行为不消耗 Token）",
-                 fg=ACCENT, bg=BG,
-                 font=("Microsoft YaHei UI", 10, "bold")).pack(anchor="w")
-        mind_cfg = pet_mind.clean_mind_config(c.get("mind"))
-        self.mind_enabled_var = tk.BooleanVar(value=bool(mind_cfg["enabled"]))
-        tk.Checkbutton(body, text="启用陪伴（心情 / 好感 / 内心独白）",
-                       variable=self.mind_enabled_var, fg=FG, bg=BG,
-                       selectcolor="#2a2f38", activebackground=BG,
-                       activeforeground=FG,
-                       font=("Microsoft YaHei UI", 9)).pack(
-                           anchor="w", pady=(2, 0))
-        self.mind_heartbeat_var = tk.BooleanVar(
-            value=bool(mind_cfg["ai_heartbeat_enabled"]))
-        tk.Checkbutton(body, text="启用低频 AI 心跳（仅长时间空闲，每次 ≤120 tokens）",
-                       variable=self.mind_heartbeat_var, fg=FG, bg=BG,
-                       selectcolor="#2a2f38", activebackground=BG,
-                       activeforeground=FG,
-                       font=("Microsoft YaHei UI", 9)).pack(anchor="w")
-
-        f = airow("心跳上限")
-        self.mind_heartbeat_day_var = tk.StringVar(
-            value=str(mind_cfg["heartbeat_per_day"]))
-        tk.Spinbox(f, from_=0, to=10, textvariable=self.mind_heartbeat_day_var,
-                   width=3, bg="#2a2f38", fg=FG, buttonbackground="#3a4048",
-                   insertbackground=FG, relief="flat").pack(side="left")
-        tk.Label(f, text="次/天 · 空闲", fg=GRAY, bg=BG,
-                 font=("Microsoft YaHei UI", 8)).pack(side="left", padx=(4, 0))
-        self.mind_idle_var = tk.StringVar(
-            value=str(mind_cfg["heartbeat_idle_min"]))
-        tk.Spinbox(f, from_=1, to=60, textvariable=self.mind_idle_var,
-                   width=3, bg="#2a2f38", fg=FG, buttonbackground="#3a4048",
-                   insertbackground=FG, relief="flat").pack(side="left")
-        tk.Label(f, text="分钟后 · 安静时段", fg=GRAY, bg=BG,
-                 font=("Microsoft YaHei UI", 8)).pack(side="left", padx=(4, 0))
-        self.mind_quiet_start_var = tk.StringVar(
-            value=mind_cfg["quiet_start"])
-        tk.Entry(f, textvariable=self.mind_quiet_start_var, width=6,
-                 bg="#2a2f38", fg=FG, insertbackground=FG,
-                 relief="flat").pack(side="left")
-        tk.Label(f, text="-", fg=GRAY, bg=BG).pack(side="left", padx=2)
-        self.mind_quiet_end_var = tk.StringVar(value=mind_cfg["quiet_end"])
-        tk.Entry(f, textvariable=self.mind_quiet_end_var, width=6,
-                 bg="#2a2f38", fg=FG, insertbackground=FG,
-                 relief="flat").pack(side="left")
-
-        self.mind_supplement_var = tk.BooleanVar(
-            value=bool(mind_cfg["auto_pool_supplement"]))
-        tk.Checkbutton(
-            body, text="素材不足时自动补充（每个时段独立冷却，用完后复用已用素材）",
-            variable=self.mind_supplement_var, fg=FG, bg=BG,
-            selectcolor="#2a2f38", activebackground=BG,
-            activeforeground=FG,
-            font=("Microsoft YaHei UI", 9)).pack(anchor="w")
-        f = airow("补充冷却")
-        self.mind_pool_cooldown_var = tk.StringVar(
-            value=str(mind_cfg["pool_cooldown_min"]))
-        tk.Spinbox(f, from_=5, to=180,
-                   textvariable=self.mind_pool_cooldown_var,
-                   width=4, bg="#2a2f38", fg=FG, buttonbackground="#3a4048",
-                   insertbackground=FG, relief="flat").pack(side="left")
-        tk.Label(f, text="分钟/每个时段 · 每次约 1.2k tokens", fg=GRAY, bg=BG,
-                 font=("Microsoft YaHei UI", 8)).pack(side="left", padx=(4, 0))
-
-        f = tk.Frame(body, bg=BG)
-        f.pack(fill="x", pady=(4, 0))
-        self.mind_pool_btn = tk.Button(
-            f, text="生成内心素材…", width=14, relief="flat",
-            bg="#3a4048", fg=FG, command=self._generate_mind_pool)
-        self.mind_pool_btn.pack(side="left")
-        self.mind_reset_btn = tk.Button(
-            f, text="重置心情/好感", width=11, relief="flat",
-            bg="#3a4048", fg=FG, command=self._reset_mind_state)
-        self.mind_reset_btn.pack(side="left", padx=(6, 0))
-        self.mind_status_lbl = tk.Label(
-            f, text="", fg=GRAY, bg=BG, font=("Microsoft YaHei UI", 8))
-        self.mind_status_lbl.pack(side="left", padx=(8, 0))
-        self._mind_queue = queue.Queue()
-        self._mind_poll = None
-        self._mind_busy = False
-
-        tk.Label(body, text="内心素材按角色存入未用池，说过的进入已用回收池；"
-                            "保留 30 天、各最多 400 条；未用素材不足时只补充"
-                            "当前时段 + common，每个时段独立冷却；"
-                            "用完后按最久未用顺序复用，最后使用内置台词。"
-                            "心跳每次 ≤120 tokens；其余全部本地完成。",
-                 fg=GRAY, bg=BG, wraplength=430, justify="left",
-                 font=("Microsoft YaHei UI", 8)).pack(anchor="w", pady=(2, 6))
-
-        self.api_var = tk.BooleanVar(value=bool(c["use_holiday_api"]))
-        tk.Checkbutton(body, text="启用节假日 API（自动判断工作日/调休/节假日）",
-                       variable=self.api_var, fg=FG, bg=BG, selectcolor="#2a2f38",
-                       activebackground=BG, activeforeground=FG,
-                       font=("Microsoft YaHei UI", 9)).pack(anchor="w", pady=(8, 4))
-
-        self.tip_lbl = tk.Label(body, fg=GRAY, bg=BG, font=("Microsoft YaHei UI", 8),
-                                justify="left", anchor="w", text="")
-        self.tip_lbl.pack(anchor="w", pady=(0, 8))
-        self._sync_mode_fields()
-        # 时间/制度/薪资字段变动时刷新提示里的有效时薪
-        for var in (self.start_var, self.end_var, self.lunch1_var, self.lunch2_var,
-                    self.weekend_var, self.monthly_var, self.hourly_var):
-            var.trace_add("write", lambda *_: self._update_tip())
-        self.mode_var.trace_add("write", lambda *_: self._sync_mode_fields())
 
         tk.Label(body, text="小提示：左键拖动移动窗口，双击临时隐身，右键打开本菜单。",
                  fg=GRAY, bg=BG, font=("Microsoft YaHei UI", 8)).pack(anchor="w", pady=(0, 8))
@@ -4300,6 +4560,11 @@ class SettingsDialog(tk.Toplevel):
     def _generate_mind_pool(self):
         if getattr(self, "_mind_busy", False):
             return
+        if not pet_window_open(self.app):
+            self.mind_status_lbl.config(
+                text="桌宠未打开：先打开桌宠再生成（已避免无谓的 Token 消耗）",
+                fg=P_ERROR)
+            return
         if not self.mind_enabled_var.get():
             self.mind_status_lbl.config(
                 text="请先启用陪伴，避免无谓的 Token 消耗", fg=P_ERROR)
@@ -4381,7 +4646,8 @@ class SettingsDialog(tk.Toplevel):
             return
         self._mind_busy = False
         try:
-            self.mind_pool_btn.config(state="normal")
+            self.mind_pool_btn.config(
+                state="normal" if pet_window_open(self.app) else "disabled")
         except tk.TclError:
             return
         if msg[0] == "ok":

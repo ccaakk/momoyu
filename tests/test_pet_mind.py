@@ -461,6 +461,15 @@ class MasterPoolTests(unittest.TestCase):
         self.assertFalse(pet_mind.needs_pool_supplement(
             pool({"working": ["甲"]}), mind(), "working", NOW, disabled))
 
+    def test_needs_supplement_independent_per_state(self):
+        cfg = pet_mind.clean_mind_config(None)
+        for state in pet_mind.STATES:
+            self.assertTrue(pet_mind.needs_pool_supplement(
+                pool({state: ["甲"]}), mind(), state, NOW, cfg))
+            enough = pool({state: [f"话{i}" for i in range(5)]})
+            self.assertFalse(pet_mind.needs_pool_supplement(
+                enough, mind(), state, NOW, cfg))
+
     def test_migrate_pool_used_moves_lines(self):
         legacy = pet_mind.normalize_pool({
             "thoughts": {"working": ["甲", "乙"]},
