@@ -14,6 +14,7 @@ import queue
 import random
 import sys
 import threading
+import time
 import tkinter as tk
 import urllib.request
 import webbrowser
@@ -29,6 +30,7 @@ except Exception:         # noqa: BLE001 - 任何导入失败都降级为“库�
 import chat_theme         # 聊天界面双主题调色板（纯数据）
 import chat_view          # 聊天气泡视图（可选功能，纯 Tk）
 import pet_ai             # 可选 AI 接入；纯标准库，无网络副作用
+import stream_pacing      # 流式打字机节奏（纯数值，无 Tk）
 
 
 def rr_points(x1, y1, x2, y2, r):
@@ -1951,6 +1953,7 @@ class PetChatDialog(tk.Toplevel):
         self._stream_final = ""
         self._stream_bubble = None
         self._type_id = None
+        self._last_tick_at = None
         self._typing_visible = False
         self._input_resize_id = None
         self._placeholder_on = False
@@ -2356,6 +2359,7 @@ class PetChatDialog(tk.Toplevel):
         self._stream_final = ""
         self._stream_bubble = None
         self._stream_cancel = None
+        self._last_tick_at = None
         if self._type_id is not None:
             try:
                 self.after_cancel(self._type_id)
@@ -2409,13 +2413,16 @@ class PetChatDialog(tk.Toplevel):
         self._type_id = None
         if self._closed or gen != self._gen:
             return
+        now = time.monotonic()
+        if self._last_tick_at is None:
+            elapsed_ms = stream_pacing.BASE_INTERVAL_MS
+        else:
+            elapsed_ms = (now - self._last_tick_at) * 1000.0
+        self._last_tick_at = now
         buf = self._stream_buf
         if buf:
-            backlog = len(buf)
-            if self._stream_done:
-                step = min(40, max(2, backlog // 4 + 2))
-            else:
-                step = min(10, max(1, 1 + backlog // 8))
+            step = stream_pacing.typewriter_step(
+                elapsed_ms, len(buf), self._stream_done)
             chunk, self._stream_buf = buf[:step], buf[step:]
             self._stream_shown += chunk
             if self._typing_visible:
@@ -2424,6 +2431,7 @@ class PetChatDialog(tk.Toplevel):
                     self.chat_view.hide_typing()
                 except tk.TclError:
                     pass
+            render_started = time.monotonic()
             if self._stream_bubble is not None:
                 try:
                     self.chat_view.set_message_text(
@@ -2431,14 +2439,19 @@ class PetChatDialog(tk.Toplevel):
                         final=False)
                 except tk.TclError:
                     pass
-            self._type_id = self.after(40, lambda: self._type_tick(gen))
+            render_ms = (time.monotonic() - render_started) * 1000.0
+            delay = stream_pacing.next_delay_ms(render_ms)
+            self._type_id = self.after(delay, lambda: self._type_tick(gen))
             return
         if self._stream_done:
             self._finish_success()
         elif self._stream_error is not None:
             self._finish_error()
         else:
-            self._type_id = self.after(40, lambda: self._type_tick(gen))
+            self._last_tick_at = None
+            self._type_id = self.after(
+                stream_pacing.IDLE_INTERVAL_MS,
+                lambda: self._type_tick(gen))
 
     def _finish_success(self):
         bubble = self._stream_bubble

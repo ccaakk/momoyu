@@ -25,7 +25,50 @@ _COPY_FLASH_FG = "#6ee7a0"
 # 超过 40ms 打字机预算），final 渲染时再一次性全量高亮
 _STREAM_HIGHLIGHT_MAX = 1200
 
+# 消息列表滚动到底部时额外留出的像素余量，避免最后一行贴着边
+_SCROLL_BOTTOM_PAD = 4
+
+# 流式估算高度按多少行一档增长：行数不变就不重排气泡，显著减少
+# 触发全量重布局的次数；多出的空白在无气泡的 assistant 布局下不可见
+_STREAM_HEIGHT_CHUNK = 3
+
 _TABLE_FAMILIES: set[str] | None = None
+
+
+def at_bottom(viewport_bottom: float, content_bottom: float,
+              slack: int = 2) -> bool:
+    """视口底边是否已经到达（或越过）内容底边。"""
+    return viewport_bottom >= content_bottom - slack
+
+
+def common_block_prefix(old_blocks, new_blocks) -> int:
+    """两个 block 列表从头开始完全相同的块数。
+
+    ``Block`` / ``Span`` 都是 frozen dataclass，可直接按值比较。
+    """
+    limit = min(len(old_blocks), len(new_blocks))
+    index = 0
+    while index < limit and old_blocks[index] == new_blocks[index]:
+        index += 1
+    return index
+
+
+def render_start_index(old_blocks, new_blocks, *, final: bool,
+                       same_header: bool, was_markdown: bool,
+                       extends: bool) -> int:
+    """增量渲染从第几块开始；返回 0 表示需要全量重渲染。
+
+    即使前缀没变也至少重渲染旧尾块：尾部光标 ``▍`` 和「代码块刚闭合
+    需要上色」都发生在最后一块，重渲染它才能保证与全量结果逐字符一致。
+    """
+    if (final or not same_header or not was_markdown or not extends
+            or not old_blocks or not new_blocks):
+        return 0
+    prefix = common_block_prefix(old_blocks, new_blocks)
+    if prefix <= 0:
+        return 0
+    return min(prefix, len(old_blocks) - 1)
+
 
 
 def _table_family(preferred: str) -> str:
@@ -51,6 +94,16 @@ def rr_points(x1, y1, x2, y2, r):
             x1, y2, x1, y2 - r, x1, y1 + r, x1, y1]
 
 
+def count_as_int(value) -> int:
+    """Tk ``Text.count`` 的返回值可能是 int / 单元素 tuple / None。"""
+    if isinstance(value, tuple):
+        value = value[0] if value else 0
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
 class MarkdownText(tk.Text):
     """把 Markdown 渲染到 Text 里；流式时可用不完整文本反复重渲染。"""
 
@@ -68,13 +121,20 @@ class MarkdownText(tk.Text):
             bg=self._bg, fg=foreground,
             insertbackground=foreground, font=theme.body_font,
             cursor="arrow", takefocus=0, **kwargs)
-        self._link_tags: list[str] = []
-        self._copy_tags: list[str] = []
         self._code_tags: set[str] = set()
+        # 增量渲染状态：上一轮 block 列表、每块的 Tk mark 与动态 tag
+        self._blocks: list = []
+        self._block_marks: list[str] = []
+        self._block_tags: list[list[str]] = []
+        self._active_tags: list[str] | None = None
+        self._tag_seq = 0
         self._raw = ""
         self._markdown = True
         self._final = True
         self._header = ""
+        # 尺寸（width/height 配置）自上次 _redraw 后是否变化；
+        # 流式时多数 tick 只在行尾加字、尺寸不变，可跳过整次重排
+        self.size_dirty = True
         self._configure_tags()
 
     def _role_fg(self) -> str:
@@ -141,12 +201,21 @@ class MarkdownText(tk.Text):
         self.tag_configure("codebar_copy", font=(family, 8),
                            foreground=theme.accent, background=theme.codebar_bg)
 
+    def _next_tag_name(self, prefix: str) -> str:
+        """单调递增的 tag 名：不复用，避免延迟回调误染新块。"""
+        self._tag_seq += 1
+        return f"{prefix}{self._tag_seq}"
+
+    def _register_tag(self, tag: str) -> None:
+        if self._active_tags is not None:
+            self._active_tags.append(tag)
+
     def _new_link_tag(self, url: str) -> str:
-        tag = f"link{len(self._link_tags)}"
+        tag = self._next_tag_name("link")
         self.tag_configure(tag, foreground=self.theme.link_fg, underline=True)
         self.tag_bind(tag, "<Button-1>",
                       lambda _event, u=url: self._open_link(u))
-        self._link_tags.append(tag)
+        self._register_tag(tag)
         return tag
 
     @staticmethod
@@ -159,7 +228,7 @@ class MarkdownText(tk.Text):
 
     def _new_copy_tag(self, code: str) -> str:
         """代码块工具栏的「复制」可点击 tag（真实 Button 会破坏 reflow）。"""
-        tag = f"copy{len(self._copy_tags)}"
+        tag = self._next_tag_name("copy")
         self.tag_configure(tag, foreground=self.theme.accent,
                            background=self.theme.codebar_bg)
         self.tag_bind(tag, "<Button-1>",
@@ -168,7 +237,7 @@ class MarkdownText(tk.Text):
                       lambda _event, t=tag: self._copy_hover(t, True))
         self.tag_bind(tag, "<Leave>",
                       lambda _event, t=tag: self._copy_hover(t, False))
-        self._copy_tags.append(tag)
+        self._register_tag(tag)
         return tag
 
     def _copy_hover(self, tag: str, on: bool) -> None:
@@ -192,41 +261,104 @@ class MarkdownText(tk.Text):
         except tk.TclError:
             pass
 
-    def _clear_links(self) -> None:
-        for tags in (self._link_tags, self._copy_tags):
+    def _clear_tail_tags(self, start: int) -> None:
+        for tags in self._block_tags[start:]:
             for tag in tags:
                 try:
                     self.tag_delete(tag)
                 except tk.TclError:
                     pass
-            tags.clear()
+        del self._block_tags[start:]
+
+    def _clear_links(self) -> None:
+        """删除全部块内动态 tag（链接 / 复制）。"""
+        self._clear_tail_tags(0)
+        self._active_tags = None
+
+    def _clear_marks(self, start: int = 0) -> None:
+        for name in self._block_marks[start:]:
+            try:
+                self.mark_unset(name)
+            except tk.TclError:
+                pass
+        del self._block_marks[start:]
 
     # ---- 渲染 ----
     def render(self, text: str, *, markdown: bool = True,
-               final: bool = True, header: str = "") -> None:
-        self._raw = str(text or "")
+               final: bool = True, header: str = "",
+               force_full: bool = False) -> None:
+        raw = str(text or "")
+        blocks = markdown_lite.parse(raw) if markdown else []
+        start = 0
+        if not force_full:
+            start = render_start_index(
+                self._blocks, blocks,
+                final=final,
+                same_header=header == self._header,
+                was_markdown=self._markdown and bool(self._raw),
+                extends=raw.startswith(self._raw))
+        self._raw = raw
         self._markdown = markdown
         self._final = final
         self._header = header
         self.configure(state="normal")
-        self.delete("1.0", "end")
-        self._clear_links()
-        if header:
-            self.insert("end", "● " + header + "\n", "name")
-        if markdown:
-            self._render_blocks(markdown_lite.parse(self._raw))
-        elif self._raw:
-            self.insert("end", self._raw, "plain")
+        if start > 0:
+            try:
+                self._render_incremental(blocks, start)
+            except tk.TclError:
+                # mark 丢失等异常一律退回全量，保证结果正确
+                self._render_full(raw, blocks, header, markdown)
+        else:
+            self._render_full(raw, blocks, header, markdown)
         if not final and self._raw:
             self.insert("end", "▍", "cursor")
+        self._blocks = blocks
         self.configure(state="disabled")
         self.reflow(measure=final)
 
-    def _render_blocks(self, blocks) -> None:
+    def _render_full(self, raw: str, blocks, header: str,
+                     markdown: bool) -> None:
+        self.delete("1.0", "end")
+        self._clear_links()
+        self._clear_marks()
+        if header:
+            self.insert("end", "● " + header + "\n", "name")
+        if markdown:
+            self._render_blocks(blocks, 0)
+        elif raw:
+            self.insert("end", raw, "plain")
+
+    def _render_incremental(self, blocks, start: int) -> None:
+        """只重渲染尾部：保留已稳定的前缀块，避免重复插入高亮 run。"""
+        mark = self._block_marks[start]
+        index = self.index(mark)
+        self._clear_tail_tags(start)
+        self._clear_marks(start)
+        self.delete(index, "end-1c")
+        self._render_blocks(blocks, start)
+
+    def _begin_block(self, index: int) -> None:
+        mark = f"_blk{index}"
+        try:
+            self.mark_set(mark, "end-1c")
+            # 默认 right gravity 会让 mark 随插入内容漂到块尾
+            self.mark_gravity(mark, "left")
+        except tk.TclError:
+            pass
+        self._block_marks.append(mark)
+        self._active_tags = []
+
+    def _end_block(self) -> None:
+        self._block_tags.append(self._active_tags or [])
+        self._active_tags = None
+
+    def _render_blocks(self, blocks, start: int = 0) -> None:
         last = len(blocks) - 1
-        for index, block in enumerate(blocks):
-            if index:
+        for index in range(start, len(blocks)):
+            block = blocks[index]
+            if index > start:
                 self.insert("end", "\n")
+            self._begin_block(index)
             kind = block.kind
             if kind == "heading":
                 tag = f"h{min(6, max(1, block.level))}"
@@ -253,6 +385,7 @@ class MarkdownText(tk.Text):
                 self.insert("end", "─" * 20, "rule")
             else:
                 self._insert_spans(block.spans, ("para",))
+            self._end_block()
 
     def _insert_code_block(self, block, *, highlight: bool = False) -> None:
         """代码块：首行「语言名 + 复制」工具栏，正文走 codeblock tag。"""
@@ -336,7 +469,8 @@ class MarkdownText(tk.Text):
         self._configure_tags()
         self._delete_code_tags()
         self.render(self._raw, markdown=self._markdown,
-                    final=self._final, header=self._header)
+                    final=self._final, header=self._header,
+                    force_full=True)
 
     def _delete_code_tags(self) -> None:
         """删除动态生成的代码高亮色 tag（重渲染时按需重建）。"""
@@ -360,54 +494,103 @@ class MarkdownText(tk.Text):
         if not text:
             text = self._raw
         lines = text.split("\n") if text else [""]
-        wanted = max(_display_width(line) for line in lines)
+        # 一次算好每行显示宽度，宽度与高度估算共用，避免重复扫描
+        widths = [_display_width(line) for line in lines]
+        wanted = max(widths) if widths else 0
         min_chars = 4 if self.role == "user" else 8
         width = min(self.max_chars, max(min_chars, wanted + 1))
         try:
-            self.configure(width=width)
-        except tk.TclError:
+            if int(self.cget("width")) != width:
+                self.configure(width=width)
+                self.size_dirty = True
+        except (tk.TclError, TypeError, ValueError):
             return
         if measure is None:
             measure = self._final
         if not measure:
             try:
-                self.configure(height=self._estimate_height(width))
-            except tk.TclError:
+                height = self._estimate_height(width, widths)
+                height = ((height + _STREAM_HEIGHT_CHUNK - 1)
+                          // _STREAM_HEIGHT_CHUNK) * _STREAM_HEIGHT_CHUNK
+                if int(self.cget("height")) != height:
+                    self.configure(height=height)
+                    self.size_dirty = True
+            except (tk.TclError, TypeError, ValueError):
                 pass
             return
         self.update_idletasks()
-        height = self._measure_height()
         try:
-            self.configure(height=height)
+            self.configure(height=self._fit_height())
             self.update_idletasks()
-            # 若仍有内容被挡住，再用可见比例补一次
-            view = self.yview()
-            span = (view[1] - view[0]) if view else 1.0
-            if 0 < span < 0.999:
-                need = max(height, int(math.ceil(height / span - 0.01)))
-                self.configure(height=need)
+            self.size_dirty = True
         except tk.TclError:
             pass
 
-    def _estimate_height(self, width: int) -> int:
-        """按已渲染文本的显示宽度粗估行数（流式用，不触发布局）。"""
-        try:
-            text = self.get("1.0", "end-1c")
-        except tk.TclError:
-            return 1
+    def _estimate_height(self, width: int, widths=None) -> int:
+        """按已渲染文本的显示宽度粗估行数（流式用，不触发布局）。
+
+        输出末尾固定留 2 行余量：标题/代码字体比正文高、tag 还有
+        spacing，纯比例估算偏小会把最后一行裁掉。
+        """
+        if widths is None:
+            try:
+                text = self.get("1.0", "end-1c")
+            except tk.TclError:
+                return 1
+            widths = [_display_width(line) for line in text.split("\n")]
         usable = max(1, width - 2)
         total = 0
-        for line in text.split("\n"):
-            value = _display_width(line)
+        for value in widths:
             total += max(1, int(math.ceil(value / usable))) if value else 1
-        return max(1, total)
+        return max(1, total + 2)
+
+    def _content_pixels(self) -> int:
+        """当前排版内容的像素高度（含全部显示行，不含控件 pady）。"""
+        try:
+            # 必须用 end + update：end-1c 会漏掉最后一个显示行，
+            # 不 update 则可能读到尚未重排的旧值。
+            value = self.count("1.0", "end", "update", "ypixels")
+        except tk.TclError:
+            return 0
+        return count_as_int(value)
+
+    def _fit_height(self) -> int:
+        """按内容像素高度反推行数，保证最后一行完整可见。
+
+        旧的 yview 比例法按「行数」设 height，而 Text 的 height 以基准
+        字体行高计；标题/代码行更高时内容会超出并被裁掉。这里直接量
+        像素高度再换算行数，并复量补足。
+        """
+        pixels = self._content_pixels()
+        if pixels <= 0:
+            return self._measure_height()
+        try:
+            line = int(tkfont.Font(
+                font=self.cget("font")).metrics("linespace"))
+        except tk.TclError:
+            line = 0
+        line = max(1, line)
+        height = max(1, int(math.ceil(pixels / line)))
+        try:
+            self.configure(height=height)
+            self.update_idletasks()
+        except tk.TclError:
+            return height
+        for _ in range(2):
+            pixels = self._content_pixels()
+            if pixels <= height * line:
+                break
+            height += max(
+                1, int(math.ceil((pixels - height * line) / line)))
+            try:
+                self.configure(height=height)
+                self.update_idletasks()
+            except tk.TclError:
+                break
+        return height
 
     def _measure_height(self) -> int:
-        """用「高度 1 行时的可见比例」反推需要多少显示行。
-
-        Text.count(..., "displaylines") 在 Canvas 内嵌、宽度刚变化时
-        并不可靠；yview 的比例基于实际排版，更稳。
-        """
+        """兜底：用「高度 1 行时的可见比例」反推显示行数。"""
         try:
             self.configure(height=1)
             self.update_idletasks()
@@ -451,11 +634,15 @@ class MessageBubble(tk.Canvas):
     def _bg_for(role: str, theme: ChatTheme) -> str:
         return theme.user_bg if role == "user" else theme.bg
 
-    def set_text(self, text: str, *, final: bool = True) -> None:
+    def set_text(self, text: str, *, final: bool = True) -> bool:
+        """渲染消息；返回几何尺寸是否变化（决定外层是否需要滚底）。"""
         header = self.name if self.role == "assistant" else ""
         self.text.render(text, markdown=self.role == "assistant",
                          final=final, header=header)
-        self._redraw()
+        if self.text.size_dirty:
+            self._redraw()
+            return True
+        return False
 
     def set_max_chars(self, max_chars: int) -> None:
         self.text.set_max_chars(max_chars)
@@ -471,9 +658,15 @@ class MessageBubble(tk.Canvas):
     def _redraw(self) -> None:
         self.update_idletasks()
         pad = self.PAD if self._bubble else 0
-        width = self.text.winfo_reqwidth() + pad * 2
-        height = self.text.winfo_reqheight() + pad * 2
-        self.configure(width=max(20, width), height=max(18, height))
+        width = max(20, self.text.winfo_reqwidth() + pad * 2)
+        height = max(18, self.text.winfo_reqheight() + pad * 2)
+        try:
+            # 尺寸没变就别 configure：避免无谓的几何传播
+            if (int(self.cget("width")) != width
+                    or int(self.cget("height")) != height):
+                self.configure(width=width, height=height)
+        except (tk.TclError, TypeError, ValueError):
+            return
         self.delete("bubble_bg")
         if self._bubble:
             self.create_polygon(
@@ -483,6 +676,7 @@ class MessageBubble(tk.Canvas):
                 tags="bubble_bg")
             self.tag_lower("bubble_bg")
         self.coords(self._window, pad, pad)
+        self.text.size_dirty = False
 
 
 class ChatView(tk.Frame):
@@ -493,7 +687,8 @@ class ChatView(tk.Frame):
     滚动 / resize / typing 逻辑零改动。卡片契约：构造签名与
     ``MessageBubble`` 一致（master, theme, role=..., name=...,
     max_chars=..., scroll_cmd=...），并实现 ``set_text(text, final=)``、
-    ``set_theme(theme)``、``set_max_chars(n)`` 三个方法。
+    ``set_theme(theme)``、``set_max_chars(n)`` 三个方法；``set_text``
+    可以返回几何尺寸是否变化的 bool（外层据此决定是否需要滚底）。
     """
 
     MESSAGE_RENDERERS = {"text": MessageBubble}
@@ -509,9 +704,12 @@ class ChatView(tk.Frame):
         self._typing_dots = 0
         self._rows: list[tk.Frame] = []
         self._bubbles: list[MessageBubble] = []
+        # 是否贴底跟随：用户上滚后关闭，滚回底部后恢复
+        self._follow_bottom = True
+        self._realign_id = None
 
         self.canvas = tk.Canvas(self, bg=theme.bg, highlightthickness=0, bd=0)
-        self.scroll = tk.Scrollbar(self, command=self.canvas.yview)
+        self.scroll = tk.Scrollbar(self, command=self._on_scrollbar)
         self.canvas.configure(yscrollcommand=self.scroll.set)
         self.scroll.pack(side="right", fill="y")
         self.canvas.pack(side="left", fill="both", expand=True)
@@ -528,7 +726,54 @@ class ChatView(tk.Frame):
 
     # ---- 滚动 ----
     def _sync_scrollregion(self, _event=None) -> None:
-        self.canvas.configure(scrollregion=self.canvas.bbox("all"))
+        bbox = self.canvas.bbox("all")
+        if bbox:
+            self.canvas.configure(
+                scrollregion=(bbox[0], bbox[1], bbox[2],
+                              bbox[3] + _SCROLL_BOTTOM_PAD))
+        else:
+            self.canvas.configure(scrollregion=None)
+        if self._follow_bottom:
+            self._schedule_realign()
+
+    def _cancel_realign(self) -> None:
+        if self._realign_id is None:
+            return
+        try:
+            self.after_cancel(self._realign_id)
+        except tk.TclError:
+            pass
+        self._realign_id = None
+
+    def _schedule_realign(self) -> None:
+        """几何变化后延迟贴底一次（合并多次请求）。"""
+        if self._realign_id is not None or not self._follow_bottom:
+            return
+        try:
+            self._realign_id = self.after_idle(self._realign_bottom)
+        except tk.TclError:
+            self._realign_id = None
+
+    def _realign_bottom(self) -> None:
+        self._realign_id = None
+        if not self._follow_bottom:
+            return
+        try:
+            self.update_idletasks()
+            self.canvas.yview_moveto(1.0)
+        except tk.TclError:
+            pass
+
+    def _on_scrollbar(self, *args):
+        """滚动条拖动同样要维护贴底跟随状态。"""
+        self._cancel_realign()
+        try:
+            self.canvas.yview(*args)
+        except tk.TclError:
+            return
+        self._follow_bottom = self.is_at_bottom()
+        if self._follow_bottom:
+            self._schedule_realign()
 
     def _on_canvas_resize(self, event) -> None:
         self.canvas.itemconfigure(self._window, width=max(1, event.width))
@@ -538,12 +783,16 @@ class ChatView(tk.Frame):
             except tk.TclError:
                 pass
         self._resize_id = self.after(120, self._apply_width)
+        if self._follow_bottom:
+            self._schedule_realign()
 
     def _apply_width(self) -> None:
         self._resize_id = None
         self._update_max_chars()
         for bubble in self._bubbles:
             bubble.set_max_chars(self._max_chars)
+        if self._follow_bottom:
+            self._sync_scrollregion()
 
     def _update_max_chars(self) -> None:
         try:
@@ -564,31 +813,41 @@ class ChatView(tk.Frame):
             units = -1
         else:
             units = 1
+        self._cancel_realign()
         self.canvas.yview_scroll(units, "units")
+        self._follow_bottom = self.is_at_bottom()
         return "break"
 
     def is_at_bottom(self) -> bool:
+        """像素级判断，避免比例阈值把「差一行」误判成不在底部。"""
         try:
-            view = self.canvas.yview()
+            bbox = self.canvas.bbox("all")
+            if not bbox:
+                return True
+            bottom = self.canvas.canvasy(self.canvas.winfo_height())
         except tk.TclError:
             return True
-        return bool(view and view[1] >= 0.999)
+        return at_bottom(bottom, bbox[3])
 
     def scroll_to_bottom(self, force: bool = False) -> None:
-        if not force and not self.is_at_bottom():
+        if force:
+            self._follow_bottom = True
+        if not self._follow_bottom:
             return
         try:
             self.update_idletasks()
             self._sync_scrollregion()
             self.canvas.yview_moveto(1.0)
         except tk.TclError:
-            pass
+            return
+        # scrollregion 可能在本轮 idle 后还会长高，再校准一次
+        self._schedule_realign()
 
     # ---- 消息 ----
     def add_message(self, role: str, text: str = "", *,
                     markdown: bool | None = None,
                     kind: str = "text") -> MessageBubble:
-        follow = self.is_at_bottom()
+        follow = self._follow_bottom or self.is_at_bottom()
         row = tk.Frame(self.inner, bg=self.theme.bg)
         row.pack(fill="x", pady=(0, 10))
         self._rows.append(row)
@@ -610,10 +869,10 @@ class ChatView(tk.Frame):
 
     def set_message_text(self, bubble: MessageBubble, text: str, *,
                          final: bool) -> None:
-        follow = self.is_at_bottom()
-        bubble.set_text(text, final=final)
-        self._sync_scrollregion()
-        if follow:
+        follow = self._follow_bottom
+        resized = bubble.set_text(text, final=final)
+        # 尺寸没变时内容只会在最后一行内增长，无需重算滚动区域
+        if follow and (resized or final):
             self.scroll_to_bottom(force=True)
 
     def remove_message(self, bubble: MessageBubble) -> None:
@@ -653,7 +912,7 @@ class ChatView(tk.Frame):
     def show_typing(self) -> None:
         if self._typing_row is not None:
             return
-        follow = self.is_at_bottom()
+        follow = self._follow_bottom or self.is_at_bottom()
         self._typing_row = tk.Frame(self.inner, bg=self.theme.bg)
         self._typing_row.pack(fill="x", pady=(0, 4))
         self._typing_lbl = tk.Label(
@@ -690,6 +949,7 @@ class ChatView(tk.Frame):
             except tk.TclError:
                 pass
             self._typing_row = None
+        self._sync_scrollregion()
 
     # ---- 清空 / 销毁 ----
     def clear(self) -> None:
@@ -701,6 +961,7 @@ class ChatView(tk.Frame):
                 pass
         self._rows.clear()
         self._bubbles.clear()
+        self._follow_bottom = True
         self._sync_scrollregion()
         try:
             self.canvas.yview_moveto(0.0)
@@ -708,6 +969,7 @@ class ChatView(tk.Frame):
             pass
 
     def destroy(self) -> None:
+        self._cancel_realign()
         if self._resize_id is not None:
             try:
                 self.after_cancel(self._resize_id)
