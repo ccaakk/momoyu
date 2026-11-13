@@ -31,6 +31,7 @@ class MindConfigTests(unittest.TestCase):
         self.assertEqual(cfg["pool_cooldown_min"], 30)
         self.assertNotIn("pool_supplement_per_day", cfg)
         self.assertEqual(cfg["heartbeat_per_day"], 2)
+        self.assertEqual(cfg["thought_interval_s"], 60)
         self.assertEqual(cfg["quiet_start"], "23:00")
         self.assertEqual(cfg["quiet_end"], "07:00")
         self.assertEqual(cfg["config_version"], pet_mind.MIND_CONFIG_VERSION)
@@ -53,6 +54,17 @@ class MindConfigTests(unittest.TestCase):
         self.assertEqual(
             pet_mind.clean_mind_config({"pool_supplement_per_day": 0})
             ["pool_cooldown_min"], 30)
+        self.assertEqual(
+            pet_mind.clean_mind_config({"thought_interval_s": 9})
+            ["thought_interval_s"], 10)
+        self.assertEqual(
+            pet_mind.clean_mind_config({"thought_interval_s": 3601})
+            ["thought_interval_s"], 3600)
+        self.assertEqual(
+            pet_mind.clean_mind_config({"thought_interval_s": "abc"})
+            ["thought_interval_s"], 60)
+        self.assertEqual(
+            pet_mind.clean_mind_config({})["thought_interval_s"], 60)
 
     def test_invalid_quiet_hours_fall_back_individually(self):
         cfg = pet_mind.clean_mind_config({
@@ -62,9 +74,11 @@ class MindConfigTests(unittest.TestCase):
 
     def test_with_enabled_preserves_other_settings(self):
         cfg = pet_mind.with_enabled(
-            {"enabled": True, "heartbeat_per_day": 4}, False)
+            {"enabled": True, "heartbeat_per_day": 4,
+             "thought_interval_s": 120}, False)
         self.assertFalse(cfg["enabled"])
         self.assertEqual(cfg["heartbeat_per_day"], 4)
+        self.assertEqual(cfg["thought_interval_s"], 120)
         self.assertTrue(pet_mind.with_enabled(cfg, True)["enabled"])
 
     def test_string_booleans(self):
@@ -599,6 +613,48 @@ class RateLimitTests(unittest.TestCase):
                 state, f"第{index}句", "thought", NOW)
         self.assertTrue(pet_mind.rate_limit_ok(
             state, "thought", NOW + timedelta(seconds=60), cfg))
+
+    def test_thought_limits_follow_config(self):
+        limits = pet_mind.rate_limits_for(
+            "thought", {"thought_interval_s": 15})
+        self.assertEqual(limits.min_gap_s, 15)
+        self.assertIsNone(limits.per_hour)
+        self.assertIsNone(limits.per_day)
+        self.assertEqual(
+            pet_mind.rate_limits_for("thought", None).min_gap_s, 60)
+
+    def test_heartbeat_limits_ignore_thought_interval(self):
+        limits = pet_mind.rate_limits_for(
+            "heartbeat",
+            {"heartbeat_per_day": 4, "thought_interval_s": 10})
+        self.assertEqual(limits.min_gap_s, 3600)
+        self.assertEqual(limits.per_hour, 1)
+        self.assertEqual(limits.per_day, 4)
+
+    def test_thought_min_gap_uses_custom_interval(self):
+        state = pet_mind.note_spoken(mind(), "一句", "thought", NOW)
+
+        fast = pet_mind.clean_mind_config({"thought_interval_s": 10})
+        self.assertFalse(pet_mind.rate_limit_ok(
+            state, "thought", NOW + timedelta(seconds=9), fast))
+        self.assertTrue(pet_mind.rate_limit_ok(
+            state, "thought", NOW + timedelta(seconds=10), fast))
+
+        slow = pet_mind.clean_mind_config({"thought_interval_s": 120})
+        self.assertFalse(pet_mind.rate_limit_ok(
+            state, "thought", NOW + timedelta(seconds=119), slow))
+        self.assertTrue(pet_mind.rate_limit_ok(
+            state, "thought", NOW + timedelta(seconds=120), slow))
+
+    def test_min_gap_wait_s(self):
+        cfg = pet_mind.clean_mind_config({"thought_interval_s": 100})
+        state = pet_mind.note_spoken(mind(), "一句", "thought", NOW)
+        self.assertAlmostEqual(pet_mind.min_gap_wait_s(
+            state, "thought", NOW + timedelta(seconds=40), cfg), 60.0)
+        self.assertEqual(pet_mind.min_gap_wait_s(
+            state, "thought", NOW + timedelta(seconds=101), cfg), 0.0)
+        self.assertEqual(pet_mind.min_gap_wait_s(
+            mind(), "thought", NOW, cfg), 0.0)
 
 
 class PoolCooldownTests(unittest.TestCase):

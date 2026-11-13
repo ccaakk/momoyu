@@ -17,7 +17,7 @@ from typing import Any, Mapping
 
 MIND_SCHEMA = 4
 MIND_VERSION = 4
-MIND_CONFIG_VERSION = 5
+MIND_CONFIG_VERSION = 6
 POOL_SCHEMA = 3
 POOL_VERSION = 3
 USED_SCHEMA = 1
@@ -64,10 +64,17 @@ DEFAULT_MIND_CONFIG = {
     "expressions": True,
     "auto_pool_supplement": True,
     "pool_cooldown_min": 30,
+    "thought_interval_s": 60,
 }
 
+# 碎碎念（thought）最小间隔：秒，默认 60 保持旧行为
+DEFAULT_THOUGHT_INTERVAL_S = 60
+THOUGHT_INTERVAL_MIN_S = 10
+THOUGHT_INTERVAL_MAX_S = 3600
+
 # 只保留最小间隔：日常说话不再有每小时/每天上限
-THOUGHT_LIMITS = RateLimits(min_gap_s=60, per_hour=None, per_day=None)
+THOUGHT_LIMITS = RateLimits(min_gap_s=DEFAULT_THOUGHT_INTERVAL_S,
+                            per_hour=None, per_day=None)
 HEARTBEAT_LIMITS = RateLimits(min_gap_s=3600, per_hour=1, per_day=2)
 EXPRESSION_MIN_GAP_S = 120
 
@@ -221,6 +228,9 @@ def clean_mind_config(raw: Any) -> dict[str, Any]:
         source.get("heartbeat_per_day"), 2, 0, 10)
     cfg["heartbeat_idle_min"] = _as_int(
         source.get("heartbeat_idle_min"), 5, 1, 60)
+    cfg["thought_interval_s"] = _as_int(
+        source.get("thought_interval_s"), cfg["thought_interval_s"],
+        THOUGHT_INTERVAL_MIN_S, THOUGHT_INTERVAL_MAX_S)
     cfg["config_version"] = MIND_CONFIG_VERSION
 
     start = parse_clock_minutes(source.get("quiet_start"), 23 * 60)
@@ -971,7 +981,18 @@ def rate_limits_for(kind: str, cfg: Any) -> RateLimits:
             min_gap_s=HEARTBEAT_LIMITS.min_gap_s,
             per_hour=HEARTBEAT_LIMITS.per_hour,
             per_day=cleaned["heartbeat_per_day"])
-    return THOUGHT_LIMITS
+    return RateLimits(
+        min_gap_s=cleaned["thought_interval_s"],
+        per_hour=None, per_day=None)
+
+
+def min_gap_wait_s(state: dict, kind: str, now: datetime, cfg: Any) -> float:
+    """距离最小间隔放行还剩多少秒；无历史记录返回 0。"""
+    limits = rate_limits_for(kind, cfg)
+    last = _parse_iso((state.get("last_events") or {}).get(kind))
+    if last is None:
+        return 0.0
+    return max(0.0, limits.min_gap_s - (now - last).total_seconds())
 
 
 def rate_limit_ok(state: dict, kind: str, now: datetime, cfg: Any) -> bool:

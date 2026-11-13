@@ -1728,14 +1728,14 @@ class BigFishPet(tk.Toplevel):
                          command=lambda: self.app.root.after(
                              20, self._generate_ai_quotes))
         if self._pool_generating:
-            mind_label, mind_state = "正在整理当前时段素材…", "disabled"
+            mind_label, mind_state = "正在整理当前时段碎碎念…", "disabled"
         elif ready and companion_on:
-            mind_label, mind_state = "生成当前时段内心素材…", "normal"
+            mind_label, mind_state = "生成当前时段碎碎念…", "normal"
         elif ready:
             mind_label, mind_state = (
-                "生成当前时段内心素材…（陪伴已关闭）", "disabled")
+                "生成当前时段碎碎念…（陪伴已关闭）", "disabled")
         else:
-            mind_label = "生成当前时段内心素材…（需先配置 AI）"
+            mind_label = "生成当前时段碎碎念…（需先配置 AI）"
             mind_state = "disabled"
         menu.add_command(
             label=mind_label, state=mind_state,
@@ -2287,22 +2287,32 @@ class BigFishPet(tk.Toplevel):
         self._save_mind_if_due(now)
         self._maybe_supplement_pool(now, state)
 
-        if not self._can_speak_now():
+        speech_gap = min(MIND_SPEECH_QUIET_S, cfg["thought_interval_s"])
+        if not self._can_speak_now(speech_gap):
             self._maybe_express_mood(now)
-            self._schedule(self._mind_retry_delay(), self._mind_tick)
+            self._schedule(
+                self._mind_retry_delay(speech_gap), self._mind_tick)
             return
 
+        thought_wait_s = None
         spoke = False
         if self._should_heartbeat(now, state):
             self._start_heartbeat(now, state)
             spoke = True
         elif pet_mind.rate_limit_ok(self._mind, "thought", now, cfg):
             spoke = self._speak_thought(now, state)
+        else:
+            thought_wait_s = pet_mind.min_gap_wait_s(
+                self._mind, "thought", now, cfg)
         if not spoke:
             self._maybe_express_mood(now)
-        self._schedule(random.randint(15000, 30000), self._mind_tick)
+        delay_ms = random.randint(15000, 30000)
+        if thought_wait_s is not None:
+            delay_ms = min(
+                delay_ms, max(1000, int(thought_wait_s * 1000) + 300))
+        self._schedule(delay_ms, self._mind_tick)
 
-    def _mind_retry_delay(self):
+    def _mind_retry_delay(self, min_gap_s=MIND_SPEECH_QUIET_S):
         """临时阻塞（气泡/动作/静默窗口）就尽快重试；窗口类阻塞按常规间隔。"""
         normal = random.randint(15000, 30000)
         dlg = self._chat_dialog
@@ -2322,13 +2332,13 @@ class BigFishPet(tk.Toplevel):
             return normal
         if self._anim != "idle":
             return random.randint(3000, 6000)
-        quiet_left = MIND_SPEECH_QUIET_S - (
+        quiet_left = min_gap_s - (
             time.monotonic() - self._last_any_bubble_at)
         if quiet_left > 0:
             return int(min(15000, max(1500, quiet_left * 1000)))
         return normal
 
-    def _can_speak_now(self):
+    def _can_speak_now(self, min_gap_s=MIND_SPEECH_QUIET_S):
         try:
             if self.cv.find_withtag("bubble"):
                 return False
@@ -2351,7 +2361,7 @@ class BigFishPet(tk.Toplevel):
                                is not None)):
             return False
         return (time.monotonic() - self._last_any_bubble_at
-                ) >= MIND_SPEECH_QUIET_S
+                ) >= min_gap_s
 
     def _speak_thought(self, now, state):
         text = pet_mind.select_thought(
@@ -2517,7 +2527,7 @@ class BigFishPet(tk.Toplevel):
             return
         if not self._mind_config()["enabled"]:
             if not auto:
-                self._say("先打开「陪伴」再生成内心素材吧～", priority=1)
+                self._say("先打开「陪伴」再生成碎碎念吧～", priority=1)
             return
         cfg = pet_ai.clean_ai_config(self.app.cfg.get("ai"))
         if not pet_ai.is_ai_ready(cfg):
@@ -2542,7 +2552,7 @@ class BigFishPet(tk.Toplevel):
         if not auto:
             self._say(
                 f"正在整理「{pet_ai.STATE_CN.get(state, state)}」"
-                "内心素材…", priority=1)
+                "碎碎念…", priority=1)
         threading.Thread(
             target=self._mind_pool_worker,
             args=(cfg, dict(self._ai_meta), token, auto,
@@ -2558,7 +2568,7 @@ class BigFishPet(tk.Toplevel):
             self._mind_queue.put(("pool_err", token, str(exc), auto))
         except Exception:
             self._mind_queue.put(
-                ("pool_err", token, "生成内心素材失败", auto))
+                ("pool_err", token, "生成碎碎念失败", auto))
         else:
             self._mind_queue.put(("pool_ok", token, auto, pool))
 
@@ -2608,9 +2618,9 @@ class BigFishPet(tk.Toplevel):
                     if merged:
                         self._mind_pool = merged
                     if not auto and ok:
-                        self._say("内心素材已更新～", priority=1)
+                        self._say("碎碎念已更新～", priority=1)
                     elif not auto:
-                        self._say("素材已生效，但缓存写入失败", priority=1)
+                        self._say("碎碎念已生效，但缓存写入失败", priority=1)
                 elif kind == "pool_err":
                     self._pool_generating = False
                     if not msg[3]:
@@ -4143,12 +4153,23 @@ class SettingsDialog(tk.Toplevel):
         section("桌宠陪伴（大部分行为不消耗 Token）")
         mind_cfg = pet_mind.clean_mind_config(c.get("mind"))
         self.mind_enabled_var = tk.BooleanVar(value=bool(mind_cfg["enabled"]))
-        tk.Checkbutton(body, text="启用陪伴（心情 / 好感 / 内心独白）",
+        tk.Checkbutton(body, text="启用陪伴（心情 / 好感 / 碎碎念）",
                        variable=self.mind_enabled_var, fg=FG, bg=BG,
                        selectcolor="#2a2f38", activebackground=BG,
                        activeforeground=FG,
                        font=("Microsoft YaHei UI", 9)).pack(
                            anchor="w", pady=(2, 0))
+
+        f = row("碎碎念")
+        self.mind_thought_interval_var = tk.StringVar(
+            value=str(mind_cfg["thought_interval_s"]))
+        tk.Spinbox(f, from_=pet_mind.THOUGHT_INTERVAL_MIN_S,
+                   to=pet_mind.THOUGHT_INTERVAL_MAX_S,
+                   textvariable=self.mind_thought_interval_var,
+                   width=5, bg="#2a2f38", fg=FG, buttonbackground="#3a4048",
+                   insertbackground=FG, relief="flat").pack(side="left")
+        tk.Label(f, text=" 秒一次（10~3600）", fg=GRAY, bg=BG,
+                 font=("Microsoft YaHei UI", 8)).pack(side="left")
 
         # 监控管理（健康提醒）
         f = row("监控管理")
@@ -4202,7 +4223,7 @@ class SettingsDialog(tk.Toplevel):
         self.mind_supplement_var = tk.BooleanVar(
             value=bool(mind_cfg["auto_pool_supplement"]))
         tk.Checkbutton(
-            body, text="素材不足时自动补充（每个时段独立冷却，用完后复用已用素材）",
+            body, text="碎碎念不足时自动补充（每个时段独立冷却，用完后复用已用碎碎念）",
             variable=self.mind_supplement_var, fg=FG, bg=BG,
             selectcolor="#2a2f38", activebackground=BG,
             activeforeground=FG,
@@ -4221,7 +4242,7 @@ class SettingsDialog(tk.Toplevel):
         f.pack(fill="x", pady=(4, 0))
         pet_open = pet_window_open(self.app)
         self.mind_pool_btn = tk.Button(
-            f, text="生成内心素材…", width=14, relief="flat",
+            f, text="生成碎碎念…", width=14, relief="flat",
             bg="#3a4048", fg=FG, command=self._generate_mind_pool)
         self.mind_pool_btn.pack(side="left")
         if not pet_open:
@@ -4235,13 +4256,13 @@ class SettingsDialog(tk.Toplevel):
         self.mind_status_lbl.pack(side="left", padx=(8, 0))
         if not pet_open:
             self.mind_status_lbl.config(
-                text="桌宠未打开，打开桌宠后才能生成内心素材")
+                text="桌宠未打开，打开桌宠后才能生成碎碎念")
         self._mind_queue = queue.Queue()
         self._mind_poll = None
         self._mind_busy = False
 
-        tk.Label(body, text="内心素材按角色存入未用池，说过的进入已用回收池；"
-                            "保留 30 天、各最多 400 条；未用素材不足时只补充"
+        tk.Label(body, text="碎碎念按角色存入未用池，说过的进入已用回收池；"
+                            "保留 30 天、各最多 400 条；未用碎碎念不足时只补充"
                             "当前时段 + common（每次 10 条），每个时段独立冷却；"
                             "用完后按最久未用顺序复用，最后使用内置台词。"
                             "情绪反馈每次 ≤120 tokens；其余全部本地完成。",
@@ -4609,7 +4630,7 @@ class SettingsDialog(tk.Toplevel):
         self.mind_pool_btn.config(state="disabled")
         state_name = pet_ai.STATE_CN.get(state, state)
         self.mind_status_lbl.config(
-            text=f"正在生成「{state_name}」内心素材…", fg=ACCENT)
+            text=f"正在生成「{state_name}」碎碎念…", fg=ACCENT)
         self._mind_pending_meta = meta
         self._mind_pending_mind = dict(mind)
         self._mind_pending_model = str(cfg.get("model") or "")
@@ -4686,7 +4707,7 @@ class SettingsDialog(tk.Toplevel):
 
     def _reset_mind_state(self):
         if not messagebox.askyesno(
-                "WorkTimer", "重置当前桌宠的心情、好感和内心记录？",
+                "WorkTimer", "重置当前桌宠的心情、好感和碎碎念记录？",
                 parent=self):
             return
         meta = self.app._pet_meta()
@@ -4793,11 +4814,24 @@ class SettingsDialog(tk.Toplevel):
                 "安静时段请使用 HH:MM，例如 23:00 - 07:00",
                 parent=self)
             return
+        try:
+            thought_interval = int(
+                self.mind_thought_interval_var.get().strip())
+            if not (pet_mind.THOUGHT_INTERVAL_MIN_S
+                    <= thought_interval
+                    <= pet_mind.THOUGHT_INTERVAL_MAX_S):
+                raise ValueError
+        except ValueError:
+            messagebox.showwarning(
+                "WorkTimer", "碎碎念间隔请填 10~3600 的整数（秒）",
+                parent=self)
+            return
         mind_cfg = pet_mind.clean_mind_config({
             "enabled": bool(self.mind_enabled_var.get()),
             "ai_heartbeat_enabled": bool(self.mind_heartbeat_var.get()),
             "heartbeat_per_day": self.mind_heartbeat_day_var.get(),
             "heartbeat_idle_min": self.mind_idle_var.get(),
+            "thought_interval_s": thought_interval,
             "quiet_start": quiet_start,
             "quiet_end": quiet_end,
             "auto_pool_supplement": bool(self.mind_supplement_var.get()),
@@ -5685,7 +5719,7 @@ class PetdexDialog(tk.Toplevel):
         choice = messagebox.askyesnocancel(
             "WorkTimer",
             f"删除「{display}」？\n\n"
-            "是：删除桌宠，并删除聊天记录、长期记忆、台词和内心素材缓存\n"
+            "是：删除桌宠，并删除聊天记录、长期记忆、台词和碎碎念缓存\n"
             "否：仅删除桌宠，保留缓存\n"
             "取消：不删除任何内容",
             parent=self, default="cancel")
