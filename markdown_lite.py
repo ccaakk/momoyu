@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import html
 import re
+import unicodedata
 import urllib.parse
 from dataclasses import dataclass
 
@@ -35,6 +36,66 @@ class Block:
     marker: str = ""                 # 列表符号："•" 或 "1."
     lang: str = ""                   # 代码块语言
     text: str = ""                   # code / table 原文
+
+
+# ---------------------------------------------------------------- 表格布局
+
+def display_width(text: str) -> int:
+    """文本的显示宽度：ASCII 记 1，全角/CJK 记 2，Tab 记 4。"""
+    width = 0
+    for ch in text:
+        if ch == "\t":
+            width += 4
+        elif unicodedata.east_asian_width(ch) in ("W", "F"):
+            width += 2
+        else:
+            width += 1
+    return width
+
+
+def split_table_row(line: str) -> list[str]:
+    """把表格行切成单元格：剥首尾 `|`，按 `|` 切并去掉两侧空白。"""
+    s = str(line or "").strip()
+    if s.startswith("|"):
+        s = s[1:]
+    if s.endswith("|"):
+        s = s[:-1]
+    return [cell.strip() for cell in s.split("|")]
+
+
+def _pad_to(text: str, width: int) -> str:
+    """按显示宽度右侧补空格到指定宽度（CJK 占两格）。"""
+    gap = width - display_width(text)
+    return text + " " * gap if gap > 0 else text
+
+
+def table_layout(rows, *, min_width=3, pad=1) -> list[str]:
+    """把切好的单元格行渲染成等宽对齐的文本行。
+
+    返回：第 0 行表头、第 1 行 ASCII ``-`` 分隔线、其余数据行。
+    分隔线不用 ``─``，部分等宽字体把它当 ambiguous 宽度渲染，会错位。
+    """
+    rows = [list(row) for row in rows]
+    if not rows:
+        return []
+    n_cols = max(len(row) for row in rows)
+    widths = [min_width] * n_cols
+    for row in rows:
+        for i, cell in enumerate(row):
+            widths[i] = max(widths[i], display_width(str(cell)))
+
+    def render(row) -> str:
+        cells = []
+        for i in range(n_cols):
+            cell = str(row[i]) if i < len(row) else ""
+            cells.append(_pad_to(cell, widths[i]))
+        return (" " * pad).join(cells)
+
+    lines = [render(rows[0])]
+    lines.append("-" * (sum(widths) + pad * (n_cols - 1)))
+    for row in rows[1:]:
+        lines.append(render(row))
+    return lines
 
 
 # ---------------------------------------------------------------- 行内解析

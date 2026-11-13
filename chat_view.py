@@ -11,10 +11,10 @@ from __future__ import annotations
 import math
 import tkinter as tk
 import tkinter.font as tkfont
-import unicodedata
 import webbrowser
 
 import markdown_lite
+from markdown_lite import display_width as _display_width
 from chat_theme import ChatTheme  # noqa: F401  (re-export 保持旧构造法可用)
 
 
@@ -23,18 +23,6 @@ def rr_points(x1, y1, x2, y2, r):
     return [x1 + r, y1, x2 - r, y1, x2, y1, x2, y1 + r,
             x2, y2 - r, x2, y2, x2 - r, y2, x1 + r, y2,
             x1, y2, x1, y2 - r, x1, y1 + r, x1, y1]
-
-
-def _display_width(text: str) -> int:
-    width = 0
-    for ch in text:
-        if ch == "\t":
-            width += 4
-        elif unicodedata.east_asian_width(ch) in ("W", "F"):
-            width += 2
-        else:
-            width += 1
-    return width
 
 
 class MarkdownText(tk.Text):

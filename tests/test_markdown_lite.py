@@ -140,5 +140,47 @@ class StreamingPrefixTests(unittest.TestCase):
                         (text, span))
 
 
+class TableFunctionTests(unittest.TestCase):
+    def test_split_table_row_strips_pipes_and_spaces(self):
+        self.assertEqual(markdown_lite.split_table_row("| a | b |"), ["a", "b"])
+        self.assertEqual(markdown_lite.split_table_row("a | bb"), ["a", "bb"])
+        self.assertEqual(markdown_lite.split_table_row("| 单 | 元 |"),
+                         ["单", "元"])
+
+    def test_table_layout_ascii_alignment(self):
+        lines = markdown_lite.table_layout([["a", "bb"], ["ccc", "d"]])
+        self.assertEqual(lines[0], "a   bb ")
+        self.assertEqual(lines[1], "-" * 7)
+        self.assertEqual(lines[2], "ccc d  ")
+
+    def test_table_layout_cjk_width_counts_double(self):
+        lines = markdown_lite.table_layout([["名称", "值"], ["x", "yes"]])
+        # 第 0 列宽 = max(3, 名称=4, x=1) = 4；第 1 列 = max(3, 值=2, yes=3) = 3
+        for line in lines:
+            self.assertEqual(markdown_lite.display_width(line), 8, line)
+        self.assertEqual(lines[1], "-" * 8)
+
+    def test_table_layout_single_column_and_empty(self):
+        self.assertEqual(
+            markdown_lite.table_layout([["a"], ["bb"]]), ["a  ", "---", "bb "])
+        self.assertEqual(markdown_lite.table_layout([]), [])
+
+    def test_table_layout_keeps_inner_spaces_and_min_width(self):
+        lines = markdown_lite.table_layout([["a b", "c"]])
+        self.assertEqual(lines[0], "a b c  ")
+        self.assertEqual(lines[1], "-" * 7)
+
+    def test_display_width_tab_cjk_ascii(self):
+        self.assertEqual(markdown_lite.display_width("\t"), 4)
+        self.assertEqual(markdown_lite.display_width("中"), 2)
+        self.assertEqual(markdown_lite.display_width("ab"), 2)
+        self.assertEqual(markdown_lite.display_width("a中b"), 4)
+        self.assertEqual(markdown_lite.display_width(""), 0)
+
+    def test_chat_view_reuses_display_width(self):
+        import chat_view
+        self.assertIs(chat_view._display_width, markdown_lite.display_width)
+
+
 if __name__ == "__main__":
     unittest.main()
