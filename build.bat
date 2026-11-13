@@ -1,9 +1,9 @@
 @echo off
 rem WorkTimer 一键打包脚本：生成 dist\WorkTimer.exe
 cd /d %~dp0
-py -3.11 -c "import PIL" 2>nul
+py -3.11 -c "import PIL, pygments" 2>nul
 if errorlevel 1 (
-  echo [错误] 缺少 Pillow，请先运行: py -3.11 -m pip install -r requirements.txt
+  echo [错误] 缺少 Pillow 或 Pygments，请先运行: py -3.11 -m pip install -r requirements.txt
   pause
   exit /b 1
 )

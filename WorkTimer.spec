@@ -1,12 +1,18 @@
 # -*- mode: python ; coding: utf-8 -*-
 
+from PyInstaller.utils.hooks import collect_submodules
+
+# Pygments 的 lexer/style 由运行时 importlib 动态加载，静态分析收不全
+hiddenimports = (collect_submodules('pygments.lexers')
+                 + collect_submodules('pygments.styles')
+                 + ['PIL.WebPImagePlugin'])
 
 a = Analysis(
     ['work_timer.py'],
     pathex=[],
     binaries=[],
     datas=[('assets/girl', 'assets/girl')],
-    hiddenimports=['PIL.WebPImagePlugin'],
+    hiddenimports=hiddenimports,
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
