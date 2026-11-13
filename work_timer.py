@@ -2240,9 +2240,9 @@ class PetChatDialog(tk.Toplevel):
         except tk.TclError:
             pass
 
-    def _set_status(self, text, color=GRAY):
+    def _set_status(self, text, color=None):
         try:
-            self.status_lbl.config(text=text, fg=color)
+            self.status_lbl.config(text=text, fg=color or self._theme.gray)
         except tk.TclError:
             pass
 
@@ -2281,7 +2281,7 @@ class PetChatDialog(tk.Toplevel):
         self._append("user", text)
         self._busy = True
         self.send_btn.config(state="disabled")
-        self._set_status(f"{self._name} 正在思考…", ACCENT)
+        self._set_status(f"{self._name} 正在思考…", self._theme.accent)
         self._gen += 1
         gen = self._gen
         self._reset_stream_state()
@@ -2528,7 +2528,7 @@ class PetChatDialog(tk.Toplevel):
         if gen != self._gen:
             return
         if kind == "status":
-            self._set_status(msg[2], ACCENT)
+            self._set_status(msg[2], self._theme.accent)
             return
         if kind == "hint":
             self._append("hint", str(msg[2]))
@@ -2665,7 +2665,7 @@ class PetChatDialog(tk.Toplevel):
             self.clear_btn.config(state="disabled")
         except tk.TclError:
             pass
-        self._set_status("正在压缩并保存记忆…", ACCENT)
+        self._set_status("正在压缩并保存记忆…", self._theme.accent)
         threading.Thread(target=self._save_worker,
                          args=(token, cancel, snapshot),
                          daemon=True).start()
