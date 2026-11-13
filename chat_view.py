@@ -21,6 +21,10 @@ from chat_theme import ChatTheme  # noqa: F401  (re-export 保持旧构造法可
 # 「复制」点击后的反馈色（两主题通用）
 _COPY_FLASH_FG = "#6ee7a0"
 
+# 流式期间超过这个字符数的代码块不做 token 级高亮（重插数千个 run 会
+# 超过 40ms 打字机预算），final 渲染时再一次性全量高亮
+_STREAM_HIGHLIGHT_MAX = 1200
+
 _TABLE_FAMILIES: set[str] | None = None
 
 
@@ -219,6 +223,7 @@ class MarkdownText(tk.Text):
         self.reflow(measure=final)
 
     def _render_blocks(self, blocks) -> None:
+        last = len(blocks) - 1
         for index, block in enumerate(blocks):
             if index:
                 self.insert("end", "\n")
@@ -227,7 +232,14 @@ class MarkdownText(tk.Text):
                 tag = f"h{min(6, max(1, block.level))}"
                 self._insert_spans(block.spans, (tag,))
             elif kind == "code":
-                self._insert_code_block(block)
+                # 流式时只高亮「已闭合」的代码块，尾部未闭合的保持纯色；
+                # 闭合块的文本不会再变，highlight_code 的缓存使其零成本。
+                # 超大块流式期间也保持纯色（见 _STREAM_HIGHLIGHT_MAX）。
+                closed = (self._final or index < last
+                          or self._raw.rstrip().endswith(("```", "~~~")))
+                highlight = closed and (self._final
+                                        or len(block.text) <= _STREAM_HIGHLIGHT_MAX)
+                self._insert_code_block(block, highlight=highlight)
             elif kind == "table":
                 self._render_table(block)
             elif kind == "list_item":
@@ -242,7 +254,7 @@ class MarkdownText(tk.Text):
             else:
                 self._insert_spans(block.spans, ("para",))
 
-    def _insert_code_block(self, block) -> None:
+    def _insert_code_block(self, block, *, highlight: bool = False) -> None:
         """代码块：首行「语言名 + 复制」工具栏，正文走 codeblock tag。"""
         lang = code_highlight.lang_display(block.lang)
         self.insert("end", " ", "codebar")
@@ -250,7 +262,35 @@ class MarkdownText(tk.Text):
             self.insert("end", lang + "  ", "codebar_lang")
         self.insert("end", "复制", self._new_copy_tag(block.text))
         self.insert("end", "\n", "codebar")
-        self.insert("end", block.text, "codeblock")
+        if highlight:
+            for run in code_highlight.highlight_code(
+                    block.text, block.lang, self.theme.code_style):
+                self.insert("end", run.text,
+                            ("codeblock", self._code_run_tag(run)))
+        else:
+            self.insert("end", block.text, "codeblock")
+
+    def _code_run_tag(self, run) -> str:
+        """为 (颜色, 粗, 斜) 组合惰性创建/复用动态高亮 tag。
+
+        颜色为空串的 run 直接用基础 codeblock tag（继承默认前景）。
+        """
+        if not run.color and not run.bold and not run.italic:
+            return "codeblock"
+        color = run.color.lstrip("#") or "plain"
+        name = f"code_c{color}{'_b' if run.bold else ''}{'_i' if run.italic else ''}"
+        if name not in self._code_tags:
+            family, size = self.theme.code_font[0], self.theme.code_font[1]
+            flags = ""
+            if run.bold:
+                flags += "bold "
+            if run.italic:
+                flags += "italic"
+            font = ((family, size, flags.strip())
+                    if flags else (family, size))
+            self.tag_configure(name, foreground=run.color or None, font=font)
+            self._code_tags.add(name)
+        return name
 
     def _render_table(self, block) -> None:
         """表格：等宽字体按显示宽度（CJK 记 2）对齐成纯文本列。"""
