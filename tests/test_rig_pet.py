@@ -317,6 +317,22 @@ class RigBakeTests(unittest.TestCase):
             expr_wave = skin.expression_resolver(wave_key, "smile")
             self.assertIn(expr_wave, skin.frames)
 
+    def test_optional_part_without_texture_is_skipped(self):
+        with tempfile.TemporaryDirectory() as root:
+            write_rig_skin(root)
+            template = rig_template()
+            template["bones"].append(
+                {"id": "arm_r_lower", "parent": "torso", "at": [0.63, 0.43]})
+            template["parts"].append(
+                {"id": "arm_r_lower", "bone": "arm_r_lower", "z": 23,
+                 "optional": True})
+            with open(os.path.join(root, "template.json"), "w",
+                      encoding="utf-8") as f:
+                json.dump(template, f, ensure_ascii=False)
+            skin = pet_skin.load_skin(root)
+        self.assertEqual(len(skin.idle_keys), 6)
+        self.assertNotEqual(skin.frames["rig_idle_0"].getpixel((120, 160)), MAGIC)
+
     def test_expression_missing_texture_degrades_to_base(self):
         with tempfile.TemporaryDirectory() as root:
             write_rig_skin(root)
