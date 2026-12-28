@@ -304,34 +304,54 @@ def _is_flat_name(name: Any) -> bool:
 
 
 def _validate_render(render: Any) -> None:
-    """校验 2.5D rig 的 render 描述；动作表皮肤没有 render 字段。"""
+    """校验 rig / atlas 渲染描述；动作表皮肤没有 render 字段。"""
     if render is None:
         return
     if not isinstance(render, dict):
         raise SkinError("render 必须是对象")
-    if render.get("kind") != "rig":
-        raise SkinError(f"不支持的 render.kind：{render.get('kind')}")
+    kind = render.get("kind")
+    if kind not in ("rig", "atlas"):
+        raise SkinError(f"不支持的 render.kind：{kind}")
     if render.get("version") != 1:
-        raise SkinError("仅支持 render.version=1 的 2.5D 皮肤")
+        raise SkinError(f"仅支持 render.version=1 的 {kind} 皮肤")
     files = render.get("files")
     if not isinstance(files, list) or not files or len(files) > 512:
         raise SkinError("render.files 必须是非空文件列表")
     for name in files:
         if not _is_flat_name(name) or name == "pet.json":
             raise SkinError(f"render.files 文件名非法：{name}")
-    for key in ("rig", "template"):
-        name = render.get(key)
-        if not _is_flat_name(name) or name == "pet.json":
-            raise SkinError(f"render.{key} 文件名非法")
-        if name not in files:
-            raise SkinError(f"render.files 缺少 {key} 文件")
-    for key in ("actions", "expressions"):
-        value = render.get(key)
-        if value is None:
-            continue
-        if (not isinstance(value, list)
-                or not all(isinstance(v, str) and v for v in value)):
-            raise SkinError(f"render.{key} 必须是字符串列表")
+    if kind == "rig":
+        for key in ("rig", "template"):
+            name = render.get(key)
+            if not _is_flat_name(name) or name == "pet.json":
+                raise SkinError(f"render.{key} 文件名非法")
+            if name not in files:
+                raise SkinError(f"render.files 缺少 {key} 文件")
+        for key in ("actions", "expressions"):
+            value = render.get(key)
+            if value is None:
+                continue
+            if (not isinstance(value, list)
+                    or not all(isinstance(v, str) and v for v in value)):
+                raise SkinError(f"render.{key} 必须是字符串列表")
+    else:
+        refs = (("manifest", (".json",)), ("atlas", (".webp", ".png")))
+        for key, suffixes in refs:
+            name = render.get(key)
+            if not _is_flat_name(name) or name == "pet.json":
+                raise SkinError(f"render.{key} 文件名非法")
+            if name not in files:
+                raise SkinError(f"render.files 缺少 {key} 文件")
+            if not name.endswith(suffixes):
+                raise SkinError(f"render.{key} 文件类型非法")
+        value = render.get("actions")
+        if value is not None and (not isinstance(value, list)
+                                  or not all(isinstance(v, str) and v
+                                             for v in value)):
+            raise SkinError("render.actions 必须是字符串列表")
+        tracks = render.get("tracks")
+        if tracks is not None and not isinstance(tracks, dict):
+            raise SkinError("render.tracks 必须是对象")
     for key in ("idle_step_ms",):
         value = render.get(key)
         if value is not None and not isinstance(value, (int, float)):
@@ -343,7 +363,6 @@ def _validate_render(render: Any) -> None:
         for name, value in steps.items():
             if not isinstance(value, (int, float)):
                 raise SkinError(f"render.action_steps_ms.{name} 必须是数字")
-
 
 def _validate_manifest(m: dict[str, Any]) -> None:
     if int(m.get("schema", 0)) != 1:
@@ -428,8 +447,8 @@ def _fingerprint(skin_dir: str, manifest: dict[str, Any]) -> tuple:
         except (OSError, SkinError):
             parts.append(("mini", None))
     render = manifest.get("render")
-    if isinstance(render, dict) and render.get("kind") == "rig":
-        for name in sorted(str(n) for n in (render.get("files") or [])):
+    if isinstance(render, dict) and isinstance(render.get("files"), list):
+        for name in sorted(str(n) for n in render["files"]):
             try:
                 parts.append((f"render:{name}",
                               os.path.getmtime(_safe_join(skin_dir, name))))

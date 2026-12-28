@@ -33,7 +33,7 @@ DEFAULT_BASE_URL = "https://111.229.212.231"
 ENV_BASE_URL = "WORKTIMER_FITTING_BASE_URL"
 ENV_TOKEN = "WORKTIMER_FITTING_TOKEN"
 UA = "WorkTimer/1.0 (fitting-room pet client)"
-TIMEOUT = 20.0
+TIMEOUT = 300.0
 MAX_JSON_BYTES = 2 * 1024 * 1024
 MAX_BUNDLE_BYTES = 32 * 1024 * 1024
 MAX_MEMBER_BYTES = 32 * 1024 * 1024
@@ -48,6 +48,8 @@ _ACTION_LABELS = {
     "waiting": "等待",
     "run_left": "向左跑",
     "run_right": "向右跑",
+    "running-left": "向左跑",
+    "running-right": "向右跑",
     "review": "张望",
     "failed": "沮丧",
     "running": "忙碌",
@@ -285,6 +287,13 @@ class SkinSummary:
                 parts.append("表情 " + "/".join(
                     _EXPRESSION_LABELS.get(n, n) for n in self.expressions))
             return " · ".join(parts)
+        if self.render_kind == "atlas":
+            parts = ["动作图集（8×9）"]
+            names = [n for n in self.render_actions if n != "idle"]
+            if names:
+                parts.append("动作 " + "/".join(
+                    _ACTION_LABELS.get(n, n) for n in names))
+            return " · ".join(parts)
         parts: list[str] = []
         if self.idle_cycle:
             parts.append(f"待机 {len(self.idle_cycle)} 帧")
@@ -322,8 +331,8 @@ def _parse_skin(item: Any) -> SkinSummary | None:
     render_kind = ""
     render_actions: tuple[str, ...] = ()
     expressions: tuple[str, ...] = ()
-    if isinstance(render, dict) and render.get("kind") == "rig":
-        render_kind = "rig"
+    if isinstance(render, dict) and render.get("kind") in ("rig", "atlas"):
+        render_kind = str(render.get("kind"))
         acts = render.get("actions")
         if isinstance(acts, list):
             render_actions = tuple(str(a) for a in acts if isinstance(a, str) and a)
@@ -526,20 +535,25 @@ def install_skin(bundle: bytes, root: str | None = None,
                     f"皮肤清单里的图标文件名非法：{mini[:80]}")
             expected.add(safe)
         render = manifest.get("render")
-        if isinstance(render, dict) and render.get("kind") == "rig":
+        if isinstance(render, dict) and render.get("kind") in ("rig", "atlas"):
+            kind = render.get("kind")
+            label = "图集" if kind == "atlas" else "2.5D 部件"
             render_files = render.get("files")
             if not isinstance(render_files, list) or not render_files:
-                raise FittingRoomFormatError("皮肤清单缺少 2.5D 部件文件列表。")
+                raise FittingRoomFormatError(
+                    f"皮肤清单缺少{label}文件列表。")
             for fname in render_files:
                 if not isinstance(fname, str) or not fname:
                     raise FittingRoomFormatError(
-                        "皮肤清单里的 2.5D 部件文件名非法。")
+                        f"皮肤清单里的{label}文件名非法。")
                 safe = _safe_member_name(fname)
                 if safe is None or safe == "pet.json":
                     raise FittingRoomFormatError(
-                        f"皮肤清单里的 2.5D 部件文件名非法：{fname[:80]}")
+                        f"皮肤清单里的{label}文件名非法：{fname[:80]}")
                 expected.add(safe)
-            for key in ("rig", "template"):
+            keys = (("rig", "template") if kind == "rig"
+                    else ("manifest", "atlas"))
+            for key in keys:
                 ref = render.get(key)
                 safe_ref = (_safe_member_name(ref)
                             if isinstance(ref, str) else None)

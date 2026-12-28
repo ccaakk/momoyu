@@ -82,6 +82,62 @@ class SealMagicTests(unittest.TestCase):
         self.assertEqual(fixed.getpixel((0, 0)), (1, 2, 3))
 
 
+class AtlasRenderValidationTests(unittest.TestCase):
+    def _atlas_render(self):
+        return {
+            "kind": "atlas",
+            "version": 1,
+            "manifest": "atlas.json",
+            "atlas": "spritesheet.webp",
+            "files": ["atlas.json", "spritesheet.webp"],
+            "actions": ["idle", "waving"],
+            "tracks": {"idle": {"row": 0}},
+        }
+
+    def test_accepts_atlas_render(self):
+        pet_skin._validate_render(self._atlas_render())
+
+    def test_rejects_bad_atlas_render(self):
+        cases = []
+        bad = self._atlas_render()
+        bad["version"] = 2
+        cases.append(bad)
+        bad = self._atlas_render()
+        bad["files"] = ["spritesheet.webp"]
+        cases.append(bad)
+        bad = self._atlas_render()
+        bad["manifest"] = "../atlas.json"
+        cases.append(bad)
+        bad = self._atlas_render()
+        bad["atlas"] = "spritesheet.txt"
+        cases.append(bad)
+        bad = self._atlas_render()
+        bad["actions"] = "idle"
+        cases.append(bad)
+        for render in cases:
+            with self.assertRaises(pet_skin.SkinError, msg=render):
+                pet_skin._validate_render(render)
+
+    def test_fingerprint_includes_atlas_files(self):
+        with tempfile.TemporaryDirectory() as root:
+            manifest = {
+                "frames": {"idle_0": "idle_0.png"},
+                "render": self._atlas_render(),
+            }
+            atlas = os.path.join(root, "atlas.json")
+            sheet = os.path.join(root, "spritesheet.webp")
+            with open(atlas, "w", encoding="utf-8") as f:
+                f.write("{}")
+            with open(sheet, "wb") as f:
+                f.write(b"webp")
+            fp1 = pet_skin._fingerprint(root, manifest)
+            os.utime(atlas, (1000, 1000))
+            fp2 = pet_skin._fingerprint(root, manifest)
+            self.assertNotEqual(fp1, fp2)
+            self.assertTrue(any(str(p[0]).startswith("render:")
+                                for p in fp2))
+
+
 class ConversionIntegrationTests(unittest.TestCase):
     def test_generated_skin_loads_with_cycle(self):
         # 复用 petdex 的合成 spritesheet，验证 load_skin 完整链路

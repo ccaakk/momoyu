@@ -607,6 +607,86 @@ class RigSkinInstallTests(_SkinDirCase):
         self.assertEqual(old.action_summary(), "待机 1 帧 · 挥手 2 帧")
 
 
+class AtlasSkinInstallTests(_SkinDirCase):
+    def _manifest(self):
+        manifest = make_manifest(display="图集测试皮肤")
+        manifest["render"] = {
+            "kind": "atlas",
+            "version": 1,
+            "manifest": "atlas.json",
+            "atlas": "spritesheet.webp",
+            "files": ["atlas.json", "spritesheet.webp"],
+            "actions": ["idle", "waving", "running-right", "running-left"],
+            "tracks": {},
+        }
+        return manifest
+
+    def _bundle(self, manifest=None, *, drop=()):
+        manifest = manifest if manifest is not None else self._manifest()
+        entries = {"pet.json": manifest}
+        frame = frame_png()
+        for fname in manifest["frames"].values():
+            entries[fname] = frame
+        entries["mini.png"] = mini_png()
+        extra = {
+            "atlas.json": {
+                "id": SKIN_ID,
+                "spritesheetPath": "spritesheet.webp",
+                "tracks": {},
+            },
+            "spritesheet.webp": b"fake-webp-bytes",
+        }
+        for name, data in extra.items():
+            if name not in drop:
+                entries[name] = data
+        return make_zip(entries)
+
+    def test_install_atlas_bundle_flat_and_loads_frames(self):
+        name, display = frc.install_skin(self._bundle(), root=self.root)
+        self.assertEqual(display, "图集测试皮肤")
+        target = os.path.join(self.root, name)
+        skin = pet_skin.load_skin(target)
+        self.assertIn("idle_0", skin.frames)
+        self.assertIn("atlas.json", os.listdir(target))
+        self.assertIn("spritesheet.webp", os.listdir(target))
+        self.assertEqual(skin.warning, "")
+
+    def test_install_atlas_rejects_missing_atlas_file(self):
+        with self.assertRaises(frc.FittingRoomFormatError) as ctx:
+            frc.install_skin(self._bundle(drop=("atlas.json",)),
+                             root=self.root)
+        self.assertIn("缺少文件", str(ctx.exception))
+
+    def test_install_atlas_rejects_render_ref_outside_files(self):
+        manifest = self._manifest()
+        manifest["render"]["files"] = ["spritesheet.webp"]
+        with self.assertRaises(frc.FittingRoomFormatError):
+            frc.install_skin(self._bundle(manifest), root=self.root)
+
+    def test_install_atlas_rejects_traversal_render_file(self):
+        manifest = self._manifest()
+        manifest["render"]["files"].append("../escape.png")
+        with self.assertRaises(frc.FittingRoomFormatError):
+            frc.install_skin(self._bundle(manifest), root=self.root)
+
+    def test_parse_skin_atlas_summary(self):
+        skin = frc._parse_skin({
+            "id": SKIN_ID,
+            "displayName": "图集桌宠",
+            "status": "succeeded",
+            "idleCycle": ["idle_0"],
+            "actions": {"waving": ["w0"]},
+            "render": {
+                "kind": "atlas",
+                "actions": ["idle", "waving", "running-right"],
+            },
+        })
+        self.assertEqual(skin.render_kind, "atlas")
+        summary = skin.action_summary()
+        self.assertIn("动作图集（8×9）", summary)
+        self.assertIn("动作 挥手", summary)
+
+
 class WorkTimerConfigTests(unittest.TestCase):
     def test_load_config_cleans_fitting_room(self):
         import work_timer
