@@ -14,6 +14,8 @@ dist/
 downloads/
 # npm 打包产物（scripts/prepare-payload.mjs 生成）
 payload/
+# npm pack 产物
+*.tgz
 
 eggs/
 .eggs/
