@@ -30,6 +30,8 @@ except Exception:         # noqa: BLE001 - 任何导入失败都降级为“库�
 import app_update         # 应用内检查更新（纯标准库，仅点击时联网）
 import chat_theme         # 聊天界面双主题调色板（纯数据）
 import chat_view          # 聊天气泡视图（可选功能，纯 Tk）
+import fitting_room_client  # 试衣间桌宠客户端（纯标准库，仅用户操作时联网）
+import fitting_room_dialog  # 试衣间桌宠窗口（Tk）
 import pet_ai             # 可选 AI 接入；纯标准库，无网络副作用
 import pet_mind           # 桌宠心智：心情/好感/内心台词调度（纯逻辑）
 import stream_pacing      # 流式打字机节奏（纯数值，无 Tk）
@@ -98,6 +100,8 @@ DEFAULT_CONFIG = {
     "reminder_interval_min": 60,  # 分钟，5~240
     # 可选 AI 接入（OpenAI 兼容）；enabled=False 时完全不发请求
     "ai": dict(pet_ai.DEFAULT_AI_CONFIG),
+    # 试衣间桌宠（可选）：在网页「桌宠」页生成个人令牌后填入；token 为空不启用
+    "fitting_room": dict(fitting_room_client.DEFAULT_FITTING_CONFIG),
     # 桌宠心智：心情/好感/内心独白；大部分行为零 token
     "mind": dict(pet_mind.DEFAULT_MIND_CONFIG),
 }
@@ -163,6 +167,8 @@ def load_config():
     cfg["reminder_interval_min"] = max(5, min(240, interval))
     # AI 配置允许缺省/手改错误类型，统一整理成完整结构
     cfg["ai"] = pet_ai.clean_ai_config(cfg.get("ai"))
+    cfg["fitting_room"] = fitting_room_client.clean_fitting_config(
+        cfg.get("fitting_room"))
     cfg["mind"] = pet_mind.clean_mind_config(cfg.get("mind"))
     cfg["chat_theme"] = chat_theme.normalize_theme_name(cfg.get("chat_theme"))
     cfg["dock_edge"] = validate_dock_edge(cfg.get("dock_edge"))
@@ -871,6 +877,7 @@ class FloatingWindow:
         self.menu = tk.Menu(self.root, tearoff=0)
         self.menu.add_command(label="记一笔提成…", command=lambda: BonusDialog(self))
         self.menu.add_command(label="桌宠库…", command=self._open_petdex)
+        self.menu.add_command(label="试衣间桌宠…", command=self._open_fitting_room)
         self.menu.add_command(label="设置", command=self._open_settings)
         self.menu.add_command(label="隐藏 / 显示（也可双击）", command=self._toggle_hide)
         self.menu.add_command(label="取消贴边", command=self._undock)
@@ -1361,6 +1368,19 @@ class FloatingWindow:
                 return
         PetdexDialog(self)
 
+    def _open_fitting_room(self):
+        """打开试衣间桌宠窗口；已打开时只唤起，避免多个入口重复开窗。"""
+        for win in self.root.winfo_children():
+            if isinstance(win, fitting_room_dialog.FittingRoomDialog):
+                try:
+                    win.deiconify()
+                    win.lift()
+                    win.focus_force()
+                except tk.TclError:
+                    pass
+                return
+        fitting_room_dialog.FittingRoomDialog(self)
+
     def apply_config(self, new_cfg):
         self.cfg.clear()
         self.cfg.update(new_cfg)
@@ -1700,6 +1720,10 @@ class BigFishPet(tk.Toplevel):
         menu.add_command(
             label="桌宠库…",
             command=lambda: self.app.root.after(20, self.app._open_petdex))
+        menu.add_command(
+            label="试衣间桌宠…",
+            command=lambda: self.app.root.after(
+                20, self.app._open_fitting_room))
         menu.add_cascade(label="动作", menu=self._build_action_menu(menu))
         ready = pet_ai.is_ai_ready(self.app.cfg.get("ai"))
         dlg = getattr(self, "_chat_dialog", None)
@@ -4387,6 +4411,59 @@ class SettingsDialog(tk.Toplevel):
             set_model=False)
         self._refresh_ai_edit_state()
 
+        # ---- 试衣间桌宠（可选）----
+        section("试衣间桌宠（可选）")
+        fit = fitting_room_client.clean_fitting_config(c.get("fitting_room"))
+        f = airow("服务器地址")
+        self.fitting_base_var = tk.StringVar(value=fit["base_url"])
+        self.fitting_base_entry = tk.Entry(
+            f, textvariable=self.fitting_base_var, width=42, bg="#2a2f38",
+            fg=FG, insertbackground=FG, relief="flat")
+        self.fitting_base_entry.pack(side="left")
+
+        f = airow("个人令牌")
+        self.fitting_token_var = tk.StringVar(value=fit["token"])
+        self.fitting_token_entry = tk.Entry(
+            f, textvariable=self.fitting_token_var, width=28, show="*",
+            bg="#2a2f38", fg=FG, insertbackground=FG, relief="flat")
+        self.fitting_token_entry.pack(side="left")
+        self.fitting_token_show_var = tk.BooleanVar(value=False)
+        tk.Checkbutton(
+            f, text="显示", variable=self.fitting_token_show_var,
+            command=self._toggle_fitting_token, fg=FG, bg=BG,
+            selectcolor="#2a2f38", activebackground=BG,
+            activeforeground=FG, font=("Microsoft YaHei UI", 8)).pack(
+                side="left", padx=(6, 0))
+
+        f = tk.Frame(body, bg=BG)
+        f.pack(fill="x", pady=(4, 0))
+        self.fitting_page_btn = tk.Button(
+            f, text="打开桌宠页", width=10, relief="flat", bg="#3a4048",
+            fg=FG, command=self._open_fitting_page)
+        self.fitting_page_btn.pack(side="left")
+        self.fitting_test_btn = tk.Button(
+            f, text="测试连接", width=8, relief="flat", bg="#3a4048",
+            fg=FG, command=self._test_fitting)
+        self.fitting_test_btn.pack(side="left", padx=(6, 0))
+        self.fitting_list_btn = tk.Button(
+            f, text="刷新皮肤列表", width=11, relief="flat", bg="#3a4048",
+            fg=FG, command=self._open_fitting_list)
+        self.fitting_list_btn.pack(side="left", padx=(6, 0))
+        self.fitting_test_lbl = tk.Label(
+            f, text="", fg=GRAY, bg=BG, font=("Microsoft YaHei UI", 8))
+        self.fitting_test_lbl.pack(side="left", padx=(8, 0))
+
+        tk.Label(body, text="在网页「桌宠」页生成个人令牌后粘贴到这里；"
+                            "令牌以明文保存在本机 worktimer_config.json，"
+                            "可用环境变量 WORKTIMER_FITTING_TOKEN 覆盖。"
+                            "只在测试连接、刷新列表、下载皮肤时访问试衣间。",
+                 fg=GRAY, bg=BG, wraplength=430, justify="left",
+                 font=("Microsoft YaHei UI", 8)).pack(anchor="w", pady=(2, 6))
+
+        self._fitting_queue = queue.Queue()
+        self._fitting_poll = None
+        self._fitting_testing = False
+
         # ---- 版本与更新 ----
         section("版本与更新")
         f = row("当前版本")
@@ -4598,6 +4675,99 @@ class SettingsDialog(tk.Toplevel):
                     fg=P_ERROR)
         except tk.TclError:
             pass
+
+    # ---- 试衣间桌宠 ----
+    def _toggle_fitting_token(self):
+        self.fitting_token_entry.config(
+            show="" if self.fitting_token_show_var.get() else "*")
+
+    def _fitting_cfg_from_fields(self):
+        return fitting_room_client.clean_fitting_config({
+            "base_url": self.fitting_base_var.get(),
+            "token": self.fitting_token_var.get(),
+        })
+
+    def _open_fitting_page(self):
+        try:
+            url = fitting_room_client.pet_page_url(
+                fitting_room_client.effective_config(
+                    self._fitting_cfg_from_fields()))
+        except fitting_room_client.FittingRoomError as exc:
+            self.fitting_test_lbl.config(text=str(exc), fg=P_ERROR)
+            return
+        webbrowser.open(url)
+
+    def _test_fitting(self):
+        if self._fitting_testing:
+            return
+        cfg = fitting_room_client.effective_config(
+            self._fitting_cfg_from_fields())
+        try:
+            fitting_room_client.validate_base_url(cfg["base_url"])
+        except fitting_room_client.FittingRoomError as exc:
+            self.fitting_test_lbl.config(text=str(exc), fg=P_ERROR)
+            return
+        if not cfg["token"]:
+            self.fitting_test_lbl.config(
+                text="请先填写个人令牌（网页「桌宠」页 →「接入信息」生成）",
+                fg=P_ERROR)
+            return
+
+        self._fitting_testing = True
+        self.fitting_test_btn.config(state="disabled")
+        self.fitting_test_lbl.config(text="正在连接…", fg=ACCENT)
+
+        def worker():
+            try:
+                count = fitting_room_client.test_connection(cfg)
+            except fitting_room_client.FittingRoomError as exc:
+                self._fitting_queue.put(("err", str(exc)))
+            except Exception:
+                self._fitting_queue.put(("err", "连接失败，请稍后再试。"))
+            else:
+                self._fitting_queue.put(("ok", count))
+
+        threading.Thread(target=worker, daemon=True).start()
+        self._fitting_poll = self.after(100, self._poll_fitting_test)
+
+    def _poll_fitting_test(self):
+        try:
+            kind, payload = self._fitting_queue.get_nowait()
+        except queue.Empty:
+            self._fitting_poll = self.after(100, self._poll_fitting_test)
+            return
+        self._fitting_testing = False
+        self._fitting_poll = None
+        try:
+            self.fitting_test_btn.config(state="normal")
+            if kind == "ok":
+                self.fitting_test_lbl.config(
+                    text=f"连接成功：共 {payload} 个桌宠皮肤", fg=GREEN)
+            else:
+                self.fitting_test_lbl.config(
+                    text=f"连接失败：{payload}", fg=P_ERROR)
+        except tk.TclError:
+            pass
+
+    def _open_fitting_list(self):
+        cfg = fitting_room_client.effective_config(
+            self._fitting_cfg_from_fields())
+        try:
+            fitting_room_client.validate_base_url(cfg["base_url"])
+        except fitting_room_client.FittingRoomError as exc:
+            self.fitting_test_lbl.config(text=str(exc), fg=P_ERROR)
+            return
+        for win in self.app.root.winfo_children():
+            if isinstance(win, fitting_room_dialog.FittingRoomDialog):
+                try:
+                    win.deiconify()
+                    win.lift()
+                    win.focus_force()
+                except tk.TclError:
+                    pass
+                win.update_cfg(cfg)
+                return
+        fitting_room_dialog.FittingRoomDialog(self.app, cfg=cfg)
 
     # ---- 版本与更新 ----
     def _check_update(self):
@@ -4815,6 +4985,12 @@ class SettingsDialog(tk.Toplevel):
             except tk.TclError:
                 pass
             self._ai_test_poll = None
+        if getattr(self, "_fitting_poll", None) is not None:
+            try:
+                self.after_cancel(self._fitting_poll)
+            except tk.TclError:
+                pass
+            self._fitting_poll = None
         if getattr(self, "_mind_poll", None) is not None:
             try:
                 self.after_cancel(self._mind_poll)
@@ -4918,6 +5094,20 @@ class SettingsDialog(tk.Toplevel):
             "pool_cooldown_min": self.mind_pool_cooldown_var.get(),
         })
 
+        fitting_cfg = self._fitting_cfg_from_fields()
+        if fitting_cfg["base_url"]:
+            try:
+                fitting_cfg["base_url"] = fitting_room_client.validate_base_url(
+                    fitting_cfg["base_url"])
+            except fitting_room_client.FittingRoomError as exc:
+                messagebox.showwarning("WorkTimer", str(exc), parent=self)
+                return
+        elif fitting_cfg["token"]:
+            messagebox.showwarning(
+                "WorkTimer", "填写个人令牌时也需要填写试衣间服务器地址",
+                parent=self)
+            return
+
         new_cfg = dict(self.app.cfg)
         new_cfg.update({
             "pay_mode": "monthly" if self.mode_var.get() == "月薪" else "hourly",
@@ -4935,6 +5125,7 @@ class SettingsDialog(tk.Toplevel):
             "reminder_interval_min": reminder_min,
             "ai": ai_cfg,
             "mind": mind_cfg,
+            "fitting_room": fitting_cfg,
         })
         # 校验时间格式
         for key in ("work_start", "work_end", "lunch_start", "lunch_end"):
