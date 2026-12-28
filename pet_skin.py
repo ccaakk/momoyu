@@ -19,7 +19,10 @@ import copy
 import json
 import os
 import sys
-from dataclasses import dataclass, field
+import threading
+from collections import OrderedDict
+from collections.abc import Mapping
+from dataclasses import dataclass, field, replace
 from typing import Any, Callable
 
 from PIL import Image, ImageChops
@@ -31,6 +34,7 @@ from fish_art import (
     flatten_on_magic,
     render_fish_frames,
 )
+from pet_zoom import clamp_zoom, percent_to_zoom, scaled_window, zoom_to_percent
 
 SKIN_REL = os.path.join("assets", "girl")
 ENV_SKIN_DIR = "WORKTIMER_SKIN_DIR"        # 旧的单皮肤覆盖（开发/测试用）
@@ -142,6 +146,8 @@ class Skin:
     action_step_ms: int = 140          # 动作默认步进间隔
     expressions: tuple[str, ...] = ()  # 2.5D 表情名（空 = 不支持表情）
     expression_resolver: Callable[[str, str], str] | None = None  # (帧key, 表情) -> 帧key
+    zoom: float = 1.0                   # 当前缩放倍率（1.0 = 100%）
+    base_manifest: dict[str, Any] | None = None  # 原始未缩放清单（预览缩放用）
 
 
 def _rgb(hex_color: str) -> tuple[int, int, int]:
@@ -476,6 +482,67 @@ def _seal_magic_holes(frame: Image.Image, alpha: Image.Image,
                            frame, holes)
 
 
+def _scale_px(value: Any, zoom: float, *, minimum: int = 0,
+              maximum: int | None = None) -> int:
+    """把像素单位字段按缩放倍率取整；可选上下限。"""
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        num = 0.0
+    scaled = int(round(num * zoom))
+    scaled = max(minimum, scaled)
+    if maximum is not None:
+        scaled = min(maximum, scaled)
+    return scaled
+
+
+def scale_manifest(manifest: dict[str, Any], zoom: float, *,
+                   win: tuple[int, int] | None = None) -> dict[str, Any]:
+    """按缩放倍率复制清单，只缩放像素单位字段；zoom == 1 原样返回。"""
+    z = float(zoom)
+    if z == 1.0:
+        return manifest
+    out = copy.deepcopy(manifest)
+    base_win = manifest.get("window") or {}
+    if win is None:
+        win = scaled_window((int(base_win.get("w", 1)),
+                             int(base_win.get("h", 1))), z)
+    win = (int(win[0]), int(win[1]))
+    window = out.get("window")
+    if not isinstance(window, dict):
+        window = {}
+        out["window"] = window
+    window["w"], window["h"] = win[0], win[1]
+    anchor = out.get("anchor")
+    if isinstance(anchor, dict):
+        anchor["bottom_y"] = _scale_px(anchor.get("bottom_y", win[1]), z,
+                                       minimum=1, maximum=win[1])
+    head = out.get("head_box")
+    if isinstance(head, (list, tuple)) and len(head) == 4:
+        out["head_box"] = [_scale_px(v, z) for v in head]
+    mouth = out.get("mouth_point")
+    if isinstance(mouth, (list, tuple)) and len(mouth) == 2:
+        out["mouth_point"] = [_scale_px(v, z) for v in mouth]
+    bubble = out.get("bubble")
+    if isinstance(bubble, dict):
+        for key in ("top", "pad", "max_width"):
+            if key in bubble:
+                bubble[key] = _scale_px(bubble[key], z)
+    margin = out.get("safe_margin")
+    if isinstance(margin, dict):
+        for key in ("top", "bottom", "left", "right"):
+            if key in margin:
+                margin[key] = _scale_px(margin[key], z)
+    motion = out.get("motion")
+    if isinstance(motion, dict):
+        if "bob_px" in motion:
+            motion["bob_px"] = _scale_px(motion["bob_px"], z)
+        jump = motion.get("jump")
+        if isinstance(jump, dict) and "lift_px" in jump:
+            jump["lift_px"] = _scale_px(jump["lift_px"], z)
+    return out
+
+
 def _normalize_frame(img: Image.Image, manifest: dict[str, Any],
                      win: tuple[int, int]) -> Image.Image:
     cw, ch = int(manifest["canvas"]["w"]), int(manifest["canvas"]["h"])
@@ -566,21 +633,31 @@ def _load_mini(manifest: dict[str, Any], skin_dir: str,
     return crop
 
 
-def load_skin(skin_dir: str, size: tuple[int, int] | None = None) -> Skin:
-    """加载并归一化皮肤；失败抛 SkinError。"""
+def load_skin(skin_dir: str, size: tuple[int, int] | None = None, *,
+              zoom: float = 1.0) -> Skin:
+    """加载并归一化皮肤；失败抛 SkinError。zoom 为缩放倍率（0.5~4.0）。"""
     if not os.path.isdir(skin_dir):
         raise SkinError(f"皮肤目录不存在: {skin_dir}")
-    manifest = _read_manifest(skin_dir)
-    win = (int(size[0]), int(size[1])) if size else (
-        int(manifest["window"]["w"]), int(manifest["window"]["h"]))
+    base_manifest = _read_manifest(skin_dir)
+    base_win = (int(base_manifest["window"]["w"]),
+                int(base_manifest["window"]["h"]))
+    if size is not None:
+        # 兼容旧 size 参数：换算成等效倍率，保证元数据与帧一致缩放
+        want = (int(size[0]), int(size[1]))
+        zoom = clamp_zoom(min(want[0] / base_win[0], want[1] / base_win[1]))
+    else:
+        zoom = clamp_zoom(zoom)
+    win = scaled_window(base_win, zoom)
     if win[0] < 40 or win[1] < 40:
         raise SkinError("窗口尺寸过小")
+    manifest = scale_manifest(base_manifest, zoom, win=win)
 
     render = manifest.get("render")
     if isinstance(render, dict) and render.get("kind") == "rig":
         import rig_pet
         try:
-            return rig_pet.load_rig_skin(skin_dir, manifest, win)
+            return rig_pet.load_rig_skin(skin_dir, base_manifest, win,
+                                         zoom=zoom)
         except SkinError:
             raise
         except Exception as exc:  # noqa: BLE001 - 统一转成 SkinError
@@ -704,19 +781,57 @@ def load_skin(skin_dir: str, size: tuple[int, int] | None = None) -> Skin:
                  for name, keys in action_groups.items()},
         action_steps_ms=per_action_steps,
         action_step_ms=default_action_step,
+        zoom=zoom,
+        base_manifest=base_manifest,
     )
     return skin
 
 
-_FISH_CACHE: Skin | None = None
-_LAST: tuple[tuple | None, Skin | None] = (None, None)
+_SKIN_CACHE_LOCK = threading.RLock()
+_SKIN_CACHE: "OrderedDict[tuple, Skin]" = OrderedDict()
+_SKIN_CACHE_MAX = 3
+_FISH_BASE: Skin | None = None          # 100% 兜底常驻（程序化绘制最贵）
+_FISH_CACHE: "OrderedDict[int, Skin]" = OrderedDict()
+_FISH_CACHE_MAX = 3
 
 
-def _fish_skin(degraded: bool = False, warning: str = "") -> Skin:
-    global _FISH_CACHE
-    if _FISH_CACHE is None:
+def _cache_get(cache, key):
+    with _SKIN_CACHE_LOCK:
+        item = cache.get(key)
+        if item is not None:
+            cache.move_to_end(key)
+        return item
+
+
+def _cache_put(cache, key, item, limit: int) -> None:
+    with _SKIN_CACHE_LOCK:
+        cache[key] = item
+        cache.move_to_end(key)
+        while len(cache) > limit:
+            cache.popitem(last=False)
+
+
+def load_skin_cached(skin_dir: str, *, zoom: float = 1.0) -> Skin:
+    """按 (素材指纹, 缩放档位) 缓存加载；失败照常抛 SkinError。"""
+    manifest = _read_manifest(skin_dir)
+    fp = _fingerprint(skin_dir, manifest)
+    pct = zoom_to_percent(zoom)
+    key = (fp, pct)
+    skin = _cache_get(_SKIN_CACHE, key)
+    if skin is not None:
+        return skin
+    skin = load_skin(skin_dir, zoom=percent_to_zoom(pct))
+    _cache_put(_SKIN_CACHE, key, skin, _SKIN_CACHE_MAX)
+    return skin
+
+
+def _fish_base() -> Skin:
+    global _FISH_BASE
+    with _SKIN_CACHE_LOCK:
+        if _FISH_BASE is not None:
+            return _FISH_BASE
         frames = render_fish_frames(FISH_SIZE)
-        _FISH_CACHE = Skin(
+        _FISH_BASE = Skin(
             frames=frames,
             size=FISH_SIZE,
             manifest=FISH_MANIFEST,
@@ -731,49 +846,180 @@ def _fish_skin(degraded: bool = False, warning: str = "") -> Skin:
             has_blink=True,
             mini_rgba=None,
             cache_key=("fish", FISH_SIZE),
+            zoom=1.0,
+            base_manifest=FISH_MANIFEST,
         )
-    if not degraded and _FISH_CACHE.warning == "":
-        return _FISH_CACHE
-    # degraded 只影响提示信息，不复制整帧字典
-    return Skin(
-        frames=_FISH_CACHE.frames,
-        size=_FISH_CACHE.size,
-        manifest=_FISH_CACHE.manifest,
-        head_box=_FISH_CACHE.head_box,
-        mouth_point=_FISH_CACHE.mouth_point,
-        bubble_top=_FISH_CACHE.bubble_top,
-        bubble_pad=_FISH_CACHE.bubble_pad,
-        bubble_max_width=_FISH_CACHE.bubble_max_width,
-        fx_kind=_FISH_CACHE.fx_kind,
-        fx_colors=_FISH_CACHE.fx_colors,
-        fx_count=_FISH_CACHE.fx_count,
-        has_blink=True,
-        mini_rgba=None,
-        cache_key=("fish", FISH_SIZE),
-        degraded=degraded,
-        warning=warning,
-    )
+        return _FISH_BASE
 
 
-def load_or_fallback(skin_dir: str | None = None) -> Skin:
-    """加载女孩皮肤；任何失败都回退到鱼，degraded=True。"""
-    global _LAST
+def _fish_skin(zoom: float = 1.0, degraded: bool = False,
+               warning: str = "") -> Skin:
+    pct = zoom_to_percent(zoom)
+    z = percent_to_zoom(pct)
+    base = _fish_base() if pct == 100 else _cache_get(_FISH_CACHE, pct)
+    if base is None:
+        # render_fish_frames 的绘制坐标固定按设计画布，不能直接换画布尺寸；
+        # 缩放版由 100% 帧按 RGBA 安全路径缩放得到。
+        source = _fish_base()
+        win = scaled_window(FISH_SIZE, z)
+        manifest = scale_manifest(FISH_MANIFEST, z, win=win)
+        outline = manifest.get("outline", {})
+        frames = _ScaledFrames(source.frames, win,
+                               str(outline.get("color", OUTLINE)),
+                               int(outline.get("threshold", 130)),
+                               int(outline.get("grow", 1)))
+        base = Skin(
+            frames=frames,  # type: ignore[arg-type]
+            size=win,
+            manifest=manifest,
+            head_box=tuple(int(v) for v in manifest["head_box"]),  # type: ignore[arg-type]
+            mouth_point=tuple(int(v) for v in manifest.get(
+                "mouth_point", [win[0] // 2, win[1] // 2])),  # type: ignore[arg-type]
+            bubble_top=int(manifest.get("bubble", {}).get("top", 6)),
+            bubble_pad=int(manifest.get("bubble", {}).get("pad", 14)),
+            bubble_max_width=int(manifest.get("bubble", {}).get(
+                "max_width", win[0] - 44)),
+            fx_kind="bubbles",
+            fx_colors=("#9ADCF9",),
+            fx_count=(3, 5),
+            has_blink=True,
+            mini_rgba=None,
+            cache_key=("fish", win),
+            zoom=z,
+            base_manifest=FISH_MANIFEST,
+        )
+        _cache_put(_FISH_CACHE, pct, base, _FISH_CACHE_MAX)
+    if not degraded and base.warning == "":
+        return base
+    return replace(base, degraded=degraded, warning=warning)
+
+
+def load_strict(skin_dir: str | None = None, *, zoom: float = 1.0) -> Skin:
+    """严格加载缩放皮肤：仅在没有可用素材目录时回退鱼，加载失败抛 SkinError。"""
     target = skin_dir or find_skin_dir()
     if not target:
-        return _fish_skin(degraded=True, warning="未找到 assets/girl 素材目录")
+        return _fish_skin(zoom=zoom, degraded=True,
+                          warning="未找到 assets/girl 素材目录")
+    return load_skin_cached(target, zoom=zoom)
+
+
+def load_or_fallback(skin_dir: str | None = None, *,
+                     zoom: float = 1.0) -> Skin:
+    """加载皮肤并在任何失败时回退到鱼（degraded=True），支持缩放。"""
+    target = skin_dir or find_skin_dir()
     try:
-        manifest = _read_manifest(target)
-        fp = _fingerprint(target, manifest)
+        return load_strict(skin_dir, zoom=zoom)
     except Exception as exc:
-        return _fish_skin(degraded=True, warning=f"{target}: {exc}")
-    if _LAST[0] == fp and _LAST[1] is not None:
-        return _LAST[1]
-    try:
-        skin = load_skin(target)
-    except Exception as exc:
-        skin = _fish_skin(degraded=True, warning=f"{target}: {exc}")
-    _LAST = (fp, skin)
-    return skin
+        return _fish_skin(zoom=zoom, degraded=True, warning=f"{target}: {exc}")
+
+
+def _flat_to_rgba(frame: Image.Image, outline_color: str) -> Image.Image:
+    """把 MAGIC 压平的 RGB 帧还原成 RGBA（透明区填描边色防混色）。"""
+    rgb = frame.convert("RGB")
+    magic = Image.new("RGB", rgb.size, _rgb(MAGIC))
+    diff = ImageChops.difference(rgb, magic)
+    r, g, b = diff.split()
+    dmax = ImageChops.lighter(ImageChops.lighter(r, g), b)
+    alpha = dmax.point(lambda v: 255 if v else 0)
+    colored = Image.composite(
+        rgb, Image.new("RGB", rgb.size, _rgb(outline_color)), alpha)
+    rgba = colored.convert("RGBA")
+    rgba.putalpha(alpha)
+    return rgba
+
+
+def _scale_flat_frame(frame: Image.Image, size: tuple[int, int],
+                      outline_color: str, threshold: int,
+                      grow: int) -> Image.Image:
+    """RGBA 安全缩放 MAGIC 压平帧，再按原规则重新压平。"""
+    rgba = _flat_to_rgba(frame, outline_color)
+    if rgba.size != size:
+        rgba = rgba.resize(size, Image.Resampling.LANCZOS)
+    flat = flatten_on_magic(rgba, magic=MAGIC, outline=outline_color,
+                            threshold=threshold, grow=grow)
+    return _seal_magic_holes(flat, rgba.getchannel("A"), threshold,
+                             outline_color)
+
+
+class _ScaledFrames(Mapping):
+    """预览用惰性帧表：只缩放被访问到的帧并缓存。"""
+
+    def __init__(self, base_frames: dict[str, Image.Image],
+                 target_size: tuple[int, int], outline_color: str,
+                 threshold: int, grow: int):
+        self._base = base_frames
+        self._size = target_size
+        self._outline = outline_color
+        self._threshold = threshold
+        self._grow = grow
+        self._cache: dict[str, Image.Image] = {}
+
+    def __len__(self) -> int:
+        return len(self._base)
+
+    def __iter__(self):
+        return iter(self._base)
+
+    def __contains__(self, key) -> bool:
+        return key in self._base
+
+    def __getitem__(self, key):
+        frame = self._cache.get(key)
+        if frame is None:
+            frame = _scale_flat_frame(self._base[key], self._size,
+                                      self._outline, self._threshold,
+                                      self._grow)
+            self._cache[key] = frame
+        return frame
+
+
+def scale_skin_for_preview(skin: Skin, zoom: float) -> Skin:
+    """基于现有 Skin 的帧做 RGBA 安全缩放，返回预览 Skin（帧惰性生成）。"""
+    z = clamp_zoom(zoom)
+    base_zoom = float(getattr(skin, "zoom", 1.0) or 1.0)
+    if abs(z - base_zoom) < 1e-9:
+        return skin
+    base_manifest = getattr(skin, "base_manifest", None) or skin.manifest
+    window = base_manifest.get("window") or {}
+    win = scaled_window((int(window.get("w", skin.size[0])),
+                         int(window.get("h", skin.size[1]))), z)
+    manifest = scale_manifest(base_manifest, z, win=win)
+    outline = manifest.get("outline", {})
+    threshold = int(outline.get("threshold", 130))
+    grow = int(outline.get("grow", 1))
+    outline_color = str(outline.get("color", OUTLINE))
+    frames = _ScaledFrames(skin.frames, win, outline_color,
+                           threshold, grow)
+    fx = manifest.get("fx", {})
+    return Skin(
+        frames=frames,  # type: ignore[arg-type]
+        size=win,
+        manifest=manifest,
+        head_box=tuple(int(v) for v in manifest["head_box"]),  # type: ignore[arg-type]
+        mouth_point=tuple(int(v) for v in manifest.get(
+            "mouth_point", [win[0] // 2, win[1] // 2])),  # type: ignore[arg-type]
+        bubble_top=int(manifest.get("bubble", {}).get("top", 6)),
+        bubble_pad=int(manifest.get("bubble", {}).get("pad", 14)),
+        bubble_max_width=int(manifest.get("bubble", {}).get(
+            "max_width", win[0] - 44)),
+        fx_kind=str(fx.get("kind", "hearts")),
+        fx_colors=tuple(fx.get("colors", ["#FF9DB3"])),
+        fx_count=tuple(fx.get("count", [2, 4])),  # type: ignore[arg-type]
+        has_blink=skin.has_blink,
+        mini_rgba=skin.mini_rgba,
+        cache_key=skin.cache_key,
+        degraded=skin.degraded,
+        warning=skin.warning,
+        idle_keys=skin.idle_keys,
+        idle_step_ms=skin.idle_step_ms,
+        actions=skin.actions,
+        action_steps_ms=skin.action_steps_ms,
+        action_step_ms=skin.action_step_ms,
+        expressions=skin.expressions,
+        expression_resolver=None,
+        zoom=z,
+        base_manifest=base_manifest,
+    )
 
 
 def render_mini_icon(skin: Skin, size: int = 20, bg: str = "#191e26") -> Image.Image | None:
@@ -796,5 +1042,6 @@ __all__ = [
     "DEFAULT_SIZE", "FISH_SIZE", "Skin", "SkinError", "InstalledSkin",
     "find_skin_dir", "resolve_skin_dir", "sanitize_skin_name",
     "skins_root", "list_installed_skins", "idle_key_for_tick",
-    "load_skin", "load_or_fallback", "render_mini_icon",
+    "load_skin", "load_skin_cached", "load_strict", "load_or_fallback",
+    "scale_manifest", "scale_skin_for_preview", "render_mini_icon",
 ]

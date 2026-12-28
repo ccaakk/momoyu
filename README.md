@@ -113,3 +113,11 @@ API Key 以明文保存在本机 `worktimer_config.json`，建议使用专用 Ke
   `WORKTIMER_FITTING_TOKEN` / `WORKTIMER_FITTING_BASE_URL` 覆盖，避免写入磁盘。
 - 「删除」只允许删 `source.provider == "fitting-room"` 的本地皮肤，不影响试衣间网页里的
   记录，可随时重新下载。
+
+## 桌宠缩放
+
+鼠标悬停在桌宠上，按住 Ctrl 滚动滚轮即可放大 / 缩小桌宠（其他应用有焦点时也生效）：
+
+- 范围 50%–400%，每档 10%，默认 100%；以脚底为锚点缩放，窗口自动留在当前显示器工作区内
+- 档位保存在 `worktimer_config.json` 的 `pet_scale`，重启、切换皮肤、重新打开桌宠后保持
+- 2.5D 骨骼皮肤滚动时先显示即时预览，停止滚动后后台重新烘焙清晰版本，不卡界面

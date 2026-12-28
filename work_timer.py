@@ -34,6 +34,7 @@ import fitting_room_client  # 试衣间桌宠客户端（纯标准库，仅用�
 import fitting_room_dialog  # 试衣间桌宠窗口（Tk）
 import pet_ai             # 可选 AI 接入；纯标准库，无网络副作用
 import pet_mind           # 桌宠心智：心情/好感/内心台词调度（纯逻辑）
+import pet_zoom           # 桌宠缩放纯函数 / 滚轮钩子（纯标准库）
 import stream_pacing      # 流式打字机节奏（纯数值，无 Tk）
 import version            # 应用版本号（唯一来源）
 
@@ -94,6 +95,7 @@ DEFAULT_CONFIG = {
     # [{"date": "2026-11-12", "amount": 500.0, "note": "某单"}]
     "commissions": [],
     "pet_skin": "",               # 选中的桌宠目录名；空 = 内置 assets/girl
+    "pet_scale": 100,             # 桌宠缩放百分比（50~400，10 的倍数）
     "chat_theme": "dark",         # 聊天窗口主题：dark / light
     # 健康提醒（仅工作时段生效；下次提醒时间等运行时状态不入库）
     "reminder_enabled": True,
@@ -172,6 +174,7 @@ def load_config():
     cfg["mind"] = pet_mind.clean_mind_config(cfg.get("mind"))
     cfg["chat_theme"] = chat_theme.normalize_theme_name(cfg.get("chat_theme"))
     cfg["dock_edge"] = validate_dock_edge(cfg.get("dock_edge"))
+    cfg["pet_scale"] = pet_zoom.normalize_percent(cfg.get("pet_scale"))
     return cfg
 
 
@@ -794,7 +797,8 @@ class FloatingWindow:
             from pet_skin import load_or_fallback
             path = self._selected_skin_dir()
             self._upgrade_skin_if_needed(path)
-            skin = load_or_fallback(path)
+            pct = pet_zoom.normalize_percent(self.cfg.get("pet_scale"))
+            skin = load_or_fallback(path, zoom=pet_zoom.percent_to_zoom(pct))
             self.pet_skin = skin
             self.pet = BigFishPet(self, skin=skin)
         except Exception as exc:
@@ -827,7 +831,7 @@ class FloatingWindow:
 
     def apply_skin(self, name):
         """切换到指定桌宠目录并立即打开；校验失败保留原皮肤。"""
-        from pet_skin import find_skin_dir, load_skin, resolve_skin_dir
+        from pet_skin import find_skin_dir, load_skin_cached, resolve_skin_dir
         path = resolve_skin_dir(name) if name else find_skin_dir()
         if not path:
             messagebox.showwarning(
@@ -835,8 +839,9 @@ class FloatingWindow:
                 parent=self.root)
             return False
         self._upgrade_skin_if_needed(path)
+        pct = pet_zoom.normalize_percent(self.cfg.get("pet_scale"))
         try:
-            skin = load_skin(path)
+            skin = load_skin_cached(path, zoom=pet_zoom.percent_to_zoom(pct))
         except Exception as exc:
             messagebox.showwarning(
                 "WorkTimer", f"桌宠素材无法使用：\n{exc}", parent=self.root)
@@ -1384,6 +1389,8 @@ class FloatingWindow:
     def apply_config(self, new_cfg):
         self.cfg.clear()
         self.cfg.update(new_cfg)
+        self.cfg["pet_scale"] = pet_zoom.normalize_percent(
+            self.cfg.get("pet_scale"))
         save_config(self.cfg)
         self.calc.reload()
         self._month_cache_date = None  # 休息制度等变化后重算本月已过工作日数
@@ -1510,7 +1517,8 @@ class BigFishPet(tk.Toplevel):
         self.app = app
         if skin is None:
             from pet_skin import load_or_fallback
-            skin = load_or_fallback()
+            pct = pet_zoom.normalize_percent(app.cfg.get("pet_scale"))
+            skin = load_or_fallback(zoom=pet_zoom.percent_to_zoom(pct))
         self.skin = skin
         self.W, self.H = skin.size
         self._motion_cfg = skin.manifest.get("motion", {})
@@ -1561,6 +1569,26 @@ class BigFishPet(tk.Toplevel):
         self._mind_dirty = False
         self._mind_saved_at = 0.0
         self._init_mind_state()
+        # 缩放状态（Ctrl+滚轮）：正式皮肤 + 预览 + 防抖后台重烘焙
+        self.zoom = float(getattr(skin, "zoom", 1.0) or 1.0)
+        self._zoom_pct = pet_zoom.zoom_to_percent(self.zoom)
+        self._zoom_target_pct = self._zoom_pct
+        self._zoom_final_pct = self._zoom_pct
+        self._zoom_preview_pct = self._zoom_pct
+        self._zoom_base_skin = skin
+        self._zoom_token = 0
+        self._zoom_busy = False
+        self._zoom_dirty = False
+        self._zoom_wheel_residual = 0
+        self._zoom_pending = []
+        self._zoom_results = queue.Queue()
+        self._zoom_preview_after = None
+        self._zoom_final_after = None
+        self._zoom_poll_after = None
+        self._zoom_hook = None
+        self._zoom_tk_bind_id = None
+        self._zoom_rect = None
+        self._zoom_gesture = pet_zoom.WheelGesture()
 
         self.overrideredirect(True)
         self.attributes("-topmost", True)
@@ -1568,13 +1596,19 @@ class BigFishPet(tk.Toplevel):
         self.configure(bg=MAGIC)
         self.attributes("-transparentcolor", MAGIC)
 
-        sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
         # 优先放在主窗左侧，留 10px 间隙，避免主窗遮住桌宠
-        x = app.root.winfo_x() - self.W - 10
-        if x < 8:
-            x = app.root.winfo_x() + WT + 10
-        x = max(0, min(x, sw - self.W))
-        y = max(0, min(app.root.winfo_y() + 20, sh - self.H - 40))
+        root_x, root_y = app.root.winfo_x(), app.root.winfo_y()
+        bounds = pet_zoom.monitor_workarea(root_x + WT // 2, root_y + 20)
+        x = root_x - self.W - 10
+        if x < (bounds[0] if bounds else 0) + 8:
+            x = root_x + WT + 10
+        y = root_y + 20
+        if bounds:
+            x, y = pet_zoom.clamp_window_rect(x, y, self.W, self.H, bounds)
+        else:
+            sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+            x = max(0, min(x, sw - self.W))
+            y = max(0, min(y, sh - self.H - 40))
         self.geometry(f"{self.W}x{self.H}+{x}+{y}")
 
         self.cv = tk.Canvas(self, width=self.W, height=self.H, bg=MAGIC,
@@ -1600,6 +1634,8 @@ class BigFishPet(tk.Toplevel):
 
         self.deiconify()
         self.lift()
+        self._update_zoom_rect(x, y)
+        self._install_zoom_wheel()
         self._schedule(self._idle_step, self._idle_tick)
         self._schedule(600, self._bob)
         self._schedule(random.randint(4000, 8000), self._blink_loop)
@@ -1637,6 +1673,35 @@ class BigFishPet(tk.Toplevel):
         except Exception:
             pass
         self._closed = True
+        if getattr(self, "_zoom_dirty", False):
+            try:
+                save_config(self.app.cfg)
+            except Exception:
+                pass
+            self._zoom_dirty = False
+        for attr in ("_zoom_preview_after", "_zoom_final_after",
+                     "_zoom_poll_after"):
+            aid = getattr(self, attr, None)
+            if aid is not None:
+                try:
+                    self.after_cancel(aid)
+                except tk.TclError:
+                    pass
+                setattr(self, attr, None)
+        hook = getattr(self, "_zoom_hook", None)
+        if hook is not None:
+            try:
+                hook.close()
+            except Exception:
+                pass
+            self._zoom_hook = None
+        bind_id = getattr(self, "_zoom_tk_bind_id", None)
+        if bind_id is not None:
+            try:
+                self.app.root.unbind("<MouseWheel>", bind_id)
+            except Exception:
+                pass
+            self._zoom_tk_bind_id = None
         self._ai_generating = False
         self._ai_gen_token += 1
         self._mind_gen_token += 1
@@ -1846,6 +1911,277 @@ class BigFishPet(tk.Toplevel):
         except tk.TclError:
             pass
 
+    # ---- 缩放（Ctrl+滚轮） ----
+    def _px(self, n, minimum: int = 1) -> int:
+        """按当前缩放倍率换算硬编码像素量。"""
+        zoom = float(getattr(self.skin, "zoom", 1.0) or 1.0)
+        return max(minimum, int(round(n * zoom)))
+
+    def _update_zoom_rect(self, x=None, y=None):
+        if x is None or y is None:
+            try:
+                pos_x, pos_y = self.winfo_x(), self.winfo_y()
+            except tk.TclError:
+                return
+            if x is None:
+                x = pos_x
+            if y is None:
+                y = pos_y
+        self._zoom_rect = (int(x), int(y),
+                           int(x) + self.W, int(y) + self.H)
+
+    def _install_zoom_wheel(self):
+        """优先装全局低层鼠标钩子；失败则退回 Tk 绑定（需程序内焦点）。"""
+        try:
+            hook = pet_zoom.WheelZoomHook(lambda: self._zoom_rect,
+                                          self._zoom_pending)
+            if hook.install():
+                self._zoom_hook = hook
+                self._schedule(50, self._poll_zoom_hook)
+                return
+        except Exception:
+            self._zoom_hook = None
+        try:
+            self.cv.bind("<MouseWheel>", self._on_tk_zoom_wheel)
+        except tk.TclError:
+            pass
+        try:
+            self._zoom_tk_bind_id = self.app.root.bind(
+                "<MouseWheel>", self._on_tk_zoom_wheel, add="+")
+        except tk.TclError:
+            self._zoom_tk_bind_id = None
+
+    def _on_tk_zoom_wheel(self, event):
+        try:
+            if not (int(getattr(event, "state", 0)) & 0x0004):
+                self._zoom_gesture.reset()
+                return None
+            now_ms = int(time.monotonic() * 1000)
+            if not self._zoom_gesture.hit(
+                    event.x_root, event.y_root, self._zoom_rect, now_ms):
+                return None
+            self._apply_zoom_wheel_delta(int(getattr(event, "delta", 0)))
+            return "break"
+        except Exception:
+            return None
+
+    def _poll_zoom_hook(self):
+        if self._closed:
+            return
+        pending = self._zoom_pending
+        if pending:
+            deltas = pending[:]
+            pending.clear()
+            for delta in deltas:
+                if self._closed:
+                    return
+                self._apply_zoom_wheel_delta(delta)
+        if self._closed:
+            return
+        self._schedule(50, self._poll_zoom_hook)
+
+    def _zoom_floor_pct(self) -> int:
+        """当前皮肤允许的最小档位（缩放后窗口仍满足加载器 40px 保护）。"""
+        base = getattr(self._zoom_base_skin, "base_manifest", None) or {}
+        window = base.get("window") or {}
+        return pet_zoom.min_percent_for_window(window.get("w"), window.get("h"))
+
+    def _apply_zoom_wheel_delta(self, delta: int) -> None:
+        """消费一次滚轮 delta：更新目标档位、配置、预览与终结定时器。"""
+        if self._closed:
+            return
+        notches, residual = pet_zoom.wheel_notches(
+            delta, self._zoom_wheel_residual)
+        self._zoom_wheel_residual = residual
+        if not notches:
+            return
+        new_pct = pet_zoom.step_percent(self._zoom_target_pct, notches)
+        floor = self._zoom_floor_pct()
+        if new_pct < floor:
+            new_pct = floor
+        if new_pct == self._zoom_target_pct:
+            return
+        self._zoom_target_pct = new_pct
+        self._zoom_dirty = True
+        try:
+            self.app.cfg["pet_scale"] = new_pct
+        except Exception:
+            pass
+        self._schedule_zoom_preview()
+        self._schedule_zoom_final()
+
+    def _schedule_zoom_preview(self):
+        if self._zoom_preview_after is not None:
+            try:
+                self.after_cancel(self._zoom_preview_after)
+            except tk.TclError:
+                pass
+        self._zoom_preview_after = self.after(30, self._zoom_preview_tick)
+
+    def _schedule_zoom_final(self):
+        if self._zoom_final_after is not None:
+            try:
+                self.after_cancel(self._zoom_final_after)
+            except tk.TclError:
+                pass
+        self._zoom_final_after = self.after(250, self._zoom_finalize_tick)
+
+    def _zoom_preview_tick(self):
+        self._zoom_preview_after = None
+        if self._closed:
+            return
+        target = self._zoom_target_pct
+        if target == self._zoom_pct:
+            if self._zoom_preview_pct != self._zoom_pct:
+                self._apply_display_skin(self._zoom_base_skin)
+                self._zoom_preview_pct = self._zoom_pct
+            return
+        if target == self._zoom_preview_pct:
+            return
+        try:
+            import pet_skin
+            preview = pet_skin.scale_skin_for_preview(
+                self._zoom_base_skin, pet_zoom.percent_to_zoom(target))
+        except Exception:
+            return
+        self._apply_display_skin(preview)
+        self._zoom_preview_pct = target
+
+    def _zoom_finalize_tick(self):
+        self._zoom_final_after = None
+        if self._closed:
+            return
+        if self._zoom_dirty:
+            try:
+                save_config(self.app.cfg)
+                self._zoom_dirty = False
+            except Exception:
+                pass
+        self._zoom_final_pct = self._zoom_target_pct
+        if self._zoom_final_pct != self._zoom_pct:
+            self._start_zoom_load(self._zoom_final_pct)
+
+    def _start_zoom_load(self, pct: int):
+        if self._closed or self._zoom_busy:
+            return
+        self._zoom_busy = True
+        self._zoom_token += 1
+        token = self._zoom_token
+        path = self.app._selected_skin_dir()
+        zoom = pet_zoom.percent_to_zoom(pct)
+        results = self._zoom_results
+
+        def worker():
+            try:
+                import pet_skin
+                skin = pet_skin.load_strict(path, zoom=zoom)
+                results.put((token, pct, skin, None))
+            except Exception as exc:  # noqa: BLE001
+                results.put((token, pct, None, exc))
+
+        threading.Thread(target=worker, daemon=True).start()
+        self._schedule_zoom_poll()
+
+    def _schedule_zoom_poll(self):
+        if self._closed or self._zoom_poll_after is not None:
+            return
+        self._zoom_poll_after = self.after(50, self._zoom_poll_tick)
+
+    def _zoom_poll_tick(self):
+        self._zoom_poll_after = None
+        if self._closed:
+            return
+        try:
+            item = self._zoom_results.get_nowait()
+        except queue.Empty:
+            if self._zoom_busy:
+                self._schedule_zoom_poll()
+            return
+        token, pct, skin, exc = item
+        self._zoom_busy = False
+        if token == self._zoom_token:
+            # 加载失败或原本非兜底却退化成鱼兜底，都按失败处理回退旧皮肤
+            failed = (exc is not None or skin is None
+                      or (getattr(skin, "degraded", False)
+                          and not getattr(self._zoom_base_skin, "degraded", False)))
+            status = pet_zoom.zoom_result_status(
+                pct, self._zoom_target_pct, self._zoom_final_pct,
+                failed=failed)
+            if status == "accept":
+                self._zoom_base_skin = skin
+                self._zoom_pct = pct
+                self._zoom_preview_pct = pct
+                self._apply_display_skin(skin, final=True)
+            elif status == "revert":
+                # 加载失败：回到当前正式档位并恢复配置
+                self._zoom_target_pct = self._zoom_pct
+                self._zoom_final_pct = self._zoom_pct
+                try:
+                    self.app.cfg["pet_scale"] = self._zoom_pct
+                    save_config(self.app.cfg)
+                except Exception:
+                    pass
+                self._zoom_dirty = False
+                if self._zoom_preview_pct != self._zoom_pct:
+                    self._apply_display_skin(self._zoom_base_skin)
+                    self._zoom_preview_pct = self._zoom_pct
+        if self._closed:
+            return
+        if (self._zoom_final_after is None
+                and self._zoom_final_pct != self._zoom_pct):
+            self._start_zoom_load(self._zoom_final_pct)
+        elif self._zoom_busy:
+            self._schedule_zoom_poll()
+
+    def _apply_display_skin(self, skin, *, final: bool = False) -> None:
+        """原地换上缩放后的皮肤（预览或正式），保持脚底锚点与动画状态。"""
+        if self._closed:
+            return
+        try:
+            old_x, old_y = self.winfo_x(), self.winfo_y()
+        except tk.TclError:
+            return
+        old_zoom = float(getattr(self.skin, "zoom", 1.0) or 1.0)
+        new_zoom = float(getattr(skin, "zoom", 1.0) or 1.0)
+        old_w, old_h = self.W, self.H
+        new_w, new_h = skin.size
+        bounds = pet_zoom.monitor_workarea(old_x + old_w // 2,
+                                           old_y + old_h - 1)
+        if bounds is None:
+            bounds = (0, 0, self.winfo_screenwidth(),
+                      self.winfo_screenheight())
+        x, y = pet_zoom.anchored_position(old_x, old_y, old_w, old_h,
+                                          new_w, new_h, bounds)
+        if old_zoom > 0:
+            ratio = new_zoom / old_zoom
+            self._bob_y = int(round(self._bob_y * ratio))
+            self._jump_y = int(round(self._jump_y * ratio))
+        self.skin = skin
+        self.zoom = new_zoom
+        self.W, self.H = new_w, new_h
+        self._motion_cfg = skin.manifest.get("motion", {})
+        self._idle_keys = tuple(getattr(skin, "idle_keys", ()) or ())
+        self._idle_step = max(80, min(1000, int(
+            getattr(skin, "idle_step_ms", 260) or 260)))
+        # 清理气泡/FX，避免旧像素坐标残留
+        try:
+            self._clear_bubble()
+            self.cv.delete("fx")
+        except tk.TclError:
+            pass
+        try:
+            self.geometry(f"{new_w}x{new_h}+{x}+{y}")
+            self.cv.configure(width=new_w, height=new_h)
+        except tk.TclError:
+            return
+        self._photos.clear()
+        base_key = self._frame_base or self._frame_key
+        self._frame_key = None
+        if base_key is not None and base_key in self.skin.frames:
+            self._set_frame(base_key)
+        self._apply_pos()
+        self._update_zoom_rect(x, y)
+
     def _idle_key(self):
         if self._idle_keys:
             return self._idle_keys[self._tick_count % len(self._idle_keys)]
@@ -1996,6 +2332,10 @@ class BigFishPet(tk.Toplevel):
     def _press(self, e):
         self._drag = {"x": e.x_root, "y": e.y_root,
                       "wx": self.winfo_x(), "wy": self.winfo_y(), "moved": False}
+        try:
+            self.cv.focus_set()      # 回退 Tk 滚轮绑定需要焦点
+        except tk.TclError:
+            pass
 
     def _motion(self, e):
         if not self._drag:
@@ -2004,7 +2344,10 @@ class BigFishPet(tk.Toplevel):
         if abs(dx) + abs(dy) > 4:
             self._drag["moved"] = True
         if self._drag["moved"]:
-            self.geometry(f"+{self._drag['wx'] + dx}+{self._drag['wy'] + dy}")
+            nx = self._drag["wx"] + dx
+            ny = self._drag["wy"] + dy
+            self.geometry(f"+{nx}+{ny}")
+            self._update_zoom_rect(nx, ny)
             direction = "run_right" if dx >= 0 else "run_left"
             if direction in self.skin.actions:
                 if self._active_action != direction or self._anim != "action":
@@ -2818,30 +3161,42 @@ class BigFishPet(tk.Toplevel):
                 return False
             self.cv.delete("bubble")
             hx1, hy1, hx2, _ = self.skin.head_box
-            anchor_x = max(28, min(self.W - 28, (hx1 + hx2) // 2))
+            edge_margin = self._px(28)
+            anchor_x = max(edge_margin,
+                           min(self.W - edge_margin, (hx1 + hx2) // 2))
             top = self.skin.bubble_top
             pad = self.skin.bubble_pad
-            max_w = max(80, min(self.skin.bubble_max_width, self.W - 44))
+            max_w = max(self._px(80),
+                        min(self.skin.bubble_max_width, self.W - self._px(44)))
             if kind == "thinking":
                 fg, fill, outline = "#6b7785", "#eef2f7", "#c9d3df"
                 tags = ("bubble", "thinking")
             else:
                 fg, fill, outline = "#20303c", "#f4f8ff", "#cfe0f0"
                 tags = ("bubble", kind)
+            font_size = max(7, int(round(9 * self.zoom)))
             t = self.cv.create_text(
-                anchor_x, top + 14, text=text, fill=fg, tags=tags,
-                font=("Microsoft YaHei UI", 9), width=max_w, justify="center")
+                anchor_x, top + self._px(14), text=text, fill=fg, tags=tags,
+                font=("Microsoft YaHei UI", font_size), width=max_w,
+                justify="center")
             bbox = self.cv.bbox(t)
             if not bbox:
                 return False
-            x1, y1 = max(8, bbox[0] - pad), max(top, bbox[1] - 9)
-            x2, y2 = min(self.W - 8, bbox[2] + pad), bbox[3] + 9
-            tail_x = min(max(x1 + 18, bbox[0] + 12), x2 - 26)
-            tail_tip_y = min(y2 + 13, max(y2 + 8, hy1 - 4))
-            self.cv.create_polygon(rr_points(x1, y1, x2, y2, 10), smooth=True,
-                                   fill=fill, outline=outline, tags=tags)
-            self.cv.create_polygon(tail_x, y2 - 1, tail_x + 9, tail_tip_y,
-                                   tail_x + 18, y2 - 1,
+            side = self._px(8)
+            x1 = max(side, bbox[0] - pad)
+            y1 = max(top, bbox[1] - self._px(9))
+            x2 = min(self.W - side, bbox[2] + pad)
+            y2 = bbox[3] + self._px(9)
+            tail_w = self._px(18)
+            tail_x = min(max(x1 + tail_w, bbox[0] + self._px(12)),
+                         x2 - self._px(26))
+            tail_tip_y = min(y2 + self._px(13),
+                             max(y2 + self._px(8), hy1 - self._px(4)))
+            self.cv.create_polygon(rr_points(x1, y1, x2, y2, self._px(10)),
+                                   smooth=True, fill=fill, outline=outline,
+                                   tags=tags)
+            self.cv.create_polygon(tail_x, y2 - 1, tail_x + self._px(9),
+                                   tail_tip_y, tail_x + tail_w, y2 - 1,
                                    fill=fill, outline=outline, tags=tags)
             self.cv.tag_raise(t)
             self._bubble_priority = int(priority)
@@ -2910,8 +3265,8 @@ class BigFishPet(tk.Toplevel):
         mx, my = self.skin.mouth_point
         colors = list(self.skin.fx_colors) or ["#9adcf9"]
         for _ in range(count):
-            x = mx + random.randint(-10, 12)
-            y = my + random.randint(-10, 8)
+            x = mx + random.randint(-self._px(10), self._px(12))
+            y = my + random.randint(-self._px(10), self._px(8))
             color = random.choice(colors)
             if kind == "sweat":
                 color = "#7fb8e6"
@@ -2919,44 +3274,49 @@ class BigFishPet(tk.Toplevel):
                 color = "#8a9bb5"
             tag = f"fx{self._fx_id}"
             self._fx_id += 1
+            tags = (tag, "fx")
             try:
                 if kind == "bubbles":
-                    r = random.randint(3, 6)
+                    r = random.randint(self._px(3), self._px(6))
                     self.cv.create_oval(x - r, y - r, x + r, y + r,
-                                        outline=color, width=2, tags=tag)
+                                        outline=color, width=self._px(2),
+                                        tags=tags)
                 elif kind == "stars":
-                    self._draw_star(x, y, color, tag)
+                    self._draw_star(x, y, color, tags)
                 elif kind == "sweat":
-                    self._draw_sweat(x, y, color, tag)
+                    self._draw_sweat(x, y, color, tags)
                 elif kind == "zzz":
-                    self._draw_zzz(x, y, color, tag)
+                    self._draw_zzz(x, y, color, tags)
                 else:
-                    self._draw_heart(x, y, color, tag)
+                    self._draw_heart(x, y, color, tags)
             except tk.TclError:
                 return
             self._animate_fx(tag, random.uniform(-0.8, 0.8), 0)
 
     def _draw_sweat(self, x, y, color, tag):
-        r = random.randint(3, 5)
+        r = random.randint(self._px(3), self._px(5))
         self.cv.create_oval(x - r, y - r, x + r, y + r,
                             fill=color, outline="", tags=tag)
-        self.cv.create_polygon(x - r + 1, y, x, y - r - 4,
+        self.cv.create_polygon(x - r + 1, y, x, y - r - self._px(4),
                                x + r - 1, y, fill=color, outline="", tags=tag)
 
     def _draw_zzz(self, x, y, color, tag):
+        lo = max(7, self._px(8))
+        hi = max(lo, self._px(12))
         self.cv.create_text(x, y, text="Z", fill=color, tags=tag,
-                            font=("Arial", random.randint(8, 12), "bold"))
+                            font=("Arial", random.randint(lo, hi), "bold"))
 
     def _draw_heart(self, x, y, color, tag):
-        r = random.randint(4, 7)
+        r = random.randint(self._px(4), self._px(7))
         self.cv.create_oval(x - r, y - r, x, y, fill=color, outline="", tags=tag)
         self.cv.create_oval(x, y - r, x + r, y, fill=color, outline="", tags=tag)
-        self.cv.create_polygon(x - r, y - 2, x + r, y - 2, x, y + r + 3,
+        self.cv.create_polygon(x - r, y - self._px(2), x + r, y - self._px(2),
+                               x, y + r + self._px(3),
                                fill=color, outline="", tags=tag)
 
     def _draw_star(self, x, y, color, tag):
         import math
-        r = random.randint(4, 7)
+        r = random.randint(self._px(4), self._px(7))
         pts = []
         for i in range(10):
             angle = -math.pi / 2 + i * math.pi / 5
@@ -2965,14 +3325,14 @@ class BigFishPet(tk.Toplevel):
         self.cv.create_polygon(pts, fill=color, outline="", tags=tag)
 
     def _animate_fx(self, item, dx, steps):
-        if self._closed or steps > 30:
+        if self._closed or steps > 30 or not self.cv.find_withtag(item):
             try:
                 self.cv.delete(item)
             except tk.TclError:
                 pass
             return
         try:
-            self.cv.move(item, dx, -4)
+            self.cv.move(item, dx, -self._px(4))
         except tk.TclError:
             return
         self._schedule(50, lambda: self._animate_fx(item, dx, steps + 1))
@@ -4539,7 +4899,8 @@ class SettingsDialog(tk.Toplevel):
                  fg=GRAY, bg=BG, wraplength=430, justify="left",
                  font=("Microsoft YaHei UI", 8)).pack(anchor="w", pady=(2, 6))
 
-        tk.Label(body, text="小提示：左键拖动移动窗口，双击临时隐身，右键打开本菜单。",
+        tk.Label(body, text="小提示：左键拖动移动窗口，双击临时隐身，右键打开本菜单。"
+                            "桌宠上按住 Ctrl 滚轮可缩放。",
                  fg=GRAY, bg=BG, font=("Microsoft YaHei UI", 8)).pack(anchor="w", pady=(0, 8))
 
         def _bind_wheel(widget):

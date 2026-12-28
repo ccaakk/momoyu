@@ -40,13 +40,15 @@ def _read_json(skin_dir: str, name: Any, what: str) -> Any:
 
 
 def load_rig_skin(skin_dir: str, manifest: dict[str, Any],
-                  win: tuple[int, int]):
+                  win: tuple[int, int], *, zoom: float = 1.0):
     """加载 2.5D rig 皮肤并返回 pet_skin.Skin；任何结构/素材问题抛 SkinError。"""
     import pet_skin
 
     render = manifest.get("render")
     if not isinstance(render, dict) or render.get("kind") != "rig":
         raise pet_skin.SkinError("缺少 2.5D 渲染描述")
+    base_manifest = manifest
+    manifest = pet_skin.scale_manifest(base_manifest, zoom, win=win)
     try:
         rig = _read_json(skin_dir, render.get("rig") or "rig.json", "rig.json")
         template = _read_json(
@@ -138,5 +140,7 @@ def load_rig_skin(skin_dir: str, manifest: dict[str, Any],
         action_step_ms=default_action_step,
         expressions=expression_names(rig),
         expression_resolver=resolver,
+        zoom=float(zoom),
+        base_manifest=base_manifest,
     )
     return skin

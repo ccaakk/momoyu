@@ -271,6 +271,44 @@ class RigModelTests(unittest.TestCase):
 
 
 class RigBakeTests(unittest.TestCase):
+    def test_load_rig_skin_at_half_zoom_scales_frames_and_metadata(self):
+        with tempfile.TemporaryDirectory() as root:
+            write_rig_skin(root)
+            base = pet_skin.load_skin(root)
+            skin = pet_skin.load_skin(root, zoom=0.5)
+        self.assertEqual(skin.size, (120, 160))
+        self.assertEqual(skin.zoom, 0.5)
+        self.assertEqual(skin.idle_keys, base.idle_keys)
+        self.assertEqual(set(skin.actions), set(base.actions))
+        self.assertEqual(skin.action_steps_ms["waving"], 140)
+        self.assertEqual(skin.head_box, (35, 15, 85, 55))
+        self.assertEqual(skin.mouth_point, (60, 48))
+        self.assertEqual(skin.bubble_top, 3)
+        self.assertEqual(skin.bubble_pad, 7)
+        self.assertEqual(skin.bubble_max_width, 98)
+        self.assertEqual(skin.manifest["anchor"]["bottom_y"], 150)
+        self.assertEqual(skin.manifest["motion"]["bob_px"], 1)
+        self.assertEqual(skin.base_manifest["window"], {"w": 240, "h": 320})
+        frame = skin.frames["rig_idle_0"]
+        self.assertEqual(frame.mode, "RGB")
+        self.assertEqual(frame.size, (120, 160))
+        self.assertEqual(frame.getpixel((0, 0)), MAGIC)
+        self.assertNotEqual(frame.getpixel((60, 80)), MAGIC)
+        self.assertEqual(skin.warning, "")
+
+    def test_rig_expression_resolver_works_on_scaled_skin(self):
+        with tempfile.TemporaryDirectory() as root:
+            write_rig_skin(root)
+            skin = pet_skin.load_skin(root, zoom=0.5)
+            self.assertEqual(skin.expressions, ("smile",))
+            resolver = skin.expression_resolver
+            self.assertIsNotNone(resolver)
+            key = skin.idle_keys[0]
+            expr_key = resolver(key, "smile")
+            self.assertNotEqual(expr_key, key)
+            self.assertIn(expr_key, skin.frames)
+            self.assertEqual(skin.frames[expr_key].size, (120, 160))
+
     def test_load_rig_skin_bakes_frames_and_actions(self):
         with tempfile.TemporaryDirectory() as root:
             write_rig_skin(root)

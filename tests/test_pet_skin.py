@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """pet_skin 多皮肤 / 待机循环 / 路径清洗的离线测试。"""
 
+import copy
 import json
 import os
 import tempfile
@@ -211,6 +212,231 @@ class ConversionIntegrationTests(unittest.TestCase):
             skin = pet_skin.load_skin(tmp)
             self.assertNotIn("waving_missing", skin.actions["waving"])
             self.assertIn("waving_missing", skin.warning)
+
+
+class ScaledSkinTests(unittest.TestCase):
+    def setUp(self):
+        self.girl = os.path.join(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+            "assets", "girl")
+        pet_skin._SKIN_CACHE.clear()
+        pet_skin._FISH_CACHE.clear()
+        pet_skin._FISH_BASE = None
+
+    def test_scale_manifest_scales_pixel_fields_only(self):
+        manifest = copy.deepcopy(pet_skin.DEFAULT_MANIFEST)
+        before = copy.deepcopy(manifest)
+        half = pet_skin.scale_manifest(manifest, 0.5)
+        double = pet_skin.scale_manifest(manifest, 2.0)
+        self.assertEqual(manifest, before)          # 不修改入参
+        self.assertIs(pet_skin.scale_manifest(manifest, 1.0), manifest)
+        self.assertEqual(half["window"], {"w": 120, "h": 160})
+        self.assertEqual(double["window"], {"w": 480, "h": 640})
+        self.assertEqual(half["anchor"]["bottom_y"], 150)
+        self.assertEqual(double["anchor"]["bottom_y"], 600)
+        self.assertEqual(half["head_box"], [35, 30, 85, 80])
+        self.assertEqual(double["head_box"], [140, 120, 340, 320])
+        self.assertEqual(half["mouth_point"], [60, 88])
+        self.assertEqual(double["mouth_point"], [240, 350])
+        self.assertEqual(half["bubble"], {"top": 3, "pad": 7,
+                                          "max_width": 98})
+        self.assertEqual(double["bubble"], {"top": 12, "pad": 28,
+                                            "max_width": 392})
+        self.assertEqual(half["safe_margin"],
+                         {"top": 14, "bottom": 2, "left": 4, "right": 4})
+        self.assertEqual(half["motion"]["bob_px"], 1)
+        self.assertEqual(double["motion"]["bob_px"], 4)
+        self.assertEqual(half["motion"]["jump"]["lift_px"], 8)
+        self.assertEqual(double["motion"]["jump"]["lift_px"], 32)
+        # 不缩放的字段：母版画布、比例、时间、fx、描边
+        for key in ("canvas", "scale", "fx", "outline"):
+            self.assertEqual(double[key], manifest[key])
+        for key in ("breath_sy", "idle_step_ms", "action_step_ms", "press"):
+            self.assertEqual(double["motion"][key], manifest["motion"][key])
+        self.assertEqual(double["motion"]["jump"]["stretch"],
+                         manifest["motion"]["jump"]["stretch"])
+
+    def test_load_skin_zoom_scales_size_metadata_and_frames(self):
+        base = pet_skin.load_skin(self.girl)
+        half = pet_skin.load_skin(self.girl, zoom=0.5)
+        double = pet_skin.load_skin(self.girl, zoom=2.0)
+        self.assertEqual(base.zoom, 1.0)
+        self.assertEqual(half.zoom, 0.5)
+        self.assertEqual(double.zoom, 2.0)
+        self.assertEqual(half.size, (120, 160))
+        self.assertEqual(double.size, (480, 640))
+        self.assertEqual(half.head_box, (30, 29, 92, 88))
+        self.assertEqual(double.head_box, (120, 116, 368, 352))
+        self.assertEqual(half.mouth_point, (60, 81))
+        self.assertEqual(double.mouth_point, (240, 324))
+        self.assertEqual(half.bubble_top, 3)
+        self.assertEqual(double.bubble_top, 12)
+        self.assertEqual(half.bubble_pad, 7)
+        self.assertEqual(double.bubble_pad, 28)
+        self.assertEqual(half.bubble_max_width, 98)
+        self.assertEqual(double.bubble_max_width, 392)
+        self.assertEqual(half.manifest["anchor"]["bottom_y"], 150)
+        self.assertEqual(double.manifest["anchor"]["bottom_y"], 600)
+        self.assertEqual(half.manifest["motion"]["bob_px"], 1)
+        self.assertEqual(double.manifest["motion"]["bob_px"], 4)
+        self.assertEqual(half.manifest["motion"]["jump"]["lift_px"], 8)
+        self.assertEqual(double.manifest["motion"]["jump"]["lift_px"], 32)
+        # base_manifest 保持原始 100% 值
+        self.assertEqual(half.base_manifest["window"],
+                         {"w": 240, "h": 320})
+        self.assertEqual(half.manifest["window"], {"w": 120, "h": 160})
+        for skin, size in ((half, (120, 160)), (double, (480, 640))):
+            for key in ("idle_t0_b0", "idle_t1_b1", "press_squash1"):
+                frame = skin.frames[key]
+                self.assertEqual(frame.mode, "RGB")
+                self.assertEqual(frame.size, size)
+                self.assertEqual(frame.getpixel((0, 0)), (1, 2, 3))
+                diff = ImageChops.difference(
+                    frame, Image.new("RGB", size, (1, 2, 3)))
+                self.assertIsNotNone(diff.getbbox())
+
+    def test_load_skin_size_argument_matches_zoom_metadata(self):
+        half = pet_skin.load_skin(self.girl, zoom=0.5)
+        sized = pet_skin.load_skin(self.girl, (120, 160))
+        self.assertEqual(sized.size, (120, 160))
+        self.assertEqual(sized.zoom, 0.5)
+        self.assertEqual(sized.head_box, half.head_box)
+        self.assertEqual(sized.mouth_point, half.mouth_point)
+        self.assertEqual(sized.manifest["anchor"], half.manifest["anchor"])
+
+    def test_load_skin_scaled_does_not_mutate_subsequent_base_load(self):
+        pet_skin.load_skin(self.girl, zoom=2.0)
+        base = pet_skin.load_skin(self.girl)
+        self.assertEqual(base.size, (240, 320))
+        self.assertEqual(base.head_box, (60, 58, 184, 176))
+        self.assertEqual(base.manifest["window"], {"w": 240, "h": 320})
+
+    def test_load_skin_cached_keyed_by_zoom_and_bounded(self):
+        a1 = pet_skin.load_skin_cached(self.girl, zoom=1.0)
+        a2 = pet_skin.load_skin_cached(self.girl, zoom=1.0)
+        self.assertIs(a1, a2)
+        others = [pet_skin.load_skin_cached(self.girl, zoom=z)
+                  for z in (0.5, 1.5, 2.0)]
+        self.assertNotIn(a1, others)
+        self.assertEqual(others[0].size, (120, 160))
+        self.assertEqual(pet_skin._SKIN_CACHE_MAX, 3)
+        self.assertLessEqual(len(pet_skin._SKIN_CACHE),
+                             pet_skin._SKIN_CACHE_MAX)
+        fallback = pet_skin.load_or_fallback(self.girl, zoom=0.5)
+        self.assertEqual(fallback.size, (120, 160))
+
+    def test_load_strict_raises_for_missing_dir(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(pet_skin.SkinError):
+                pet_skin.load_strict(os.path.join(tmp, "missing"))
+
+    def test_load_strict_raises_when_zoom_below_window_guard(self):
+        with open(os.path.join(self.girl, "pet.json"),
+                  encoding="utf-8") as f:
+            manifest = json.load(f)
+        manifest["window"] = {"w": 70, "h": 90}
+        manifest["anchor"] = {"bottom_y": 85}
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "pet.json"), "w",
+                      encoding="utf-8") as f:
+                json.dump(manifest, f)
+            with self.assertRaises(pet_skin.SkinError) as ctx:
+                pet_skin.load_strict(tmp, zoom=0.5)
+            self.assertIn("窗口尺寸过小", str(ctx.exception))
+
+    def test_load_strict_uses_fish_only_when_no_assets_dir(self):
+        with mock.patch.object(pet_skin, "find_skin_dir", return_value=None):
+            skin = pet_skin.load_strict(None, zoom=1.5)
+        self.assertTrue(skin.degraded)
+        self.assertEqual(skin.cache_key[0], "fish")
+        self.assertEqual(skin.size, (360, 300))
+
+    def test_load_strict_returns_non_degraded_skin_on_success(self):
+        skin = pet_skin.load_strict(self.girl, zoom=0.5)
+        self.assertFalse(skin.degraded)
+        self.assertEqual(skin.size, (120, 160))
+
+    def test_fish_skin_zooms(self):
+        fish = pet_skin._fish_skin(zoom=0.5)
+        self.assertEqual(fish.size, (120, 100))
+        self.assertEqual(fish.zoom, 0.5)
+        self.assertEqual(fish.manifest["window"], {"w": 120, "h": 100})
+        self.assertEqual(fish.head_box, (15, 29, 90, 75))
+        self.assertEqual(fish.mouth_point, (28, 64))
+        self.assertEqual(fish.bubble_top, 3)
+        self.assertEqual(fish.bubble_max_width, 98)
+        frame = fish.frames["idle_t0_b0"]
+        self.assertEqual(frame.size, (120, 100))
+        self.assertEqual(frame.getpixel((0, 0)), (1, 2, 3))
+
+    def test_scale_flat_frame_keeps_outline_edges_not_magic_mix(self):
+        base = pet_skin.load_skin(self.girl)
+        src = base.frames["idle_t0_b0"]
+        out = pet_skin._scale_flat_frame(src, (360, 480), "#0B1B2E", 130, 1)
+        self.assertEqual(out.size, (360, 480))
+        magic = (1, 2, 3)
+        w, h = out.size
+        px = out.load()
+        edge_total = edge_near_magic = holes = 0
+        for y in range(h):
+            for x in range(w):
+                c = px[x, y]
+                if c == magic:
+                    # 可见区域内部不应出现被描边压扁的透明色键洞
+                    if (0 < x < w - 1 and 0 < y < h - 1
+                            and px[x - 1, y] != magic and px[x + 1, y] != magic
+                            and px[x, y - 1] != magic and px[x, y + 1] != magic):
+                        holes += 1
+                    continue
+                for nx, ny in ((x + 1, y), (x - 1, y), (x, y + 1), (x, y - 1)):
+                    if 0 <= nx < w and 0 <= ny < h and px[nx, ny] == magic:
+                        edge_total += 1
+                        # 与透明背景相邻的像素应是描边色/描边过渡，
+                        # 不能是主体颜色直接与 MAGIC 混出的暗边
+                        if max(abs(c[0] - magic[0]), abs(c[1] - magic[1]),
+                               abs(c[2] - magic[2])) <= 6:
+                            edge_near_magic += 1
+                        break
+        self.assertGreater(edge_total, 0)
+        self.assertEqual(holes, 0)
+        self.assertLess(edge_near_magic / edge_total, 0.05)
+
+    def test_scaled_preview_has_clean_magic_edges_and_lazy_frames(self):
+        base = pet_skin.load_skin(self.girl)
+        preview = pet_skin.scale_skin_for_preview(base, 1.5)
+        self.assertEqual(preview.size, (360, 480))
+        self.assertEqual(preview.zoom, 1.5)
+        self.assertEqual(preview.head_box, (90, 87, 276, 264))
+        self.assertEqual(preview.mouth_point, (180, 243))
+        self.assertEqual(len(preview.frames._cache), 0)     # 惰性
+        frame = preview.frames["idle_t0_b0"]
+        self.assertEqual(frame.mode, "RGB")
+        self.assertEqual(frame.size, (360, 480))
+        self.assertEqual(frame.getpixel((0, 0)), (1, 2, 3))
+        self.assertEqual(frame.getpixel((359, 479)), (1, 2, 3))
+        self.assertIn("idle_t0_b0", preview.frames)
+        self.assertIs(preview.frames["idle_t0_b0"], frame)
+        self.assertEqual(base.frames["idle_t0_b0"].size, (240, 320))
+        self.assertEqual(base.frames["idle_t0_b0"].getpixel((0, 0)),
+                         (1, 2, 3))
+        self.assertIsNone(preview.expression_resolver)
+
+    def test_preview_zoom_is_clamped_and_same_zoom_returns_base(self):
+        base = pet_skin.load_skin(self.girl)
+        self.assertIs(pet_skin.scale_skin_for_preview(base, 1.0), base)
+        huge = pet_skin.scale_skin_for_preview(base, 9.0)
+        self.assertEqual(huge.size, (960, 1280))
+        tiny = pet_skin.scale_skin_for_preview(base, 0.01)
+        self.assertEqual(tiny.size, (120, 160))
+
+    def test_preview_from_zoomed_base_uses_base_manifest_metrics(self):
+        half = pet_skin.load_skin(self.girl, zoom=0.5)
+        preview = pet_skin.scale_skin_for_preview(half, 1.0)
+        self.assertEqual(preview.size, (240, 320))
+        self.assertEqual(preview.head_box, (60, 58, 184, 176))
+        self.assertEqual(preview.mouth_point, (120, 162))
+        frame = preview.frames["idle_t0_b0"]
+        self.assertEqual(frame.size, (240, 320))
 
 
 if __name__ == "__main__":
