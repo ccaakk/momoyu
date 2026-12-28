@@ -20,7 +20,7 @@ import json
 import os
 import sys
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Callable
 
 from PIL import Image, ImageChops
 
@@ -140,6 +140,8 @@ class Skin:
     actions: dict[str, tuple[str, ...]] = field(default_factory=dict)
     action_steps_ms: dict[str, int] = field(default_factory=dict)
     action_step_ms: int = 140          # 动作默认步进间隔
+    expressions: tuple[str, ...] = ()  # 2.5D 表情名（空 = 不支持表情）
+    expression_resolver: Callable[[str, str], str] | None = None  # (帧key, 表情) -> 帧key
 
 
 def _rgb(hex_color: str) -> tuple[int, int, int]:
@@ -292,6 +294,57 @@ def _read_manifest(skin_dir: str) -> dict[str, Any]:
     return manifest
 
 
+def _is_flat_name(name: Any) -> bool:
+    """单层扁平文件名：不含路径分隔符/盘符，不以点开头。"""
+    if not isinstance(name, str) or not name or len(name) > 120:
+        return False
+    if name in (".", "..") or name.startswith("."):
+        return False
+    return all(ch.isalnum() or ch in "._-" for ch in name)
+
+
+def _validate_render(render: Any) -> None:
+    """校验 2.5D rig 的 render 描述；动作表皮肤没有 render 字段。"""
+    if render is None:
+        return
+    if not isinstance(render, dict):
+        raise SkinError("render 必须是对象")
+    if render.get("kind") != "rig":
+        raise SkinError(f"不支持的 render.kind：{render.get('kind')}")
+    if render.get("version") != 1:
+        raise SkinError("仅支持 render.version=1 的 2.5D 皮肤")
+    files = render.get("files")
+    if not isinstance(files, list) or not files or len(files) > 512:
+        raise SkinError("render.files 必须是非空文件列表")
+    for name in files:
+        if not _is_flat_name(name) or name == "pet.json":
+            raise SkinError(f"render.files 文件名非法：{name}")
+    for key in ("rig", "template"):
+        name = render.get(key)
+        if not _is_flat_name(name) or name == "pet.json":
+            raise SkinError(f"render.{key} 文件名非法")
+        if name not in files:
+            raise SkinError(f"render.files 缺少 {key} 文件")
+    for key in ("actions", "expressions"):
+        value = render.get(key)
+        if value is None:
+            continue
+        if (not isinstance(value, list)
+                or not all(isinstance(v, str) and v for v in value)):
+            raise SkinError(f"render.{key} 必须是字符串列表")
+    for key in ("idle_step_ms",):
+        value = render.get(key)
+        if value is not None and not isinstance(value, (int, float)):
+            raise SkinError(f"render.{key} 必须是数字")
+    steps = render.get("action_steps_ms")
+    if steps is not None:
+        if not isinstance(steps, dict):
+            raise SkinError("render.action_steps_ms 必须是对象")
+        for name, value in steps.items():
+            if not isinstance(value, (int, float)):
+                raise SkinError(f"render.action_steps_ms.{name} 必须是数字")
+
+
 def _validate_manifest(m: dict[str, Any]) -> None:
     if int(m.get("schema", 0)) != 1:
         raise SkinError("仅支持 schema=1 的素材清单")
@@ -342,6 +395,7 @@ def _validate_manifest(m: dict[str, Any]) -> None:
         for name, value in steps.items():
             if not isinstance(value, (int, float)):
                 raise SkinError(f"action_steps_ms.{name} 必须是数字")
+    _validate_render(m.get("render"))
 
 
 def _clamp_step(value: Any, default: int, lo: int = 40, hi: int = 1000) -> int:
@@ -373,6 +427,14 @@ def _fingerprint(skin_dir: str, manifest: dict[str, Any]) -> tuple:
             parts.append(("mini", os.path.getmtime(_safe_join(skin_dir, mini))))
         except (OSError, SkinError):
             parts.append(("mini", None))
+    render = manifest.get("render")
+    if isinstance(render, dict) and render.get("kind") == "rig":
+        for name in sorted(str(n) for n in (render.get("files") or [])):
+            try:
+                parts.append((f"render:{name}",
+                              os.path.getmtime(_safe_join(skin_dir, name))))
+            except (OSError, SkinError):
+                parts.append((f"render:{name}", None))
     return tuple(parts)
 
 
@@ -494,6 +556,16 @@ def load_skin(skin_dir: str, size: tuple[int, int] | None = None) -> Skin:
         int(manifest["window"]["w"]), int(manifest["window"]["h"]))
     if win[0] < 40 or win[1] < 40:
         raise SkinError("窗口尺寸过小")
+
+    render = manifest.get("render")
+    if isinstance(render, dict) and render.get("kind") == "rig":
+        import rig_pet
+        try:
+            return rig_pet.load_rig_skin(skin_dir, manifest, win)
+        except SkinError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - 统一转成 SkinError
+            raise SkinError(f"2.5D 皮肤加载失败：{exc}") from exc
 
     cw, ch = int(manifest["canvas"]["w"]), int(manifest["canvas"]["h"])
     warnings: list[str] = []

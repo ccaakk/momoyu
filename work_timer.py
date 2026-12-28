@@ -1415,6 +1415,7 @@ class FloatingWindow:
 ACTION_LABELS = {
     "waving": "挥手",
     "jumping": "跳跃",
+    "click": "点击",
     "run_right": "向右跑",
     "run_left": "向左跑",
     "running": "忙碌",
@@ -1526,6 +1527,9 @@ class BigFishPet(tk.Toplevel):
         self._active_action = None      # 正在播放的动作名（仅 _anim == "action"）
         self._photos = {}               # 帧 key -> PhotoImage（惰性创建）
         self._frame_key = None
+        self._frame_base = None         # 未套表情的帧 key（表情切换时重解析）
+        self._expression = "neutral"    # 2.5D 表情名；非 2.5D 皮肤恒为 neutral
+        self._expression_token = 0
         self._bob_y = 0
         self._jump_y = 0
         self._tick_count = 0 if self._idle_keys else 2
@@ -1587,6 +1591,7 @@ class BigFishPet(tk.Toplevel):
         self._img_item = self.cv.create_image(
             0, 0, anchor="nw", image=self._photo(initial), tags="fish")
         self._frame_key = initial
+        self._frame_base = initial
 
         self.cv.bind("<Button-1>", self._press)
         self.cv.bind("<B1-Motion>", self._motion)
@@ -1790,6 +1795,16 @@ class BigFishPet(tk.Toplevel):
 
     # ---- 换帧 / 定位 ----
     def _set_frame(self, key):
+        base = key
+        self._frame_base = base
+        resolver = getattr(self.skin, "expression_resolver", None)
+        if resolver is not None and self._expression != "neutral":
+            try:
+                key = resolver(base, self._expression)
+            except Exception:
+                key = base
+            if key not in self.skin.frames:
+                key = base
         if key == self._frame_key or key not in self.skin.frames:
             return
         try:
@@ -1797,6 +1812,33 @@ class BigFishPet(tk.Toplevel):
         except tk.TclError:
             return
         self._frame_key = key
+
+    def _set_expression(self, name, hold_ms=0):
+        """切换 2.5D 表情；hold_ms > 0 时到点自动回到默认脸。"""
+        names = tuple(getattr(self.skin, "expressions", ()) or ())
+        resolver = getattr(self.skin, "expression_resolver", None)
+        if resolver is None or not names:
+            return False
+        expr = name if name in names else "neutral"
+        self._expression = expr
+        self._expression_token += 1
+        token = self._expression_token
+        if self._anim == "idle" and self._frame_base is not None:
+            self._set_frame(self._frame_base)
+        if hold_ms and hold_ms > 0 and expr != "neutral":
+            self._schedule(max(200, int(hold_ms)),
+                           lambda: self._reset_expression(token))
+        return True
+
+    def _reset_expression(self, token):
+        if self._closed or token != self._expression_token:
+            return
+        if self._anim != "idle":
+            self._schedule(400, lambda: self._reset_expression(token))
+            return
+        self._expression = "neutral"
+        if self._frame_base is not None:
+            self._set_frame(self._frame_base)
 
     def _apply_pos(self):
         try:
@@ -1983,6 +2025,9 @@ class BigFishPet(tk.Toplevel):
     def _press_effect(self, on_done=None):
         if self._anim in ("press", "jump"):
             return
+        if self.skin.actions.get("click"):
+            if self._play_action("click", force=True, on_done=on_done):
+                return
         token = self._begin("press")
         idle_key = self._idle_key()
         seq = [("press_squash1", 40), ("press_squash2", 45),
@@ -2440,6 +2485,16 @@ class BigFishPet(tk.Toplevel):
         expression = pet_mind.expression_for_mood(mood, self.skin.actions)
         if expression["action"]:
             self._play_action(expression["action"], repeat=1)
+        face = None
+        if getattr(self.skin, "expressions", ()):
+            try:
+                face = pet_mind.face_for_mood(mood, self.skin.expressions)
+            except Exception:
+                face = None
+            if face:
+                self._set_expression(face, hold_ms=6000)
+            else:
+                self._set_expression("neutral")
         self._emit_fx(kind=expression["fx"])
         self._last_expression_at = mono
 

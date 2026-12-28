@@ -44,12 +44,19 @@ _ACTION_LABELS = {
     "idle": "待机",
     "waving": "挥手",
     "jumping": "跳跃",
+    "click": "点击",
     "waiting": "等待",
     "run_left": "向左跑",
     "run_right": "向右跑",
     "review": "张望",
     "failed": "沮丧",
     "running": "忙碌",
+}
+_EXPRESSION_LABELS = {
+    "smile": "微笑",
+    "surprised": "惊讶",
+    "happy": "开心",
+    "wink": "眨眼",
 }
 
 DEFAULT_FITTING_CONFIG: dict[str, Any] = {
@@ -262,9 +269,22 @@ class SkinSummary:
     error: str = ""
     bundle_path: str = ""
     source_path: str = ""
+    render_kind: str = ""
+    render_actions: tuple[str, ...] = ()
+    expressions: tuple[str, ...] = ()
     raw: dict[str, Any] = field(default_factory=dict, repr=False, compare=False)
 
     def action_summary(self) -> str:
+        if self.render_kind == "rig":
+            parts = ["2.5D 骨骼"]
+            names = [n for n in self.render_actions if n != "idle"]
+            if names:
+                parts.append("动作 " + "/".join(
+                    _ACTION_LABELS.get(n, n) for n in names))
+            if self.expressions:
+                parts.append("表情 " + "/".join(
+                    _EXPRESSION_LABELS.get(n, n) for n in self.expressions))
+            return " · ".join(parts)
         parts: list[str] = []
         if self.idle_cycle:
             parts.append(f"待机 {len(self.idle_cycle)} 帧")
@@ -298,6 +318,18 @@ def _parse_skin(item: Any) -> SkinSummary | None:
         bundle_bytes = int(item.get("bundleBytes") or 0)
     except (TypeError, ValueError):
         bundle_bytes = 0
+    render = item.get("render")
+    render_kind = ""
+    render_actions: tuple[str, ...] = ()
+    expressions: tuple[str, ...] = ()
+    if isinstance(render, dict) and render.get("kind") == "rig":
+        render_kind = "rig"
+        acts = render.get("actions")
+        if isinstance(acts, list):
+            render_actions = tuple(str(a) for a in acts if isinstance(a, str) and a)
+        exprs = render.get("expressions")
+        if isinstance(exprs, list):
+            expressions = tuple(str(e) for e in exprs if isinstance(e, str) and e)
     return SkinSummary(
         id=skin_id,
         display_name=str(item.get("displayName") or skin_id),
@@ -312,6 +344,9 @@ def _parse_skin(item: Any) -> SkinSummary | None:
         error=str(item.get("error") or ""),
         bundle_path=str(item.get("bundleUrl") or ""),
         source_path=str(item.get("sourceUrl") or ""),
+        render_kind=render_kind,
+        render_actions=render_actions,
+        expressions=expressions,
         raw=dict(item),
     )
 
@@ -490,6 +525,27 @@ def install_skin(bundle: bytes, root: str | None = None,
                 raise FittingRoomFormatError(
                     f"皮肤清单里的图标文件名非法：{mini[:80]}")
             expected.add(safe)
+        render = manifest.get("render")
+        if isinstance(render, dict) and render.get("kind") == "rig":
+            render_files = render.get("files")
+            if not isinstance(render_files, list) or not render_files:
+                raise FittingRoomFormatError("皮肤清单缺少 2.5D 部件文件列表。")
+            for fname in render_files:
+                if not isinstance(fname, str) or not fname:
+                    raise FittingRoomFormatError(
+                        "皮肤清单里的 2.5D 部件文件名非法。")
+                safe = _safe_member_name(fname)
+                if safe is None or safe == "pet.json":
+                    raise FittingRoomFormatError(
+                        f"皮肤清单里的 2.5D 部件文件名非法：{fname[:80]}")
+                expected.add(safe)
+            for key in ("rig", "template"):
+                ref = render.get(key)
+                safe_ref = (_safe_member_name(ref)
+                            if isinstance(ref, str) else None)
+                if safe_ref is None or safe_ref not in expected:
+                    raise FittingRoomFormatError(
+                        f"皮肤清单的 render.{key} 引用非法。")
         extra = sorted(set(members) - expected)
         if extra:
             raise FittingRoomFormatError(

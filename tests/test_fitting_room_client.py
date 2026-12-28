@@ -528,6 +528,85 @@ class NameTests(_SkinDirCase):
         self.assertEqual(frc.skin_dir_name(SKIN_ID), base)
 
 
+class RigSkinInstallTests(_SkinDirCase):
+    def _entries(self):
+        import test_rig_pet as tr
+        return tr.rig_entries()
+
+    def _bundle(self, entries=None):
+        return make_zip(entries if entries is not None else self._entries())
+
+    def test_install_rig_bundle_flat_and_loads(self):
+        name, display = frc.install_skin(self._bundle(), root=self.root)
+        self.assertEqual(display, "2.5D 测试皮肤")
+        target = os.path.join(self.root, name)
+        skin = pet_skin.load_skin(target)
+        self.assertEqual(skin.expressions, ("smile",))
+        self.assertIn("waving", skin.actions)
+        self.assertTrue(skin.idle_keys[0].startswith("rig_idle_"))
+        base = skin.idle_keys[0]
+        self.assertIn(f"e_smile_{base}",
+                      skin.expression_resolver(base, "smile"))
+        self.assertNotIn("rig.json.txt", os.listdir(target))
+        self.assertIn("template.json", os.listdir(target))
+
+    def test_install_rig_rejects_missing_declared_part(self):
+        entries = self._entries()
+        del entries["body.png"]
+        with self.assertRaises(frc.FittingRoomFormatError):
+            frc.install_skin(self._bundle(entries), root=self.root)
+
+    def test_install_rig_rejects_undeclared_extra_file(self):
+        entries = self._entries()
+        entries["evil.txt"] = b"x"
+        with self.assertRaises(frc.FittingRoomFormatError):
+            frc.install_skin(self._bundle(entries), root=self.root)
+
+    def test_install_rig_rejects_render_ref_outside_files(self):
+        entries = self._entries()
+        entries["pet.json"]["render"]["files"] = [
+            f for f in entries["pet.json"]["render"]["files"]
+            if f != "template.json"]
+        with self.assertRaises(frc.FittingRoomFormatError):
+            frc.install_skin(self._bundle(entries), root=self.root)
+
+    def test_install_rig_rejects_traversal_render_file(self):
+        entries = self._entries()
+        entries["pet.json"]["render"]["files"].append("../escape.png")
+        with self.assertRaises(frc.FittingRoomFormatError):
+            frc.install_skin(self._bundle(entries), root=self.root)
+
+    def test_install_rig_rejects_broken_rig_json(self):
+        entries = self._entries()
+        entries["rig.json"] = {"textures": {}, "pivots": {}}
+        with self.assertRaises(frc.FittingRoomFormatError):
+            frc.install_skin(self._bundle(entries), root=self.root)
+
+    def test_parse_skin_rig_summary(self):
+        skin = frc._parse_skin({
+            "id": SKIN_ID,
+            "displayName": "2.5D 桌宠",
+            "status": "succeeded",
+            "render": {
+                "kind": "rig",
+                "actions": ["idle", "waving", "click", "run_left"],
+                "expressions": ["smile", "surprised"],
+            },
+        })
+        self.assertEqual(skin.render_kind, "rig")
+        summary = skin.action_summary()
+        self.assertIn("2.5D 骨骼", summary)
+        self.assertIn("动作 挥手/点击/向左跑", summary)
+        self.assertIn("表情 微笑/惊讶", summary)
+        # 旧动作表皮肤摘要保持原样
+        old = frc._parse_skin({
+            "id": SKIN_ID, "displayName": "旧皮肤", "status": "succeeded",
+            "idleCycle": ["idle_0"], "actions": {"waving": ["w1", "w2"]},
+        })
+        self.assertEqual(old.render_kind, "")
+        self.assertEqual(old.action_summary(), "待机 1 帧 · 挥手 2 帧")
+
+
 class WorkTimerConfigTests(unittest.TestCase):
     def test_load_config_cleans_fitting_room(self):
         import work_timer
