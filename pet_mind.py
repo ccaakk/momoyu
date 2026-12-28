@@ -496,6 +496,25 @@ def expression_for_mood(mood: str, available_actions,
     return {"mood": key, "action": action, "fx": spec["fx"], "repeat": 1}
 
 
+MOOD_FACE = {
+    "happy": ("smile", "happy"),
+    "curious": ("surprised",),
+    "neutral": (),
+    "sleepy": ("sleepy",),
+    "sad": ("sad",),
+}
+
+
+def face_for_mood(mood: str, available_expressions) -> str | None:
+    """情绪 -> 皮肤支持的 2.5D 表情名；皮肤没有对应表情时返回 None（保持默认脸）。"""
+    key = mood if mood in MOODS else "neutral"
+    available = set(available_expressions or ())
+    for name in MOOD_FACE.get(key, ()):
+        if name in available:
+            return name
+    return None
+
+
 # ---------------------------------------------------------------- 素材总池
 
 def normalize_pool(raw: Any, now: datetime | None = None) -> dict[str, Any]:
