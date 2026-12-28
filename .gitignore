@@ -12,6 +12,9 @@ build/
 develop-eggs/
 dist/
 downloads/
+# npm 打包产物（scripts/prepare-payload.mjs 生成）
+payload/
+
 eggs/
 .eggs/
 lib/

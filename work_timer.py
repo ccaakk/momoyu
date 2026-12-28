@@ -27,11 +27,13 @@ try:                      # 桌宠库依赖 Pillow；缺失时主程序仍可正
 except Exception:         # noqa: BLE001 - 任何导入失败都降级为“库不可用”
     petdex = None
 
+import app_update         # 应用内检查更新（纯标准库，仅点击时联网）
 import chat_theme         # 聊天界面双主题调色板（纯数据）
 import chat_view          # 聊天气泡视图（可选功能，纯 Tk）
 import pet_ai             # 可选 AI 接入；纯标准库，无网络副作用
 import pet_mind           # 桌宠心智：心情/好感/内心台词调度（纯逻辑）
 import stream_pacing      # 流式打字机节奏（纯数值，无 Tk）
+import version            # 应用版本号（唯一来源）
 
 
 def rr_points(x1, y1, x2, y2, r):
@@ -4385,6 +4387,26 @@ class SettingsDialog(tk.Toplevel):
             set_model=False)
         self._refresh_ai_edit_state()
 
+        # ---- 版本与更新 ----
+        section("版本与更新")
+        f = row("当前版本")
+        tk.Label(f, text=f"v{version.APP_VERSION}", fg=FG, bg=BG,
+                 font=("Microsoft YaHei UI", 9)).pack(side="left")
+        self.update_btn = tk.Button(
+            f, text="检查更新", width=8, relief="flat", bg="#3a4048", fg=FG,
+            command=self._check_update)
+        self.update_btn.pack(side="left", padx=(8, 0))
+        self.update_lbl = tk.Label(
+            f, text="", fg=GRAY, bg=BG, font=("Microsoft YaHei UI", 8))
+        self.update_lbl.pack(side="left", padx=(8, 0))
+        self._update_queue = queue.Queue()
+        self._update_poll = None
+        self._update_checking = False
+        tk.Label(body, text="通过 npm 安装：更新请运行 momoyu update 或 "
+                            "npm install -g momoyu@latest；重新安装/修复：momoyu reinstall。",
+                 fg=GRAY, bg=BG, wraplength=430, justify="left",
+                 font=("Microsoft YaHei UI", 8)).pack(anchor="w", pady=(2, 6))
+
         tk.Label(body, text="小提示：左键拖动移动窗口，双击临时隐身，右键打开本菜单。",
                  fg=GRAY, bg=BG, font=("Microsoft YaHei UI", 8)).pack(anchor="w", pady=(0, 8))
 
@@ -4577,6 +4599,59 @@ class SettingsDialog(tk.Toplevel):
         except tk.TclError:
             pass
 
+    # ---- 版本与更新 ----
+    def _check_update(self):
+        if self._update_checking:
+            return
+        self._update_checking = True
+        self.update_btn.config(state="disabled")
+        self.update_lbl.config(text="正在检查…", fg=ACCENT)
+        current = version.APP_VERSION
+
+        def worker():
+            try:
+                latest = app_update.fetch_latest_version()
+                newer = app_update.is_newer(latest, current)
+            except app_update.UpdateError as exc:
+                self._update_queue.put(("err", str(exc)))
+            except Exception:
+                self._update_queue.put(("err", "检查更新失败，请稍后再试。"))
+            else:
+                self._update_queue.put(("ok", (latest, newer)))
+
+        threading.Thread(target=worker, daemon=True).start()
+        self._update_poll = self.after(100, self._poll_update)
+
+    def _poll_update(self):
+        try:
+            kind, payload = self._update_queue.get_nowait()
+        except queue.Empty:
+            self._update_poll = self.after(100, self._poll_update)
+            return
+        self._update_checking = False
+        self._update_poll = None
+        try:
+            self.update_btn.config(state="normal")
+            if kind != "ok":
+                self.update_lbl.config(text=payload, fg=P_ERROR)
+                return
+            latest, newer = payload
+            if newer:
+                self.update_lbl.config(
+                    text=f"发现新版本 v{latest}", fg=ACCENT)
+                messagebox.showinfo(
+                    "WorkTimer",
+                    f"发现新版本 v{latest}（当前 v{version.APP_VERSION}）。\n\n"
+                    "更新命令：\n  momoyu update\n或\n"
+                    "  npm install -g momoyu@latest\n\n"
+                    "更新后重新运行 momoyu 即可使用新版本。",
+                    parent=self)
+            else:
+                self.update_lbl.config(
+                    text=f"已是最新版本 v{latest}", fg=GREEN)
+        except tk.TclError:
+            pass
+
     def _generate_mind_pool(self):
         if getattr(self, "_mind_busy", False):
             return
@@ -4746,6 +4821,12 @@ class SettingsDialog(tk.Toplevel):
             except tk.TclError:
                 pass
             self._mind_poll = None
+        if getattr(self, "_update_poll", None) is not None:
+            try:
+                self.after_cancel(self._update_poll)
+            except tk.TclError:
+                pass
+            self._update_poll = None
         super().destroy()
 
     def _save(self):

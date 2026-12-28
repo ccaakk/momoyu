@@ -1,6 +1,24 @@
 # momoyu
 一个有趣的东西
 
+## 通过 npm 安装（Windows）
+
+需要 Node.js 18+。
+
+```bash
+npm install -g momoyu          # 安装（本地 tgz 也可以：npm install -g ./momoyu-0.1.0.tgz）
+momoyu                         # 启动
+momoyu --version               # 查看版本
+momoyu update                  # 更新到最新版（相当于 npm install -g momoyu@latest）
+momoyu reinstall               # 重新释放/修复本地 exe
+momoyu import-data <旧目录>     # 从旧便携版目录迁移配置 / 记忆 / 皮肤（可选）
+```
+
+- 用户数据保存在 `%LOCALAPPDATA%\momoyu\data\`（`worktimer_config.json`、`ai_cache\`、
+  `assets\pets\`），与 npm 包目录分离，更新/重装不会丢；`MOMOYU_HOME` 可覆盖安装根目录。
+- 设置页底部会显示当前版本，并可点「检查更新」查询 npm registry 最新版本（仅点击时联网）。
+- 直接运行 `dist\WorkTimer.exe` 的便携用法保持不变，数据仍保存在 exe 同目录。
+
 ## AI 桌宠（可选）
 
 WorkTimer 支持接入任意 **OpenAI 兼容**接口（默认预设豆包 Ark，也支持 DeepSeek、通义、

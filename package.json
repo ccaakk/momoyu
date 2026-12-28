@@ -1,0 +1,29 @@
+{
+  "name": "momoyu",
+  "version": "0.1.0",
+  "description": "WorkTimer 摸鱼计时 + AI 桌宠（Windows 桌面应用）",
+  "bin": {
+    "momoyu": "bin/momoyu.js"
+  },
+  "files": [
+    "bin",
+    "payload",
+    "README.md"
+  ],
+  "os": [
+    "win32"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "build:exe": "py -3.11 -m PyInstaller --clean WorkTimer.spec",
+    "prepack": "node scripts/prepare-payload.mjs",
+    "release": "npm run build:exe && npm publish"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ccaakk/momoyu.git"
+  },
+  "license": "UNLICENSED"
+}
