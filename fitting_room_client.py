@@ -47,7 +47,8 @@ _ACTION_LABELS = {
     "waiting": "等待",
     "run_left": "向左跑",
     "run_right": "向右跑",
-    "failed": "失败",
+    "review": "张望",
+    "failed": "沮丧",
     "running": "忙碌",
 }
 

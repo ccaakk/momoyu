@@ -178,8 +178,15 @@ SKIN_ITEM = {
     "slotLabel": "正面全身",
     "idleCycle": list(FRAME_KEYS[:4]),
     "actions": {"waving": list(FRAME_KEYS[4:8]),
-                "jumping": list(FRAME_KEYS[8:12])},
-    "actionStepsMs": {"waving": 150, "jumping": 110},
+                "jumping": list(FRAME_KEYS[8:12]),
+                "run_left": list(FRAME_KEYS[4:8]),
+                "run_right": list(FRAME_KEYS[4:8]),
+                "running": list(FRAME_KEYS[4:8]),
+                "review": list(FRAME_KEYS[12:16]),
+                "failed": list(FRAME_KEYS[12:16])},
+    "actionStepsMs": {"waving": 150, "jumping": 110,
+                      "run_left": 90, "run_right": 90, "running": 90,
+                      "review": 180, "failed": 160},
     "bundleBytes": 300000,
     "bundleUrl": f"/api/pet/skins/{SKIN_ID}/bundle",
 }
@@ -294,6 +301,11 @@ class HttpTests(unittest.TestCase):
             self.assertEqual(len(skin.idle_cycle), 4)
             self.assertIn("待机 4 帧", skin.action_summary())
             self.assertIn("挥手 4 帧", skin.action_summary())
+            self.assertIn("向左跑 4 帧", skin.action_summary())
+            self.assertIn("向右跑 4 帧", skin.action_summary())
+            self.assertIn("忙碌 4 帧", skin.action_summary())
+            self.assertIn("张望 4 帧", skin.action_summary())
+            self.assertIn("沮丧 4 帧", skin.action_summary())
             self.assertEqual(skin.bundle_bytes, 300000)
             self.assertEqual(srv.seen[0][0], "/api/pet/skins")
             self.assertEqual(srv.seen[0][1].get("Authorization"),
