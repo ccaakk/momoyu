@@ -74,6 +74,7 @@ class PetOpener:
         if not self._needs_async(path, manifest, zoom):
             try:
                 skin = pet_skin.load_or_fallback(path, zoom=zoom)
+                skin = skin_switch.prepare_skin(skin, path)
             except Exception as exc:
                 return self._fail(exc)
             return self._construct(skin)

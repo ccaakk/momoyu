@@ -106,5 +106,33 @@ class UpdateAvailableTests(unittest.TestCase):
         self.assertTrue(frm.update_available(local, "", SHA_B))
 
 
+class SkinIsAtlasTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = self.tmp.name
+
+    def _write(self, name, data):
+        d = os.path.join(self.root, name)
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, "pet.json"), "w", encoding="utf-8") as f:
+            if isinstance(data, str):
+                f.write(data)
+            else:
+                json.dump(data, f)
+
+    def test_atlas_true_rig_and_missing_false(self):
+        self._write("fitting-atlas", {"render": {"kind": "atlas"}})
+        self._write("fitting-rig", {"render": {"kind": "rig"}})
+        self._write("fitting-plain", {"frames": {"idle_0": "idle_0.png"}})
+        self._write("fitting-bad", "{broken")
+        self.assertTrue(frm.skin_is_atlas("fitting-atlas", self.root))
+        self.assertFalse(frm.skin_is_atlas("fitting-rig", self.root))
+        self.assertFalse(frm.skin_is_atlas("fitting-plain", self.root))
+        self.assertFalse(frm.skin_is_atlas("fitting-bad", self.root))
+        self.assertFalse(frm.skin_is_atlas("fitting-missing", self.root))
+        self.assertFalse(frm.skin_is_atlas("", self.root))
+
+
 if __name__ == "__main__":
     unittest.main()

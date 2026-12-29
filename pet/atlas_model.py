@@ -17,7 +17,9 @@ from dataclasses import dataclass
 from typing import Any, Iterable
 
 ATLAS_COLS = 8                  # 每行帧数
-ATLAS_ROWS = 9                  # 动作行数
+ATLAS_ROWS = 9                  # 基础动作行数（试衣间追加动作后行数会更多，动态推导）
+MAX_ATLAS_ROWS = 24             # 图集最多行数（防异常大图）
+ATLAS_CELL_ASPECT = (192, 208)  # 标准单格宽高比（单格高度按此由宽度推导）
 MIN_CELL = 64                   # 单格最小像素（过小视为无效图集）
 MIN_STEP_MS = 40                # 步进间隔下限
 MAX_STEP_MS = 1000              # 步进间隔上限
@@ -35,6 +37,9 @@ ATLAS_ACTION_KEYS: dict[str, str] = {
     "waiting": "waiting",
     "running": "running",
     "review": "review",
+    "dance": "dance",   # 试衣间追加动作：跳舞
+    "eat": "eat",       # 试衣间追加动作：干饭
+    "sleep": "sleep",   # 试衣间追加动作：打盹
 }
 
 
@@ -114,7 +119,7 @@ def parse_atlas_manifest(data: Any) -> tuple[list[AtlasTrack], list[str]]:
         if not isinstance(spec, dict):
             raise AtlasError(f"轨道 {name} 必须是对象")
         row, frames = spec.get("row"), spec.get("frames")
-        if not _is_int(row) or not 0 <= row < ATLAS_ROWS:
+        if not _is_int(row) or not 0 <= row < MAX_ATLAS_ROWS:
             raise AtlasError(f"轨道 {name} 的 row 非法：{row!r}")
         if not _is_int(frames) or not 1 <= frames <= ATLAS_COLS:
             raise AtlasError(f"轨道 {name} 的 frames 非法：{frames!r}")
@@ -133,21 +138,32 @@ def parse_atlas_manifest(data: Any) -> tuple[list[AtlasTrack], list[str]]:
 
 
 def sheet_grid(width: Any, height: Any) -> tuple[int, int]:
-    """校验图集整图尺寸并返回单格 (w, h)：必须能被 8×9 整除且单格 ≥ MIN_CELL。"""
+    """校验图集整图尺寸并返回单格 (w, h)。
+
+    宽度必须能被 8 整除；单格高度按标准 192:208 比例由单格宽推导，整图高度
+    必须是单格高的整数倍（行数可多于基础 9 行，最多 MAX_ATLAS_ROWS 行）。
+    """
     if not _is_int(width) or not _is_int(height) or width <= 0 or height <= 0:
         raise AtlasError("图集尺寸非法")
-    if width % ATLAS_COLS or height % ATLAS_ROWS:
-        raise AtlasError(f"图集尺寸 {width}×{height} 不是 {ATLAS_COLS}×{ATLAS_ROWS} 网格")
-    cell_w, cell_h = width // ATLAS_COLS, height // ATLAS_ROWS
+    if width % ATLAS_COLS:
+        raise AtlasError(f"图集宽度 {width} 不是 {ATLAS_COLS} 列的整数倍")
+    cell_w = width // ATLAS_COLS
+    cell_h = max(1, round(cell_w * ATLAS_CELL_ASPECT[1] / ATLAS_CELL_ASPECT[0]))
     if cell_w < MIN_CELL or cell_h < MIN_CELL:
         raise AtlasError(f"图集单格过小：{cell_w}×{cell_h}")
+    if height % cell_h:
+        raise AtlasError(
+            f"图集尺寸 {width}×{height} 不是 {ATLAS_COLS}×N 网格（单格高 {cell_h}）")
+    rows = height // cell_h
+    if rows > MAX_ATLAS_ROWS:
+        raise AtlasError(f"图集行数 {rows} 超过上限 {MAX_ATLAS_ROWS}")
     return cell_w, cell_h
 
 
 def cell_rect(row: int, col: int, cell_w: int,
               cell_h: int) -> tuple[int, int, int, int]:
     """第 row 行、第 col 帧的单格像素矩形 (left, top, right, bottom)。"""
-    if not _is_int(row) or not 0 <= row < ATLAS_ROWS:
+    if not _is_int(row) or not 0 <= row < MAX_ATLAS_ROWS:
         raise AtlasError(f"图集行号越界：{row!r}")
     if not _is_int(col) or not 0 <= col < ATLAS_COLS:
         raise AtlasError(f"图集列号越界：{col!r}")
@@ -201,7 +217,8 @@ def frame_layout(boxes: Iterable[tuple[int, int, int, int] | None], *,
 
 
 __all__ = [
-    "ATLAS_COLS", "ATLAS_ROWS", "MIN_CELL", "MIN_STEP_MS", "MAX_STEP_MS",
+    "ATLAS_COLS", "ATLAS_ROWS", "MAX_ATLAS_ROWS", "ATLAS_CELL_ASPECT",
+    "MIN_CELL", "MIN_STEP_MS", "MAX_STEP_MS",
     "DEFAULT_STEP_MS", "TOP_PAD", "ATLAS_ACTION_KEYS", "AtlasError",
     "AtlasTrack", "AtlasLayout", "clamp_step", "momoyu_key", "frame_key",
     "parse_atlas_manifest", "sheet_grid", "cell_rect", "union_bbox",

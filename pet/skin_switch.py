@@ -26,10 +26,19 @@ CANCEL_TEXT = "已取消"  # 被新请求覆盖时回调给旧请求的提示
 
 
 # ---------------------------------------------------------------- 加载器
+def prepare_skin(skin: Any, path: str | None) -> Any:
+    """给已安装的平铺皮肤追加程序化动作；不适用或失败时原样返回。"""
+    try:
+        import pet.proc_frames as proc_frames
+        return proc_frames.prepare(skin, path or "")
+    except Exception:
+        return skin
+
+
 def _default_loader(path: str, zoom: float):
     """默认加载器：严格加载，失败抛 SkinError（不静默回退鱼）。"""
     import pet.pet_skin as pet_skin
-    return pet_skin.load_strict(path, zoom=zoom)
+    return prepare_skin(pet_skin.load_strict(path, zoom=zoom), path)
 
 
 class SkinSwitcher:
@@ -181,6 +190,9 @@ def swap_pet_skin(pet: Any, skin: Any) -> bool:
         return False
     pet._tick_count = 0 if getattr(skin, "idle_keys", ()) else 2
     pet._zoom_base_skin = skin
+    ctl = getattr(pet, "_zoom_preview_cache", None)
+    if ctl is not None and hasattr(ctl, "reset"):
+        ctl.reset(skin)
     pct = pet_zoom.zoom_to_percent(float(getattr(skin, "zoom", 1.0) or 1.0))
     pet._zoom_pct = pct
     pet._zoom_target_pct = pct
@@ -238,6 +250,7 @@ class SkinSwitchSession:
         from pet.pet_skin import load_skin_cached
         try:
             skin = load_skin_cached(path, zoom=zoom)
+            skin = prepare_skin(skin, path)
         except Exception as exc:
             self._warn(f"桌宠素材无法使用：\n{exc}")
             self._finish(on_done, False, str(exc))
@@ -355,5 +368,5 @@ class SkinSwitchSession:
 
 __all__ = [
     "POLL_MS", "SkinSwitcher", "classify_switch_result", "initial_frame_key",
-    "swap_pet_skin", "SkinSwitchSession",
+    "prepare_skin", "swap_pet_skin", "SkinSwitchSession",
 ]

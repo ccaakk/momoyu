@@ -19,6 +19,7 @@ import webbrowser
 from datetime import datetime
 from tkinter import messagebox
 
+import fitting_room.fitting_room_action_dialog as fitting_room_action_dialog  # 生成新动作对话框（Tk）
 import fitting_room.fitting_room_client as fitting_room_client
 import fitting_room.fitting_room_meta as fitting_room_meta  # 皮肤安装元数据（纯标准库）
 import fitting_room.fitting_room_preview as fitting_room_preview  # 列表缩略图下载（纯标准库）
@@ -437,6 +438,8 @@ class FittingRoomDialog(tk.Toplevel):
                 self._row_buttons[skin.id] = btn
                 self._row_labels[skin.id] = "更新"
                 self._set_row_state(skin.id)
+            if skin.status == "succeeded" and skin.render_kind == "atlas" and dir_name:
+                self._action_button(btns, skin.id, skin.display_name)
             self._button(
                 btns, "删除",
                 lambda i=dir_name, d=skin.display_name: self._delete(i, d)
@@ -516,6 +519,8 @@ class FittingRoomDialog(tk.Toplevel):
             self._button(btns, "使用",
                          lambda i=dir_name, d=display: self._use(i, d),
                          accent=True).pack(fill="x")
+        if (slug := entry.get("slug") or "") and fitting_room_meta.skin_is_atlas(dir_name):
+            self._action_button(btns, slug, display)
         self._button(btns, "删除",
                      lambda i=dir_name, d=display: self._delete(i, d)
                      ).pack(fill="x", pady=(4, 0))
@@ -534,6 +539,26 @@ class FittingRoomDialog(tk.Toplevel):
             btn.config(text=text, state="normal" if enabled else "disabled")
         except tk.TclError:
             pass
+
+    def _action_button(self, btns, slug, display):
+        self._button(btns, "生成动作…", lambda: self._open_action_dialog(
+            slug, display)).pack(fill="x", pady=(4, 0))
+
+    def _open_action_dialog(self, skin_id, display):
+        dlg = getattr(self, "_action_dialog", None)
+        if dlg is not None and dlg.winfo_exists():
+            return dlg.lift()
+        self._action_dialog = fitting_room_action_dialog.FittingRoomActionDialog(
+            self, skin_id, display, self._effective_cfg(), on_done=self._on_actions_done)
+
+    def _on_actions_done(self, dir_name, display):
+        if self.app.cfg.get("pet_skin") == dir_name:
+            self._switch_to(dir_name, display, f"已添加新动作并重新加载 {display}",
+                            "已添加新动作，但重新加载皮肤失败")
+        else:
+            self._local = self._read_local()
+            self._render(keep_scroll=True)
+            self._status(f"已给 {display} 添加新动作，切到它即可播放", GREEN)
 
     # ---- 操作 ----
     def _install(self, skin):

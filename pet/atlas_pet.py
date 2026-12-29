@@ -82,6 +82,11 @@ def _load_plan(skin_dir: str, manifest: dict[str, Any]):
         cell_w, cell_h = atlas_model.sheet_grid(sheet.width, sheet.height)
     except AtlasError as exc:
         raise pet_skin.SkinError(str(exc)) from exc
+    rows = sheet.height // cell_h
+    for track in tracks:
+        if track.row >= rows:
+            raise pet_skin.SkinError(
+                f"图集轨道 {track.name} 的行号 {track.row} 超出实际行数 {rows}")
     return tracks, warnings, sheet, cell_w, cell_h
 
 
@@ -109,7 +114,8 @@ def _compose_canvas(cells: dict[str, tuple[Any, Image.Image]], idle_key: str,
     try:
         layout = atlas_model.frame_layout(
             boxes, baseline_box=baseline_box, canvas_w=cw, canvas_h=ch,
-            baseline_y=baseline_y)
+            baseline_y=baseline_y,
+            top_pad=max(1, round(baseline_y / 15)))
     except AtlasError as exc:
         raise pet_skin.SkinError(f"图集布局失败：{exc}") from exc
     frames: dict[str, Image.Image] = {}

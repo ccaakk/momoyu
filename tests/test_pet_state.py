@@ -195,6 +195,32 @@ class AmbientPoolTests(unittest.TestCase):
         self.assertNotIn("click", pool)
         self.assertNotIn("custom", pool)
 
+    def test_optional_actions_enter_pool_only_when_skin_has_them(self):
+        baseline = len(pet_state.ambient_pool("working", ALL_ACTIONS))
+        actions = dict(ALL_ACTIONS, nod=("n",), dance=("d",), eat=("e",))
+        pool = pet_state.ambient_pool("working", actions)
+        self.assertEqual(pool.count("nod"), 2)
+        self.assertEqual(pool.count("dance"), pet_state.RARE_ACTION_WEIGHT)
+        self.assertEqual(pool.count("eat"), pet_state.RARE_ACTION_WEIGHT)
+        self.assertEqual(len(pool), baseline + 4)
+
+    def test_optional_weights_table_covers_states(self):
+        table = pet_state.OPTIONAL_ACTION_WEIGHTS
+        self.assertEqual(set(table), set(pet_state.AMBIENT_POOLS))
+        for state, weights in table.items():
+            for name, weight in weights.items():
+                self.assertIn(name, pet_state.OPTIONAL_ACTIONS)
+                self.assertIsInstance(weight, int)
+                self.assertGreater(weight, 0)
+        actions = {"dance": ("d",)}
+        self.assertEqual(pet_state.ambient_pool("rest", actions).count("dance"),
+                         2)
+
+    def test_optional_actions_ignored_in_overlay_states(self):
+        actions = {"nod": ("n",)}
+        for state in pet_state.OVERLAY_STATES:
+            self.assertEqual(pet_state.ambient_pool(state, actions), [])
+
     def test_every_pool_state_is_an_activity(self):
         self.assertEqual(set(pet_state.AMBIENT_POOLS),
                          set(pet_state.ACTIVITY_STATES))

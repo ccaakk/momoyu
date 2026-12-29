@@ -31,6 +31,7 @@ import core.config_io as config_io          # 配置读写：损坏备份 / 原�
 import core.crash_log as crash_log          # 未捕获异常写本地日志（纯标准库）
 import fitting_room.fitting_room_client as fitting_room_client  # 试衣间桌宠客户端（纯标准库，仅用户操作时联网）
 import fitting_room.fitting_room_dialog as fitting_room_dialog  # 试衣间桌宠窗口（Tk）
+import pet.pet_actions as pet_actions       # 程序化动作规格 + 动作标签/台词兜底（纯逻辑）
 import pet.pet_ai as pet_ai             # 可选 AI 接入；纯标准库，无网络副作用
 import pet.pet_bubble as pet_bubble         # 桌宠头顶气泡绘制（Tk）
 import pet.pet_mind as pet_mind           # 桌宠心智：心情/好感/内心台词调度（纯逻辑）
@@ -42,7 +43,7 @@ import settings.settings_dialog as settings_dialog    # 设置窗口：多页签
 import core.single_instance as single_instance    # Windows 单实例互斥（纯标准库）
 import pet.skin_switch as skin_switch        # 桌宠切皮肤：后台加载 + 原地换皮（不依赖 Tk）
 import chat.stream_pacing as stream_pacing      # 流式打字机节奏（纯数值，无 Tk）
-import pet.zoom_preview as zoom_preview       # 桌宠缩放预览缓存（Pillow，不依赖 Tk）
+import pet.zoom_master as zoom_master         # 桌宠缩放预览母版来源（Pillow，不依赖 Tk）
 import core.window_policy as window_policy      # 窗口层级策略：普通表单不置顶
 
 
@@ -1436,7 +1437,9 @@ class BigFishPet(tk.Toplevel):
         if skin is None:
             from pet.pet_skin import load_or_fallback
             pct = pet_zoom.normalize_percent(app.cfg.get("pet_scale"))
-            skin = load_or_fallback(zoom=pet_zoom.percent_to_zoom(pct))
+            skin = skin_switch.prepare_skin(
+                load_or_fallback(zoom=pet_zoom.percent_to_zoom(pct)),
+                app._selected_skin_dir())
         self.skin = skin
         self.W, self.H = skin.size
         self._motion_cfg = skin.manifest.get("motion", {})
@@ -1494,7 +1497,9 @@ class BigFishPet(tk.Toplevel):
         self._zoom_final_pct = self._zoom_pct
         self._zoom_preview_pct = self._zoom_pct
         self._zoom_base_skin = skin
-        self._zoom_preview_cache = zoom_preview.PreviewCache()
+        self._zoom_preview_cache = zoom_master.MasterController(
+            path_getter=lambda: self.app._selected_skin_dir())
+        self._zoom_preview_cache.reset(skin)
         self._zoom_token = 0
         self._zoom_busy = False
         self._zoom_dirty = False
@@ -1665,14 +1670,18 @@ class BigFishPet(tk.Toplevel):
         for name in pet_state.ACTION_ORDER:
             if name in self.skin.actions or name in FALLBACK_ACTIONS:
                 menu.add_command(
-                    label=ACTION_LABELS.get(name, name),
+                    label=(ACTION_LABELS.get(name)
+                           or pet_actions.label_for(self.skin.manifest, name)
+                           or name),
                     command=lambda n=name: self._schedule(
                         20, lambda: self._play_action(
                             n, force=True, say_quote=True)))
                 shown = True
         for name in sorted(set(self.skin.actions) - set(pet_state.ACTION_ORDER)):
             menu.add_command(
-                label=name,
+                label=(ACTION_LABELS.get(name)
+                       or pet_actions.label_for(self.skin.manifest, name)
+                       or name),
                 command=lambda n=name: self._schedule(
                     20, lambda: self._play_action(
                         n, force=True, say_quote=True)))
@@ -1904,6 +1913,11 @@ class BigFishPet(tk.Toplevel):
                 self._apply_zoom_wheel_delta(delta)
         if self._closed:
             return
+        if (self._zoom_preview_cache.poll()
+                and self._zoom_preview_after is None
+                and self._zoom_preview_pct != self._zoom_pct):
+            self._zoom_preview_pct = None
+            self._zoom_preview_tick()
         self._schedule(50, self._poll_zoom_hook)
 
     def _zoom_floor_pct(self) -> int:
@@ -1966,7 +1980,7 @@ class BigFishPet(tk.Toplevel):
         if target == self._zoom_preview_pct:
             return
         try:
-            preview = self._zoom_preview_cache.get(self._zoom_base_skin, target)
+            preview = self._zoom_preview_cache.preview_for(target)
         except Exception:
             return
         self._apply_display_skin(preview)
@@ -2000,6 +2014,7 @@ class BigFishPet(tk.Toplevel):
             try:
                 import pet.pet_skin as pet_skin
                 skin = pet_skin.load_strict(path, zoom=zoom)
+                skin = skin_switch.prepare_skin(skin, path)
                 results.put((token, pct, skin, None))
             except Exception as exc:  # noqa: BLE001
                 results.put((token, pct, None, exc))
@@ -2034,6 +2049,7 @@ class BigFishPet(tk.Toplevel):
                 failed=failed)
             if status == "accept":
                 self._zoom_base_skin = skin
+                self._zoom_preview_cache.on_formal(skin)
                 self._zoom_pct = pct
                 self._zoom_preview_pct = pct
                 self._apply_display_skin(skin, final=True)
@@ -2358,7 +2374,8 @@ class BigFishPet(tk.Toplevel):
     def _pick_action_quote(self, name):
         """为动作挑一句专属台词；优先 AI 缓存，未配置时用内置台词。"""
         pool = ((self._ai_quotes.get(name) if self._ai_quotes else None)
-                or ACTION_QUOTES.get(name) or ())
+                or ACTION_QUOTES.get(name)
+                or pet_actions.quotes_for(self.skin.manifest, name) or ())
         if not pool:
             return None
         last = self._last_action_quotes.get(name)
@@ -5301,7 +5318,10 @@ def main():
         return
     log_dir = os.path.dirname(CONFIG_PATH)
     crash_log.install(log_dir)
+    import core.win_dpi as win_dpi
+    dpi_mode = win_dpi.enable()
     root = tk.Tk()
+    win_dpi.pin_tk_scaling(root, dpi_mode)
     crash_log.hook_tk(root, log_dir)
     FloatingWindow(root)
     root.mainloop()

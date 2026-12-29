@@ -18,9 +18,14 @@ DEFAULT_LIMIT = 6                 # 默认保留的预览档位数（50%–400% 
 
 
 def _base_id(base_skin: Any) -> Any:
-    """底图标识：优先用内容指纹 cache_key，缺失时退回对象 id。"""
+    """底图标识：内容指纹 + 底图自身档位（同指纹不同倍率的像素不同，不能共用）。"""
+    try:
+        zoom = float(getattr(base_skin, "zoom", 1.0) or 1.0)
+    except (TypeError, ValueError):
+        zoom = 1.0
+    pct = int(round(zoom * 100.0))
     key = getattr(base_skin, "cache_key", None)
-    return key if key else id(base_skin)
+    return (key, pct) if key else ("id", id(base_skin), pct)
 
 
 class PreviewCache:

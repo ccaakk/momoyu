@@ -153,6 +153,42 @@ class AtlasModelTests(unittest.TestCase):
         self.assertIn("sleeping", warnings[0])
         self.assertNotIn("sleeping", [t.name for t in tracks])
 
+    def test_appended_action_rows_map_to_same_name_keys(self):
+        # 试衣间追加动作：dance/eat/sleep 行名直接作为 momoyu 动作键
+        for name in ("dance", "eat", "sleep"):
+            self.assertEqual(atlas_model.momoyu_key(name), name)
+        data = atlas_json()
+        data["tracks"]["dance"] = {"row": 9, "frames": 8, "stepMs": 140,
+                                   "loop": True}
+        data["tracks"]["eat"] = {"row": 10, "frames": 8, "stepMs": 160,
+                                 "loop": True}
+        tracks, warnings = atlas_model.parse_atlas_manifest(data)
+        self.assertEqual(warnings, [])
+        by_key = {t.key: t for t in tracks}
+        self.assertEqual(by_key["dance"].row, 9)
+        self.assertEqual(by_key["dance"].step_ms, 140)
+        self.assertEqual(by_key["dance"].keys[:2], ("dance_0", "dance_1"))
+        self.assertTrue(by_key["dance"].loop)
+        self.assertEqual(by_key["eat"].row, 10)
+
+    def test_compose_canvas_uses_scaled_top_pad_for_hires_canvas(self):
+        cell = Image.new("RGBA", (CELL_W, CELL_H), (0, 0, 0, 0))
+        ImageDraw.Draw(cell).rectangle(
+            (CONTENT_RECT[0], CONTENT_RECT[1],
+             CONTENT_RECT[2] - 1, CONTENT_RECT[3] - 1), fill=COLOR)
+        cells = {"idle_0": (cell.getchannel("A").getbbox(), cell)}
+        manifest = {"canvas": {"w": 960, "h": 1280, "baseline_y": 1200}}
+        frame = atlas_pet._compose_canvas(cells, "idle_0", manifest)["idle_0"]
+        layout = atlas_model.frame_layout(
+            [CONTENT_RECT], baseline_box=CONTENT_RECT, canvas_w=960,
+            canvas_h=1280, baseline_y=1200, top_pad=80)
+        bbox = frame.getchannel("A").getbbox()
+        self.assertEqual(
+            bbox,
+            (layout.left, layout.top,
+             layout.left + layout.out_w, layout.top + layout.out_h))
+        self.assertEqual(layout.top, 80)
+
     def test_step_clamped(self):
         data = atlas_json()
         data["tracks"]["waving"]["stepMs"] = 5
@@ -177,7 +213,7 @@ class AtlasModelTests(unittest.TestCase):
         data["tracks"] = {}
         bad.append(data)
         data = atlas_json()
-        data["tracks"]["idle"]["row"] = 9
+        data["tracks"]["idle"]["row"] = atlas_model.MAX_ATLAS_ROWS
         bad.append(data)
         data = atlas_json()
         data["tracks"]["idle"]["frames"] = 0
@@ -202,12 +238,27 @@ class AtlasModelTests(unittest.TestCase):
             with self.assertRaises(atlas_model.AtlasError, msg=f"{w}x{h}"):
                 atlas_model.sheet_grid(w, h)
 
+    def test_sheet_grid_allows_appended_action_rows(self):
+        # 试衣间追加动作后图集行数变多：高度按单格高整数倍推导行数
+        self.assertEqual(atlas_model.sheet_grid(1536, 2080), (192, 208))
+        self.assertEqual(atlas_model.sheet_grid(1536, 208 * 12), (192, 208))
+        over = 208 * (atlas_model.MAX_ATLAS_ROWS + 1)
+        with self.assertRaises(atlas_model.AtlasError):
+            atlas_model.sheet_grid(1536, over)
+
+    def test_parse_accepts_row_beyond_base_nine(self):
+        data = atlas_json()
+        data["tracks"]["idle"]["row"] = 9
+        tracks, warnings = atlas_model.parse_atlas_manifest(data)
+        self.assertEqual(warnings, [])
+        self.assertEqual(next(t.row for t in tracks if t.key == "idle"), 9)
+
     def test_cell_rect(self):
         self.assertEqual(atlas_model.cell_rect(0, 0, 192, 208),
                          (0, 0, 192, 208))
         self.assertEqual(atlas_model.cell_rect(3, 2, 192, 208),
                          (384, 624, 576, 832))
-        for row, col in ((9, 0), (-1, 0), (0, 8), (0, -1)):
+        for row, col in ((atlas_model.MAX_ATLAS_ROWS, 0), (-1, 0), (0, 8), (0, -1)):
             with self.assertRaises(atlas_model.AtlasError):
                 atlas_model.cell_rect(row, col, 192, 208)
 
@@ -396,6 +447,28 @@ class AtlasSkinLoadTests(unittest.TestCase):
         write_atlas_skin(self.root, atlas=atlas)
         skin = pet_skin.load_skin(self.root)
         self.assertIn("sleeping", skin.warning)
+
+    def test_load_atlas_skin_with_appended_rows(self):
+        atlas = atlas_json()
+        atlas["tracks"]["dance"] = {"row": 9, "frames": 8, "stepMs": 140,
+                                    "loop": True}
+        manifest = atlas_pet_json()
+        manifest["render"]["actions"].append("dance")
+        img = Image.new("RGBA", (SHEET_W, CELL_H * 10), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(img)
+        for row in (0, 9):
+            for col in range(8):
+                x0, y0 = col * CELL_W + CONTENT_RECT[0], row * CELL_H + CONTENT_RECT[1]
+                x1, y1 = col * CELL_W + CONTENT_RECT[2] - 1, row * CELL_H + CONTENT_RECT[3] - 1
+                draw.rectangle((x0, y0, x1, y1), fill=COLOR)
+        write_atlas_skin(self.root, sheet=atlas_bytes(img),
+                         atlas=atlas, manifest=manifest)
+        skin = pet_skin.load_skin(self.root)
+        self.assertEqual(skin.warning, "")
+        self.assertEqual(skin.actions.get("dance"),
+                         tuple(f"dance_{i}" for i in range(8)))
+        self.assertEqual(skin.action_steps_ms["dance"], 140)
+        self.assertIsNotNone(non_magic_bbox(skin.frames["dance_0"]))
 
     def test_validate_atlas_accepts_good_skin(self):
         write_atlas_skin(self.root)

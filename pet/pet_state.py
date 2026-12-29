@@ -40,6 +40,22 @@ OVERLAY_STATES = OVERLAY_PRIORITY
 ACTION_ORDER = ("waving", "jumping", "run_right", "run_left",
                 "running", "waiting", "review", "failed")
 
+# 可选动作：程序化派生（nod/wiggle/hop/stretch）或试衣间生图（dance/eat/sleep）
+# 皮肤真有这些动作才进随机池；不改 ACTION_ORDER / AMBIENT_POOLS（既有测试锁定）
+OPTIONAL_ACTIONS = ("nod", "wiggle", "hop", "stretch", "dance", "eat", "sleep")
+OPTIONAL_ACTION_WEIGHTS = {
+    "before": {"nod": 1, "stretch": 2, "sleep": 2},
+    "working": {"nod": 2, "stretch": 1, "wiggle": 1},
+    "lunch": {"eat": 3, "nod": 1, "sleep": 1},
+    "after": {"hop": 2, "wiggle": 2, "dance": 1},
+    "rest": {"stretch": 3, "sleep": 3, "dance": 2},
+    "moyu": {"wiggle": 2, "dance": 2, "eat": 2},
+    "agent_thinking": {"nod": 1},
+    "agent_working": {"hop": 1},
+    "agent_waiting": {"nod": 2},
+    "agent_done": {"hop": 3, "dance": 2},
+}
+
 # 各活动状态的随机动作权重；不在表里的覆盖态没有随机动作
 AMBIENT_POOLS = {
     "before": {"waiting": 4, "review": 4},
@@ -246,6 +262,11 @@ def ambient_pool(state: str, actions: object) -> list[str]:
         if not actions.get(name):
             continue
         pool.extend([name] * weights.get(name, RARE_ACTION_WEIGHT))
+    optional = OPTIONAL_ACTION_WEIGHTS.get(state) or {}
+    for name in OPTIONAL_ACTIONS:
+        if not actions.get(name):
+            continue
+        pool.extend([name] * int(optional.get(name, RARE_ACTION_WEIGHT)))
     return pool
 
 
@@ -293,6 +314,8 @@ __all__ = [
     "OVERLAY_PRIORITY",
     "OVERLAY_STATES",
     "ACTION_ORDER",
+    "OPTIONAL_ACTIONS",
+    "OPTIONAL_ACTION_WEIGHTS",
     "AMBIENT_POOLS",
     "RARE_ACTION_WEIGHT",
     "AMBIENT_INTERVAL_MS",

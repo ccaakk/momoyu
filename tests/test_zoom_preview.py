@@ -55,6 +55,18 @@ class PreviewCacheTests(unittest.TestCase):
         self.assertIs(first, second)
         self.assertEqual(len(calls), 1)
 
+    def test_same_cache_key_different_zoom_does_not_share(self):
+        calls = []
+        cache = zoom_preview.PreviewCache()
+        one, two = _Base(("fp", 1)), _Base(("fp", 1))
+        one.zoom, two.zoom = 1.0, 2.0
+        with mock.patch.object(pet_skin, "scale_skin_for_preview",
+                               side_effect=self._fake_scale(calls)):
+            first = cache.get(one, 150)
+            second = cache.get(two, 150)
+        self.assertIsNot(first, second)
+        self.assertEqual(len(calls), 2)
+
     def test_lru_evicts_oldest_beyond_limit(self):
         calls = []
         cache = zoom_preview.PreviewCache(limit=2)

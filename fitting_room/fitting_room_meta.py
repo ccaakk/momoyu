@@ -85,7 +85,26 @@ def update_available(local: Any, server_updated_at: Any = "",
     return False
 
 
+def skin_is_atlas(dir_name: Any, root: str | None = None) -> bool:
+    """本地已安装皮肤是否图集渲染（pet.json 的 render.kind == "atlas"）。
+
+    目录缺失 / 文件损坏 / 字段缺失一律返回 False（界面据此决定是否显示「生成动作…」）。
+    """
+    import fitting_room.fitting_room_client as fitting_room_client
+    if not isinstance(dir_name, str) or not dir_name:
+        return False
+    try:
+        base = fitting_room_client.skins_root(root)
+        with open(os.path.join(base, dir_name, "pet.json"),
+                  encoding="utf-8") as f:
+            manifest = json.load(f)
+    except (OSError, ValueError):
+        return False
+    render = manifest.get("render") if isinstance(manifest, dict) else None
+    return isinstance(render, dict) and render.get("kind") == "atlas"
+
+
 __all__ = [
     "META_NAME", "META_FIELDS", "clean_meta", "meta_path", "read_meta",
-    "write_meta", "update_available",
+    "write_meta", "update_available", "skin_is_atlas",
 ]
