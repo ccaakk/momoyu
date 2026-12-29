@@ -22,6 +22,7 @@ from tkinter import messagebox
 import fitting_room_client
 import fitting_room_meta  # 皮肤安装元数据（纯标准库）
 import fitting_room_preview  # 列表缩略图下载（纯标准库）
+import window_policy  # 窗口层级策略：普通表单不置顶
 
 CARD = "#191e26"
 BG = "#20242c"
@@ -103,8 +104,7 @@ class FittingRoomDialog(tk.Toplevel):
         self.title("WorkTimer 试衣间桌宠")
         self.configure(bg=BG, padx=14, pady=10)
         self.resizable(False, False)
-        self.transient(app.root)
-        self.attributes("-topmost", True)
+        window_policy.make_normal_window(self)
 
         top = tk.Frame(self, bg=BG)
         top.pack(fill="x")

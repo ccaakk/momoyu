@@ -179,6 +179,83 @@ class TkBodyTests(unittest.TestCase):
         finally:
             self.root.withdraw()
 
+    def _single_only(self):
+        return self._make(questions=[{
+            "question": "选哪个？", "header": "", "multi_select": False,
+            "options": [
+                {"label": "A", "description": ""},
+                {"label": "B", "description": ""},
+            ]}])
+
+    def _multi_only(self):
+        return self._make(questions=[{
+            "question": "要哪些？", "header": "", "multi_select": True,
+            "options": [
+                {"label": "甲", "description": ""},
+                {"label": "乙", "description": ""},
+                {"label": "丙", "description": ""},
+            ]}])
+
+    def test_single_default_is_unset_and_not_tristate(self):
+        body = self._single_only()
+        state = body._states[0]
+        value = state["var"].get()
+        self.assertNotIn(value, state["labels"])
+        self.assertNotEqual(value, "")
+        self.assertNotEqual(value, state["tristate"])
+        self.assertNotEqual(value, state["custom_value"])
+        radios = [w for w in self._descendants(body._inner)
+                  if isinstance(w, tk.Radiobutton)]
+        self.assertTrue(radios)
+        for rb in radios:
+            self.assertNotEqual(str(rb.cget("tristatevalue")),
+                                str(state["var"].get()))
+        self.assertIsNone(body.answers())
+
+    def test_single_custom_typed_answer(self):
+        body = self._single_only()
+        state = body._states[0]
+        state["var"].set(state["custom_value"])
+        self.assertIsNone(body.answers())  # 选了自定义但没填 → 未答
+        state["custom_text"].set("  我自己写  ")
+        self.assertEqual(body.answers(), {"选哪个？": "我自己写"})
+        state["var"].set("A")  # 切回普通选项后忽略自定义文本
+        self.assertEqual(body.answers(), {"选哪个？": "A"})
+
+    def test_multi_custom_typed_answer_appended_after_labels(self):
+        body = self._multi_only()
+        state = body._states[0]
+        state["items"][0][1].set(True)   # 甲
+        state["custom_var"].set(True)
+        self.assertIsNone(body.answers())  # 勾了自定义未填 → 未答
+        state["custom_text"].set(" 自己写 ")
+        self.assertEqual(body.answers(), {"要哪些？": "甲, 自己写"})
+        state["items"][0][1].set(False)
+        self.assertEqual(body.answers(), {"要哪些？": "自己写"})
+        state["custom_var"].set(False)   # 取消勾选 → 忽略自定义文本
+        self.assertIsNone(body.answers())
+
+    def test_custom_row_selects_on_input_and_limits_length(self):
+        body = self._single_only()
+        state = body._states[0]
+        entry = state["custom_entry"]
+        self.assertIsNotNone(entry)
+        self.assertTrue(entry.bind("<KeyRelease>"))
+        self.assertTrue(entry.bind("<FocusIn>"))
+        calls = []
+        body.on_change(lambda: calls.append(1))
+        state["custom_text"].set("abc")
+        body._select_custom(state)
+        self.assertEqual(state["var"].get(), state["custom_value"])
+        self.assertGreaterEqual(len(calls), 1)
+        self.assertTrue(body._validate_custom_text("x" * bodies.CUSTOM_TEXT_MAX))
+        self.assertFalse(
+            body._validate_custom_text("x" * (bodies.CUSTOM_TEXT_MAX + 1)))
+        labels = [w.get("1.0", "end-1c")
+                  for w in self._descendants(body._inner)
+                  if isinstance(w, bodies.markup.MarkupText)]
+        self.assertIn(bodies.CUSTOM_LABEL, labels)
+
     @staticmethod
     def _descendants(widget):
         out = []

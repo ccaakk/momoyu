@@ -27,8 +27,8 @@ from agent_hook_script import HOOK_SCRIPT  # Node 钩子脚本文本（独立模
 EVENTS_FILE_NAME = "agent_hook_events.jsonl"
 # 需要等待用户在桌宠面板决定的钩子事件（附带确认目录与最长等待秒数）
 CONFIRM_HOOK_EVENTS = ("PermissionRequest", "PreToolUse")
-# PreToolUse 只在这些工具调用时触发 momoyu 钩子（计划批准 / 提问选择）
-PRETOOL_MATCHER = "AskUserQuestion|ExitPlanMode"
+# PreToolUse 只在这些工具调用时触发 momoyu 钩子（提问选择；计划批准走 PermissionRequest）
+PRETOOL_MATCHER = "AskUserQuestion"
 
 
 def find_node() -> str | None:

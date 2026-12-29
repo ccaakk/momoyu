@@ -51,6 +51,17 @@ def panel_position(pet_x: int, pet_y: int, pet_w: int, pet_h: int,
             clamp(int(y), PANEL_MARGIN, max_y))
 
 
+def drag_position(x: int, y: int, panel_w: int, title_h: int,
+                  screen_w: int, screen_h: int) -> tuple[int, int]:
+    """把用户拖动后的面板左上角夹进屏幕：左右完整留在屏内，标题条上下不出屏。
+
+    面板比屏幕宽（高）时对应轴上界退化为 0（贴左上角），保证标题条始终可抓回。
+    """
+    max_x = max(0, int(screen_w) - max(1, int(panel_w)))
+    max_y = max(0, int(screen_h) - max(1, int(title_h)))
+    return (clamp(int(x), 0, max_x), clamp(int(y), 0, max_y))
+
+
 __all__ = [
     "PANEL_WIDTH",
     "PANEL_MIN_HEIGHT",
@@ -60,4 +71,5 @@ __all__ = [
     "WIN_STATES",
     "clamp",
     "panel_position",
+    "drag_position",
 ]

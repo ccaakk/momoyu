@@ -151,8 +151,17 @@ def validate_questions(raw: object) -> list[dict] | None:
     return out
 
 
-def _multi_answer_ok(value: str, labels: list[str]) -> bool:
-    """多选答案是否为按选项原顺序、不重复的若干 label 以 ", " 连接。"""
+def _custom_answer_ok(value: object) -> bool:
+    """自定义输入答案（「Type something」）：非空、无首尾空白、无控制字符、≤ ANSWER_MAX_CHARS。"""
+    if not isinstance(value, str) or not value or len(value) > ANSWER_MAX_CHARS:
+        return False
+    if value != value.strip():
+        return False
+    return not any(ord(ch) < 0x20 or ord(ch) == 0x7f for ch in value)
+
+
+def _label_join_ok(value: str, labels: list[str]) -> bool:
+    """是否按选项原顺序、不重复的若干 label 以 ", " 连接。"""
     n = len(labels)
     if n <= 0 or n > 12:
         return False
@@ -163,8 +172,41 @@ def _multi_answer_ok(value: str, labels: list[str]) -> bool:
     return False
 
 
+def _all_parts_are_labels(value: str, labels: list[str]) -> bool:
+    """按 ", " 拆开后是否每一段都是选项 label（纯选项名拼接，可能是乱序 / 重复）。"""
+    parts = value.split(", ")
+    return bool(parts) and all(part in labels for part in parts)
+
+
+def _multi_answer_ok(value: str, labels: list[str]) -> bool:
+    """多选答案：选项顺序拼接、选项顺序拼接后追加 ", 自定义文本"，或纯自定义文本。
+
+    纯选项名却乱序 / 重复拼接（如 "丙, 甲"、"甲, 甲"）仍判非法。
+    """
+    if _label_join_ok(value, labels):
+        return True
+    n = len(labels)
+    if n <= 0 or n > 12:
+        return False
+    for mask in range(1, 1 << n):
+        picked = [labels[i] for i in range(n) if mask & (1 << i)]
+        prefix = ", ".join(picked) + ", "
+        if not value.startswith(prefix):
+            continue
+        tail = value[len(prefix):]
+        if _custom_answer_ok(tail) and not _all_parts_are_labels(tail, labels):
+            return True
+    if not _custom_answer_ok(value):
+        return False
+    return not _all_parts_are_labels(value, labels)
+
+
 def validate_answers(req: object, answers: object) -> dict | None:
-    """校验 question 请求的作答：全部问题已答且值合法时返回归一化 dict；否则 None。"""
+    """校验 question 请求的作答：全部问题已答且值合法时返回归一化 dict；否则 None。
+
+    单选接受选项 label 或自定义文本（「Type something」）；多选接受选项顺序拼接、
+    选项拼接后追加自定义文本或纯自定义文本（规则与钩子 JS validateAnswers 一致）。
+    """
     if not isinstance(req, dict) or req.get("kind") != "question":
         return None
     questions = req.get("questions")
@@ -191,7 +233,7 @@ def validate_answers(req: object, answers: object) -> dict | None:
         if q.get("multi_select") is True:
             if not _multi_answer_ok(value, labels):
                 return None
-        elif value not in labels:
+        elif value not in labels and not _custom_answer_ok(value):
             return None
         out[key] = value
     return out

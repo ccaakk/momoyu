@@ -42,8 +42,8 @@ def _render_hooks(dlg) -> None:
         text = "旧版 3 事件钩子（未完整）：点「安装 Claude Code 钩子」升级到 6 个事件"
         fg = theme.ORANGE
     elif partial:
-        text = ("旧版 5 事件钩子（未完整）：点「安装 Claude Code 钩子」升级到 6 个事件"
-                "（新增 PreToolUse）")
+        text = ("旧版钩子（未完整）：点「安装 Claude Code 钩子」升级到当前 6 个事件"
+                "（PreToolUse 只匹配 AskUserQuestion，计划批准改走 PermissionRequest）")
         fg = theme.ORANGE
     else:
         text = ("未安装（可选）：不装也能检测思考 / 忙碌 / 完成；"

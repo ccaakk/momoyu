@@ -266,6 +266,54 @@ class TkPanelSmokeTests(unittest.TestCase):
         except tk.TclError:
             pass
 
+    def test_panel_show_raises_modal_grab_window_above_panel(self):
+        modal = tk.Toplevel(self.root)
+        modal.geometry("300x200+50+50")
+        modal.update()
+        self.addCleanup(self._destroy_widget, modal)
+        modal.grab_set()
+        self.root.update()
+        lifts: list[int] = []
+        modal.lift = lambda: lifts.append(1)
+        ctrl = self._controller()
+        self._put_request()
+        ctrl.resume()
+        ctrl.refresh()
+        self.root.update()
+        self.assertIsNotNone(ctrl.panel)
+        self.assertGreaterEqual(len(lifts), 1)  # 面板显示后把 grab 窗（设置窗）抬回最前
+        try:
+            modal.grab_release()
+        except tk.TclError:
+            pass
+
+    def test_panel_rebuilt_when_modal_grab_changes(self):
+        ctrl = self._controller()
+        req = self._put_request()
+        ctrl.resume()
+        ctrl.refresh()
+        self.root.update()
+        panel1 = ctrl.panel
+        self.assertIsNotNone(panel1)
+        self.assertIs(panel1.master, self.root)
+        modal = tk.Toplevel(self.root)
+        modal.geometry("300x200+50+50")
+        modal.update()
+        self.addCleanup(self._destroy_widget, modal)
+        modal.grab_set()
+        self.root.update()
+        ctrl.refresh()
+        self.root.update()
+        self.assertIsNot(ctrl.panel, panel1)
+        self.assertFalse(panel1.exists())
+        self.assertIs(ctrl.panel.master, modal)
+        self.assertEqual(ctrl.current["id"], req["id"])
+        self.assertIsNotNone(ctrl.panel._allow_btn)
+        try:
+            modal.grab_release()
+        except tk.TclError:
+            pass
+
     def test_queue_fifo_and_badge(self):
         ctrl = self._controller()
         req1 = self._put_request("r_first000-1", offset=-5.0)
@@ -463,6 +511,24 @@ class TkPanelSmokeTests(unittest.TestCase):
             titles = [w.cget("text") for w in panel._titlebar.winfo_children()
                       if hasattr(w, "cget")]
             self.assertIn(pal.title_text, titles)
+
+    def test_panel_is_not_always_on_top(self):
+        panel = ui.PermissionConfirmPanel(self.root, lambda *a: None)
+        self.addCleanup(self._destroy_widget, panel)
+        self.assertFalse(bool(int(panel.attributes("-topmost"))))
+
+    def test_panel_with_modal_master_is_not_always_on_top(self):
+        modal = tk.Toplevel(self.root)
+        modal.geometry("300x200+50+50")
+        modal.update()
+        self.addCleanup(self._destroy_widget, modal)
+        modal.grab_set()
+        try:
+            panel = ui.PermissionConfirmPanel(modal, lambda *a: None)
+            self.addCleanup(self._destroy_widget, panel)
+            self.assertFalse(bool(int(panel.attributes("-topmost"))))
+        finally:
+            modal.grab_release()
 
     def test_controller_rebuilds_panel_when_style_changes(self):
         style = ["powershell"]

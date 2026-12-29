@@ -553,12 +553,21 @@ class HeartbeatAndRequestTests(_WatcherBase):
             questions=[{"question": "Q?", "header": "", "multi_select": False,
                         "options": [{"label": "A"}, {"label": "B"}]}])
         self.assertFalse(w.respond_request(req, "allow"))
-        self.assertFalse(w.respond_request(req, "allow", {"Q?": "C"}))
+        self.assertFalse(w.respond_request(req, "allow", {"Q?": "  "}))
         self.assertTrue(w.respond_request(req, "allow", {"Q?": "B"}))
         with open(w.inbox().response_path(req["id"]), encoding="utf-8") as fh:
             resp = json.load(fh)
         self.assertEqual(resp["decision"], "allow")
         self.assertEqual(resp["answers"], {"Q?": "B"})
+        # 「Type something」自定义文本也可作为答案
+        req2 = self._put_request(
+            "r_question-2", kind="question", tool_name="AskUserQuestion",
+            questions=[{"question": "Q?", "header": "", "multi_select": False,
+                        "options": [{"label": "A"}, {"label": "B"}]}])
+        self.assertTrue(w.respond_request(req2, "allow", {"Q?": "我自己写"}))
+        with open(w.inbox().response_path(req2["id"]), encoding="utf-8") as fh:
+            resp = json.load(fh)
+        self.assertEqual(resp["answers"], {"Q?": "我自己写"})
 
     def test_respond_request_passes_always_flag(self):
         w = self._watcher({"enabled": True, "confirm": True})

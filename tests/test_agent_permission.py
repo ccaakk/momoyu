@@ -341,13 +341,17 @@ class KindTests(_Base):
             None, [], "x",
             {"选哪个方案？": "方案 A"},
             {"选哪个方案？": "方案 A", "要哪些功能？": "甲", "多余": "x"},
-            {"选哪个方案？": "方案 C", "要哪些功能？": "甲"},
+            {"选哪个方案？": "", "要哪些功能？": "甲"},
+            {"选哪个方案？": "   ", "要哪些功能？": "甲"},
+            {"选哪个方案？": "自\n定义", "要哪些功能？": "甲"},
             {"选哪个方案？": "方案 A", "要哪些功能？": ""},
             {"选哪个方案？": "方案 A", "要哪些功能？": "丙, 甲"},
             {"选哪个方案？": "方案 A", "要哪些功能？": "甲, 甲"},
             {"选哪个方案？": " 方案 A", "要哪些功能？": "甲"},
+            {"选哪个方案？": "方案 A ", "要哪些功能？": "甲"},
             {"选哪个方案？": 1, "要哪些功能？": "甲"},
             {"选哪个方案？": "方案 A", "要哪些功能？": "x" * 1001},
+            {"选哪个方案？": "x" * 1001, "要哪些功能？": "甲"},
             {1: "方案 A", "要哪些功能？": "甲"},
         )
         for bad in bads:
@@ -355,6 +359,21 @@ class KindTests(_Base):
         self.assertIsNone(ap.validate_answers(
             ap.validate_request(_request(), REQ_ID, NOW), {"a": "b"}))
         self.assertIsNone(ap.validate_answers("x", {"a": "b"}))
+
+    def test_validate_answers_accepts_custom_typed_text(self):
+        req = ap.validate_request(
+            _request(kind="question", questions=_questions()), REQ_ID, NOW)
+        custom = {"选哪个方案？": "方案 C", "要哪些功能？": "甲, 我自己写"}
+        self.assertEqual(ap.validate_answers(req, custom), custom)
+        self.assertEqual(ap.validate_answers(
+            req, {"选哪个方案？": "都不要", "要哪些功能？": "乙自定 义"})[
+                "要哪些功能？"], "乙自定 义")
+        self.assertEqual(ap.validate_answers(
+            req, {"选哪个方案？": "都不要", "要哪些功能？": "只要丙"})[
+                "要哪些功能？"], "只要丙")
+        self.assertEqual(ap.validate_answers(
+            req, {"选哪个方案？": "都不要", "要哪些功能？": "甲, 乙, 自定义"})[
+                "要哪些功能？"], "甲, 乙, 自定义")
 
     def test_respond_question_requires_valid_answers(self):
         raw = _request("r_question-1", kind="question", questions=_questions())

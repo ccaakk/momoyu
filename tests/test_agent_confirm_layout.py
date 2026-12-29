@@ -70,5 +70,26 @@ class PanelPositionTests(unittest.TestCase):
         self.assertGreaterEqual(y, layout.PANEL_MARGIN)
 
 
+class DragPositionTests(unittest.TestCase):
+    def test_keeps_position_inside_screen(self):
+        self.assertEqual(
+            layout.drag_position(100, 120, 640, 30, 1920, 1080), (100, 120))
+
+    def test_left_and_top_are_clamped_to_zero(self):
+        self.assertEqual(
+            layout.drag_position(-50, -10, 640, 30, 1920, 1080), (0, 0))
+
+    def test_right_and_bottom_keep_panel_on_screen(self):
+        self.assertEqual(
+            layout.drag_position(5000, 5000, 640, 30, 1920, 1080),
+            (1920 - 640, 1080 - 30))
+
+    def test_panel_larger_than_screen_degrades_gracefully(self):
+        self.assertEqual(
+            layout.drag_position(10, 10, 2000, 50, 1000, 40), (0, 0))
+        self.assertEqual(
+            layout.drag_position(5, 99, 400, 100, 800, 50), (5, 0))
+
+
 if __name__ == "__main__":
     unittest.main()

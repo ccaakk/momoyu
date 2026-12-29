@@ -30,8 +30,10 @@ const KNOWN_EVENTS = new Set([
   "UserPromptSubmit", "Notification", "Stop", "SessionEnd", "PermissionRequest",
   "PreToolUse",
 ]);
-const SKIP_TOOLS = new Set(["AskUserQuestion", "ExitPlanMode"]);
-const PRE_TOOL_TOOLS = new Set(["AskUserQuestion", "ExitPlanMode"]);
+// PermissionRequest 里跳过 AskUserQuestion（提问改由 PreToolUse 拦截）
+const SKIP_TOOLS = new Set(["AskUserQuestion"]);
+// PreToolUse 只拦截 AskUserQuestion；ExitPlanMode 走 PermissionRequest
+const PRE_TOOL_TOOLS = new Set(["AskUserQuestion"]);
 const PLAN_MAX_CHARS = 12000;
 const MAX_QUESTIONS = 4;
 const OPTIONS_MIN = 1;
@@ -234,7 +236,17 @@ function buildPreToolRequest(input, toolName, session, project) {
   });
 }
 
-function subsequenceJoin(labels, value) {
+function customAnswerOk(value) {
+  if (typeof value !== "string" || !value || value.length > 1000) return false;
+  if (value !== value.trim()) return false;
+  for (let i = 0; i < value.length; i++) {
+    const c = value.charCodeAt(i);
+    if (c < 0x20 || c === 0x7f) return false;
+  }
+  return true;
+}
+
+function labelJoinOk(labels, value) {
   const n = labels.length;
   if (n <= 0 || n > 12) return false;
   for (let mask = 1; mask < (1 << n); mask++) {
@@ -245,6 +257,29 @@ function subsequenceJoin(labels, value) {
     if (picked.join(", ") === value) return true;
   }
   return false;
+}
+
+function allPartsAreLabels(labels, value) {
+  const parts = value.split(", ");
+  return parts.length > 0 && parts.every((p) => labels.includes(p));
+}
+
+function multiAnswerOk(labels, value) {
+  if (labelJoinOk(labels, value)) return true;
+  const n = labels.length;
+  if (n <= 0 || n > 12) return false;
+  for (let mask = 1; mask < (1 << n); mask++) {
+    const picked = [];
+    for (let i = 0; i < n; i++) {
+      if (mask & (1 << i)) picked.push(labels[i]);
+    }
+    const prefix = picked.join(", ") + ", ";
+    if (!value.startsWith(prefix)) continue;
+    const tail = value.slice(prefix.length);
+    if (customAnswerOk(tail) && !allPartsAreLabels(labels, tail)) return true;
+  }
+  if (!customAnswerOk(value)) return false;
+  return !allPartsAreLabels(labels, value);
 }
 
 function validateAnswers(request, answers) {
@@ -259,8 +294,8 @@ function validateAnswers(request, answers) {
     if (typeof value !== "string" || value.length > 1000) return null;
     const labels = q.options.map((o) => o.label);
     if (q.multi_select) {
-      if (!subsequenceJoin(labels, value)) return null;
-    } else if (!labels.includes(value)) {
+      if (!multiAnswerOk(labels, value)) return null;
+    } else if (!labels.includes(value) && !customAnswerOk(value)) {
       return null;
     }
     out[q.question] = value;
@@ -286,6 +321,34 @@ function writePretoolDeny(reason) {
       permissionDecisionReason: reason,
     },
   }));
+}
+
+function writePermissionAllow(updatedPermissions) {
+  const decision = { behavior: "allow" };
+  if (Array.isArray(updatedPermissions) && updatedPermissions.length > 0) {
+    decision.updatedPermissions = updatedPermissions;
+  }
+  writeStdout(JSON.stringify({
+    hookSpecificOutput: {
+      hookEventName: "PermissionRequest",
+      decision,
+    },
+  }));
+}
+
+function writePermissionDeny(message) {
+  writeStdout(JSON.stringify({
+    hookSpecificOutput: {
+      hookEventName: "PermissionRequest",
+      decision: { behavior: "deny", message },
+    },
+  }));
+}
+
+// 批准计划：请求 Claude Code 把会话权限模式切到 auto（同原生默认 "Yes, and use auto mode"）
+function planExitPermissions(input) {
+  if (cleanText(input.permission_mode, 40) !== "plan") return [];
+  return [{ type: "setMode", mode: "auto", destination: "session" }];
 }
 
 function cleanText(value, max) {
@@ -530,7 +593,7 @@ function writeStdout(text) {
 async function handlePreToolUse(input, session, ts) {
   const toolName = cleanText(input.tool_name, 80);
   if (!PRE_TOOL_TOOLS.has(toolName)) return;
-  // 等待状态沿用 PermissionRequest 事件语义（等用户批准计划 / 回答问题）
+  // 等待状态沿用 PermissionRequest 事件语义（等用户回答问题）
   appendEvent({ v: 1, ts, event: "PermissionRequest", session });
   if (!heartbeatFresh()) return;
   const request = buildPreToolRequest(
@@ -549,7 +612,7 @@ async function handlePreToolUse(input, session, ts) {
     unlinkQuiet(respPath);
   }
   const decision = result && result.decision;
-  if (decision === "allow" && toolName === "AskUserQuestion") {
+  if (decision === "allow") {
     const answers = validateAnswers(request, result.answers);
     if (!answers) return;
     const toolInput = input.tool_input && typeof input.tool_input === "object"
@@ -560,19 +623,33 @@ async function handlePreToolUse(input, session, ts) {
     writePretoolAllow(Object.assign({}, toolInput, { answers }));
     return;
   }
-  if (decision === "allow" && toolName === "ExitPlanMode") {
-    appendEvent({
-      v: 1, ts: nowS(), event: "PermissionResolved", session, decision: "allow",
-    });
-    writePretoolAllow(input.tool_input);
-    return;
-  }
   if (decision === "deny") {
     appendEvent({
       v: 1, ts: nowS(), event: "PermissionResolved", session, decision: "deny",
     });
-    writePretoolDeny(toolName === "ExitPlanMode"
-      ? DENY_PLAN_MSG : DENY_QUESTION_MSG);
+    writePretoolDeny(DENY_QUESTION_MSG);
+  }
+}
+
+// PermissionRequest 的决策输出：计划走 setMode allow / 计划拒绝文案，普通工具保持原样
+function writePermissionDecision(input, toolName, request, result) {
+  const decision = result && result.decision;
+  if (decision !== "allow" && decision !== "deny") return;
+  if (toolName === "ExitPlanMode") {
+    if (decision === "allow") {
+      // 不要回传 updatedInput：ExitPlanMode 复核仍为 ask，会被重开原生框
+      writePermissionAllow(planExitPermissions(input));
+    } else {
+      writePermissionDeny(DENY_PLAN_MSG);
+    }
+    return;
+  }
+  if (decision === "allow" && result.always === true
+      && Array.isArray(request.suggestions)
+      && request.suggestions.length > 0) {
+    writePermissionAllow(request.suggestions);
+  } else {
+    writeStdout(decision === "allow" ? ALLOW_JSON : DENY_JSON);
   }
 }
 
@@ -589,7 +666,11 @@ async function run() {
     if (!toolName || SKIP_TOOLS.has(toolName)) return;
     appendEvent({ v: 1, ts, event, session });
     if (!heartbeatFresh()) return;
-    const request = buildRequest(input, toolName, session, projectFromInput(input));
+    const isPlan = toolName === "ExitPlanMode";
+    const request = isPlan
+      ? buildPreToolRequest(input, toolName, session, projectFromInput(input))
+      : buildRequest(input, toolName, session, projectFromInput(input));
+    if (!request) return;
     const reqPath = path.join(confirmDir, "requests", request.id + ".json");
     const respPath = path.join(confirmDir, "responses", request.id + ".json");
     let result = { decision: "defer", answers: null };
@@ -607,21 +688,7 @@ async function run() {
       appendEvent({
         v: 1, ts: nowS(), event: "PermissionResolved", session, decision,
       });
-      if (decision === "allow" && result.always === true
-          && Array.isArray(request.suggestions)
-          && request.suggestions.length > 0) {
-        writeStdout(JSON.stringify({
-          hookSpecificOutput: {
-            hookEventName: "PermissionRequest",
-            decision: {
-              behavior: "allow",
-              updatedPermissions: request.suggestions,
-            },
-          },
-        }));
-      } else {
-        writeStdout(decision === "allow" ? ALLOW_JSON : DENY_JSON);
-      }
+      writePermissionDecision(input, toolName, request, result);
     }
     return;
   }

@@ -19,6 +19,7 @@ import settings_pages  # 其余页签内容
 import settings_save  # 校验与配置合并（纯逻辑）
 import settings_theme as theme  # 配色与控件工厂
 import version  # 应用版本号
+import window_policy  # 窗口层级策略：普通表单不置顶
 
 # 左侧导航：页签 key 与标题（顺序即显示顺序）
 NAV_ITEMS = (
@@ -88,7 +89,7 @@ def collect_fields(dlg) -> dict:
 class SettingsDialog(tk.Toplevel):
     """设置窗口：左侧 7 个页签导航，右侧为当前页签的卡片内容，底部保存 / 取消。
 
-    模态（grab_set）且置顶；所有页面在打开时一次性建好（变量跨页共享、输入不丢），
+    模态（grab_set）；普通窗口不置顶，可被其它应用覆盖。所有页面在打开时一次性建好（变量跨页共享、输入不丢），
     切换页签只做 pack / pack_forget；保存失败弹窗提示且不关闭，成功则 apply_config 并关闭。
     """
 
@@ -116,8 +117,7 @@ class SettingsDialog(tk.Toplevel):
         self.title("WorkTimer 设置")
         self.configure(bg=theme.BG)
         self.resizable(False, False)
-        self.transient(app.root)
-        self.attributes("-topmost", True)
+        window_policy.make_normal_window(self)
         theme.setup_styles(self)
         sc_w, sc_h = self.winfo_screenwidth(), self.winfo_screenheight()
         self.geometry(f"{min(680, sc_w - 80)}x{min(640, sc_h - 120)}")

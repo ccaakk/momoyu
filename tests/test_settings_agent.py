@@ -129,7 +129,7 @@ class TkSettingsAgentTests(unittest.TestCase):
         self.mocks["partial_hooks_present"].return_value = True
         settings_agent.refresh_agent_hooks(dlg)
         text = dlg.agent_hook_lbl.cget("text")
-        self.assertIn("旧版 5 事件钩子", text)
+        self.assertIn("旧版钩子", text)
         self.assertIn("PreToolUse", text)
         self.assertEqual(str(dlg.agent_install_btn.cget("state")), "normal")
         self.assertEqual(str(dlg.agent_uninstall_btn.cget("state")), "normal")

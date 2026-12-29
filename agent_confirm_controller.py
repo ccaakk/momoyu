@@ -5,7 +5,8 @@
 - 依赖 tkinter（root.after 定时跟随）与 agent_confirm_ui（PermissionConfirmPanel / 定位常量）；
   不 import settings_theme / work_timer，不做网络请求；由 agent_bridge 懒创建并驱动。
 - 队列：(created_ts, id) FIFO；当前展示项不被新请求替换；过期 / 消失自动切下一条并尽力 defer。
-- 跟随桌宠：普通状态每 250ms 重新定位到桌宠旁；最大化时不再跟随；桌宠关闭 / 不可见时挂起
+- 跟随桌宠：普通状态每 250ms 重新定位到桌宠旁；最大化时不再跟随；用户拖动过面板后
+  面板自行保持位置（update_position 忽略传入坐标），桌宠关闭 / 不可见时挂起
   （当前请求 defer）并销毁面板。
 - 模态兼容：若 root.grab_current() 存在（如设置窗口 grab_set），面板以该窗口为 master 保证可点击。
 - 样式：style_getter 每次同步读取当前样式名（powershell / dark / light）；样式变化时重建面板，
@@ -162,18 +163,19 @@ class ConfirmController:
             return ps.DEFAULT_STYLE
 
     def _ensure_panel(self) -> bool:
-        """确保面板存在且样式与当前配置一致（样式变化时重建）。"""
+        """确保面板存在且样式与当前模态 master 一致（样式或 grab 窗口变化时重建）。"""
         style = self._style_name()
-        if self._panel is not None and self._panel.exists():
-            if getattr(self._panel, "_style", ps.DEFAULT_STYLE) == style:
-                return True
-            self._destroy_panel()
-        self._panel = None
-        self._shown_key = None
         try:
             master = self._root.grab_current() or self._root
         except Exception:
             master = self._root
+        if self._panel is not None and self._panel.exists():
+            if (getattr(self._panel, "_style", ps.DEFAULT_STYLE) == style
+                    and self._panel.master is master):
+                return True
+            self._destroy_panel()
+        self._panel = None
+        self._shown_key = None
         try:
             self._panel = ui.PermissionConfirmPanel(
                 master, self._on_decision, style=style)

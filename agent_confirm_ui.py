@@ -6,7 +6,8 @@
   不 import settings_theme / work_timer，不做网络请求；队列 / 定位 / 写回等编排逻辑在
   agent_confirm_controller.ConfirmController。
 - 外观：标题条（标题文字取调色板 pal.title_text + — 最小化 / □ 最大化 / × 关闭，双击标题
-  也切换最大化）+ 主体、提示符（pal.prompt_text）、方括号风格按钮（主按钮反选底色）；
+  也切换最大化；按住标题条空白处 / 标题文字可拖动面板，拖动后当前面板不再自动跟随桌宠）+
+  主体、提示符（pal.prompt_text）、方括号风格按钮（主按钮反选底色）；
   三套样式（PowerShell 蓝默认 / 深色 / 浅色）由构造参数 style 选择，配色与字体取自调色板。
   默认 640×≥430（约 PowerShell 经典 80×25 控制台），可最大化铺满屏幕或收成标题条。
 - 按请求 kind 切换面板（permission 普通工具权限 / plan 计划批准 / question 提问选择）：
@@ -28,6 +29,7 @@ import agent_confirm_markup as markup  # 行内 Markdown 富文本（摘要用�
 import agent_confirm_theme as ps  # 三套调色板（PowerShell 蓝 / 深色 / 浅色）
 import agent_permission  # 规则建议校验（总是允许按钮是否显示）
 import agent_sessions  # 会话短 id（面板副标题用）
+import window_policy  # 窗口层级策略：普通弹窗不置顶
 
 # 面板尺寸与定位常量（来自纯逻辑模块 agent_confirm_layout；保留原名供外部引用/测试）
 PANEL_WIDTH = layout.PANEL_WIDTH
@@ -45,7 +47,8 @@ TITLE_PLAN_TEXT = "Claude Code 等待你批准计划"
 TITLE_QUESTION_TEXT = "Claude Code 需要你的选择"
 FOOTER_TEXT = ("「允许一次」只对这一次生效；「总是允许」会按 Claude Code 建议的规则记住"
                "（可能写入会话或设置文件）；关闭或超时将交给 Claude Code 原生确认框。")
-FOOTER_PLAN_TEXT = ("批准后 Claude Code 会退出计划模式并开始执行（沿用当前会话）；"
+FOOTER_PLAN_TEXT = ("批准后 Claude Code 会退出计划模式、切到 auto 模式并开始执行（沿用当前会话）；"
+                    "想选其它模式或 auto 不可用时点「交给 CC 原生确认框」；"
                     "关闭或超时将交给 Claude Code 原生确认框。")
 FOOTER_QUESTION_TEXT = ("提交后 Claude Code 会直接采用你的选择；未选完时可关闭或"
                         "交给 Claude Code 原生确认框。")
@@ -56,7 +59,7 @@ _panel_position = layout.panel_position
 
 
 class PermissionConfirmPanel(tk.Toplevel):
-    """无边框置顶确认卡片：按请求种类显示内容与方括号按钮，回调控制器。"""
+    """无边框确认卡片（普通窗口，不置顶，可按标题条拖动）：按请求种类显示内容与方括号按钮，回调控制器。"""
 
     WIDTH = PANEL_WIDTH
 
@@ -72,12 +75,17 @@ class PermissionConfirmPanel(tk.Toplevel):
         self._question_body = None
         self._plan_body = None
         self._win_state = "normal"
+        # 拖动状态：_drag_origin=(按下时指针 root 坐标, 窗口左上角)；_user_moved=用户拖过后
+        # 保持自选位置不再跟随桌宠；_restore_xy=进入最大化前的左上角（还原用）
+        self._drag_origin = None
+        self._user_moved = False
+        self._restore_xy = None
         self._tool_lbl = self._summary_lbl = self._detail = None
         self._allow_btn = self._always_btn = self._deny_btn = self._defer_btn = None
         self._approve_btn = self._reject_btn = self._submit_btn = None
         self.overrideredirect(True)
+        window_policy.make_normal_window(self)
         try:
-            self.attributes("-topmost", True)
             self.attributes("-alpha", 1.0)
         except tk.TclError:
             pass
@@ -88,13 +96,16 @@ class PermissionConfirmPanel(tk.Toplevel):
 
     # ---- 构建外壳 ----
     def _build_shell(self) -> None:
-        """标题条（含最小化 / 最大化 / 关闭）+ 主体。"""
+        """标题条（含最小化 / 最大化 / 关闭，可按住拖动）+ 主体。"""
         pal = self._pal
         self._titlebar, self._title_btns = agent_confirm_chrome.build_titlebar(
             self, lambda: self._decide("defer"),
             on_minimize=self._toggle_minimize,
             on_maximize=self._toggle_maximize,
-            on_double=self._toggle_maximize, palette=pal)
+            on_double=self._toggle_maximize, palette=pal,
+            on_drag_press=self._drag_press,
+            on_drag_motion=self._drag_motion,
+            on_drag_release=self._drag_release)
         self._close_lbl = self._title_btns["close"]
         self._titlebar.pack(fill="x")
         body = tk.Frame(self, bg=pal.bg, highlightthickness=1,
@@ -156,9 +167,13 @@ class PermissionConfirmPanel(tk.Toplevel):
         return max(PANEL_MIN_HEIGHT, need)
 
     def _reset_geometry(self) -> None:
-        """退出最大化 / 最小化后按当前坐标恢复普通窗口尺寸（随后由控制器归位）。"""
+        """退出最大化 / 最小化后恢复普通窗口尺寸：优先用进入最大化前的左上角，否则沿用当前位置。"""
         try:
-            x, y = int(self.winfo_x()), int(self.winfo_y())
+            xy, self._restore_xy = self._restore_xy, None
+            if xy is None:
+                x, y = int(self.winfo_x()), int(self.winfo_y())
+            else:
+                x, y = int(xy[0]), int(xy[1])
             self.geometry(f"{self.WIDTH}x{self.layout_height()}+{x}+{y}")
         except tk.TclError:
             pass
@@ -176,6 +191,11 @@ class PermissionConfirmPanel(tk.Toplevel):
             self._sync_win_buttons()
             self._reset_geometry()
             return
+        self._drag_origin = None
+        try:
+            self._restore_xy = (int(self.winfo_x()), int(self.winfo_y()))
+        except tk.TclError:
+            self._restore_xy = None
         self._win_state = "maximized"
         self._sync_win_buttons()
         try:
@@ -184,6 +204,45 @@ class PermissionConfirmPanel(tk.Toplevel):
             self.geometry(f"{sw}x{sh}+0+0")
         except tk.TclError:
             pass
+
+    # ---- 标题条拖动（拖动后当前面板保持自选位置，不再跟随桌宠）----
+    @property
+    def user_moved(self) -> bool:
+        """用户是否拖动过本面板（拖过后 update_position 不再改变左上角）。"""
+        return bool(self._user_moved)
+
+    def _drag_press(self, event) -> None:
+        """按下标题条：记录指针 root 坐标与窗口左上角；最大化时不拖动。"""
+        if self._closed or self._win_state == "maximized":
+            self._drag_origin = None
+            return
+        try:
+            self._drag_origin = (
+                int(event.x_root), int(event.y_root),
+                int(self.winfo_x()), int(self.winfo_y()))
+        except (tk.TclError, AttributeError, TypeError, ValueError):
+            self._drag_origin = None
+
+    def _drag_motion(self, event) -> None:
+        """拖动标题条：按指针位移移动面板，夹进屏幕内（只移不改尺寸）。"""
+        origin = self._drag_origin
+        if origin is None or self._closed:
+            return
+        try:
+            sx, sy, wx, wy = origin
+            nx = wx + int(event.x_root) - sx
+            ny = wy + int(event.y_root) - sy
+            nx, ny = layout.drag_position(
+                nx, ny, self.WIDTH, self._titlebar_height(),
+                int(self.winfo_screenwidth()), int(self.winfo_screenheight()))
+            self.geometry(f"+{nx}+{ny}")
+            self._user_moved = True
+        except (tk.TclError, AttributeError, TypeError, ValueError):
+            pass
+
+    def _drag_release(self, _event) -> None:
+        """松开标题条：结束本次拖动。"""
+        self._drag_origin = None
 
     def _toggle_minimize(self) -> None:
         """最小化 / 还原：收成只有标题条的一行（仍可点 □ 还原），再次点击恢复主体。"""
@@ -416,6 +475,24 @@ class PermissionConfirmPanel(tk.Toplevel):
             self.lift()
         except tk.TclError:
             pass
+        self._raise_modal_owner()
+
+    def _raise_modal_owner(self) -> None:
+        """面板显示后把持有 grab 的模态对话框（如设置窗口）抬回最前。
+
+        只抬 Toplevel（不抬主 root，也不抬右键菜单等非 Toplevel 抓取者）；
+        这样设置窗打开期间，自动弹出的确认面板不会盖住设置窗，面板可见部分仍可点。
+        """
+        try:
+            grab = self.grab_current()
+        except tk.TclError:
+            return
+        if grab is None or grab is self or not isinstance(grab, tk.Toplevel):
+            return
+        try:
+            grab.lift()
+        except tk.TclError:
+            pass
 
     def set_error(self, text: str) -> None:
         """在按钮上方显示红色错误提示。"""
@@ -436,7 +513,11 @@ class PermissionConfirmPanel(tk.Toplevel):
         self._refresh_submit()
 
     def update_position(self, x: int, y: int, height: int) -> None:
-        """按给定左上角与高度移动面板（宽度固定 PANEL_WIDTH）；最大化时不跟随。"""
+        """按给定左上角与高度移动面板（宽度固定 PANEL_WIDTH）；最大化时不跟随。
+
+        用户拖动过（user_moved）时忽略传入的 x / y，保持当前左上角（仍夹在屏幕内），
+        高度照常按传入值更新（切换请求种类时自适应）。
+        """
         try:
             if self._win_state == "maximized":
                 return
@@ -444,6 +525,11 @@ class PermissionConfirmPanel(tk.Toplevel):
                 h = self._titlebar_height()
             else:
                 h = max(PANEL_MIN_HEIGHT, int(height))
+            if self._user_moved:
+                x, y = layout.drag_position(
+                    int(self.winfo_x()), int(self.winfo_y()), self.WIDTH,
+                    self._titlebar_height(), int(self.winfo_screenwidth()),
+                    int(self.winfo_screenheight()))
             self.geometry(f"{self.WIDTH}x{max(1, h)}+{int(x)}+{int(y)}")
         except tk.TclError:
             pass

@@ -226,6 +226,20 @@ class HookInstallTests(unittest.TestCase):
             self._read(self.settings)["hooks"]["PreToolUse"][0]["matcher"],
             agent_hooks.PRETOOL_MATCHER)
 
+    def test_old_pretool_matcher_is_incomplete_and_upgrades(self):
+        agent_hooks.install_hooks(self.settings, self.data)
+        data = self._read(self.settings)
+        data["hooks"]["PreToolUse"][0]["matcher"] = "AskUserQuestion|ExitPlanMode"
+        self._write_settings(data)
+        self.assertFalse(agent_hooks.hooks_installed(self.settings))
+        self.assertTrue(agent_hooks.partial_hooks_present(self.settings))
+        ok, msg = agent_hooks.install_hooks(self.settings, self.data)
+        self.assertTrue(ok, msg)
+        self.assertTrue(agent_hooks.hooks_installed(self.settings))
+        entries = self._read(self.settings)["hooks"]["PreToolUse"]
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0]["matcher"], "AskUserQuestion")
+
     def test_partial_hooks_present_false_when_clean_or_foreign_only(self):
         self.assertFalse(agent_hooks.partial_hooks_present(self.settings))
         self._write_settings({"hooks": {"PreToolUse": [{"hooks": [

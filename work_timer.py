@@ -43,6 +43,7 @@ import single_instance    # Windows 单实例互斥（纯标准库）
 import skin_switch        # 桌宠切皮肤：后台加载 + 原地换皮（不依赖 Tk）
 import stream_pacing      # 流式打字机节奏（纯数值，无 Tk）
 import zoom_preview       # 桌宠缩放预览缓存（Pillow，不依赖 Tk）
+import window_policy      # 窗口层级策略：普通表单不置顶
 
 
 def rr_points(x1, y1, x2, y2, r):
@@ -3308,8 +3309,8 @@ class MemoryPickerDialog(tk.Toplevel):
         self.title("导入历史对话")
         self.configure(bg=theme.bg, padx=14, pady=12)
         self.resizable(False, False)
+        window_policy.make_normal_window(self)
         self.transient(parent)
-        self.attributes("-topmost", True)
         self.protocol("WM_DELETE_WINDOW", self._cancel)
         self.bind("<Escape>", lambda _e: self._cancel())
 
@@ -3496,7 +3497,7 @@ class PetChatDialog(tk.Toplevel):
         self.title(f"和 {self._name} 聊天")
         self.configure(bg=t.bg, padx=12, pady=10)
         self.resizable(True, True)
-        self.attributes("-topmost", True)
+        window_policy.make_normal_window(self)
         self.protocol("WM_DELETE_WINDOW", self._close)
         self.bind("<Escape>", lambda _e: self._close())
 
@@ -4390,7 +4391,7 @@ class PetChatDialog(tk.Toplevel):
 # ---------------------------------------------------------------- 健康提醒
 
 class ReminderDialog(tk.Toplevel):
-    """健康提醒：置顶模态弹窗，必须点击按钮（或关闭窗口）才消失。"""
+    """健康提醒：模态弹窗（普通窗口，不置顶），必须点击按钮（或关闭窗口）才消失。"""
 
     def __init__(self, app: FloatingWindow, tip, on_done):
         super().__init__(app.root)
@@ -4401,8 +4402,7 @@ class ReminderDialog(tk.Toplevel):
         self.title("WorkTimer · 健康提醒")
         self.configure(bg=BG, padx=20, pady=16)
         self.resizable(False, False)
-        self.transient(app.root)
-        self.attributes("-topmost", True)
+        window_policy.make_normal_window(self)
         self.protocol("WM_DELETE_WINDOW", self._dismiss)
         self.bind("<Escape>", lambda _e: self._dismiss())
 
@@ -4487,8 +4487,7 @@ class BonusDialog(tk.Toplevel):
         self.title("WorkTimer 提成记录")
         self.configure(bg=BG, padx=16, pady=12)
         self.resizable(False, False)
-        self.transient(app.root)
-        self.attributes("-topmost", True)
+        window_policy.make_normal_window(self)
         self.grab_set()
 
         # 月份导航 + 合计
@@ -4696,8 +4695,7 @@ class PetdexDialog(tk.Toplevel):
         self.title("WorkTimer 桌宠库")
         self.configure(bg=BG, padx=14, pady=10)
         self.resizable(False, False)
-        self.transient(app.root)
-        self.attributes("-topmost", True)
+        window_policy.make_normal_window(self)
 
         # 搜索行
         top = tk.Frame(self, bg=BG)
