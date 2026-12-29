@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""钩子脚本真实 Node 集成测试：普通事件、权限确认 allow/deny/defer、心跳与并发。
+"""钩子脚本真实 Node 集成测试：普通事件、权限 / 计划 / 提问确认、心跳与并发。
 
 需要本机有 node；没有则整体跳过。全部使用临时目录，不触碰真实 ~/.claude。
 """
@@ -54,7 +54,7 @@ class HookScriptTests(unittest.TestCase):
 
     def _args(self, event: str, wait_s: str = "30") -> list[str]:
         args = [self.node, self.script, event, self.events]
-        if event == "PermissionRequest":
+        if event in agent_hooks.CONFIRM_HOOK_EVENTS:
             args += [self.confirm, wait_s]
         return args
 
@@ -120,13 +120,19 @@ class HookScriptTests(unittest.TestCase):
         self.fail("等待请求文件超时")
 
     def _write_response(self, req: dict, decision: str,
-                        nonce: str | None = None) -> None:
+                        nonce: str | None = None,
+                        answers: dict | None = None,
+                        always: bool = False) -> None:
         os.makedirs(self.responses, exist_ok=True)
         payload = {
             "v": 1, "id": req["id"],
             "nonce": req["nonce"] if nonce is None else nonce,
             "decision": decision, "ts": time.time(), "reason": "user",
         }
+        if answers is not None:
+            payload["answers"] = answers
+        if always:
+            payload["always"] = True
         path = os.path.join(self.responses, req["id"] + ".json")
         with open(path, "w", encoding="utf-8") as fh:
             json.dump(payload, fh)
@@ -145,6 +151,39 @@ class HookScriptTests(unittest.TestCase):
         }
         data.update(extra)
         return data
+
+    def _pretool_payload(self, tool_name: str, tool_input,
+                         **extra) -> dict:
+        data = {
+            "session_id": "sess-1",
+            "transcript_path": "/x/.claude/projects/myproj/abc-123.jsonl",
+            "cwd": "/work/myproj",
+            "permission_mode": "plan",
+            "hook_event_name": "PreToolUse",
+            "tool_name": tool_name,
+            "tool_input": tool_input,
+            "tool_use_id": "toolu_9",
+        }
+        data.update(extra)
+        return data
+
+    def _plan_input(self) -> dict:
+        return {"plan": "# 计划\n1. 改 A\n2. 改 B", "planFilePath": "/x/plan.md"}
+
+    def _question_input(self) -> dict:
+        return {"questions": [
+            {"question": "选哪个方案？", "header": "方案", "multiSelect": False,
+             "options": [
+                 {"label": "方案 A", "description": "先改 A"},
+                 {"label": "方案 B", "description": "先改 B"},
+             ]},
+            {"question": "要哪些功能？", "header": "功能", "multiSelect": True,
+             "options": [
+                 {"label": "甲", "description": ""},
+                 {"label": "乙", "description": ""},
+                 {"label": "丙", "description": ""},
+             ]},
+        ]}
 
     # ---- 普通事件 ----
     def test_normal_events_append_and_exit_silently(self):
@@ -348,6 +387,233 @@ class HookScriptTests(unittest.TestCase):
         resolved = {l["session"]: l["decision"] for l in self._events_lines()
                     if l["event"] == "PermissionResolved"}
         self.assertEqual(resolved, {"aaa": "allow", "bbb": "deny"})
+
+    # ---- 权限确认：permission_suggestions / 总是允许 ----
+    def _perm_suggestions(self) -> list[dict]:
+        return [
+            {"type": "addRules",
+             "rules": [{"toolName": "Bash", "ruleContent": "npm test",
+                        "extra": 1}],
+             "behavior": "allow", "destination": "localSettings",
+             "mode": "acceptEdits"},
+            {"type": "setMode", "mode": "acceptEdits", "destination": "session"},
+            {"type": "addRules",
+             "rules": [{"toolName": "Write", "ruleContent": "/src/**/*.ts"}],
+             "behavior": "allow", "destination": "session"},
+            {"type": "addRules", "rules": [{"toolName": "Bash"}],
+             "behavior": "deny", "destination": "session"},
+            {"type": "addRules", "rules": [{"toolName": "Read"}],
+             "behavior": "allow", "destination": "notADestination"},
+        ]
+
+    def _expected_suggestions(self) -> list[dict]:
+        return [
+            {"type": "addRules",
+             "rules": [{"toolName": "Bash", "ruleContent": "npm test"}],
+             "behavior": "allow", "destination": "localSettings"},
+            {"type": "addRules",
+             "rules": [{"toolName": "Edit", "ruleContent": "/src/**/*.ts"}],
+             "behavior": "allow", "destination": "session"},
+        ]
+
+    def test_permission_suggestions_normalized_in_request(self):
+        self._write_heartbeat()
+        payload = self._perm_payload(permission_suggestions=self._perm_suggestions())
+        proc = self._start("PermissionRequest", payload)
+        req = self._wait_requests()[0]
+        self.assertEqual(req["suggestions"], self._expected_suggestions())
+        self.assertIsNotNone(agent_permission.validate_request(req, req["id"]))
+        self.assertTrue(self.inbox.respond(req, "defer"))
+        self._finish(proc)
+
+    def test_permission_without_suggestions_omits_field(self):
+        self._write_heartbeat()
+        proc = self._start("PermissionRequest", self._perm_payload())
+        req = self._wait_requests()[0]
+        self.assertNotIn("suggestions", req)
+        self.assertTrue(self.inbox.respond(req, "defer"))
+        self._finish(proc)
+
+    def test_permission_allow_always_outputs_updated_permissions(self):
+        self._write_heartbeat()
+        payload = self._perm_payload(permission_suggestions=self._perm_suggestions())
+        proc = self._start("PermissionRequest", payload)
+        req = self._wait_requests()[0]
+        self.assertTrue(self.inbox.respond(req, "allow", always=True))
+        code, out, err = self._finish(proc)
+        self.assertEqual(code, 0, err)
+        result = json.loads(out)["hookSpecificOutput"]
+        self.assertEqual(result["hookEventName"], "PermissionRequest")
+        decision = result["decision"]
+        self.assertEqual(decision["behavior"], "allow")
+        self.assertEqual(decision["updatedPermissions"],
+                         self._expected_suggestions())
+        self.assertEqual(set(decision), {"behavior", "updatedPermissions"})
+        resolved = [l for l in self._events_lines()
+                    if l["event"] == "PermissionResolved"]
+        self.assertEqual(len(resolved), 1)
+        self.assertEqual(resolved[0]["decision"], "allow")
+
+    def test_permission_always_without_suggestions_outputs_allow_json(self):
+        self._write_heartbeat()
+        proc = self._start("PermissionRequest", self._perm_payload())
+        req = self._wait_requests()[0]
+        self.assertNotIn("suggestions", req)
+        self._write_response(req, "allow", always=True)
+        code, out, _err = self._finish(proc)
+        self.assertEqual((code, out), (0, ALLOW_JSON))
+
+    def test_permission_deny_or_defer_ignores_always(self):
+        self._write_heartbeat()
+        payload = self._perm_payload(permission_suggestions=self._perm_suggestions())
+        proc = self._start("PermissionRequest", payload)
+        req = self._wait_requests()[0]
+        self._write_response(req, "deny", always=True)
+        code, out, _err = self._finish(proc)
+        self.assertEqual(code, 0)
+        decision = json.loads(out)["hookSpecificOutput"]["decision"]
+        self.assertEqual(decision["behavior"], "deny")
+        self.assertNotIn("updatedPermissions", decision)
+        proc = self._start("PermissionRequest", payload)
+        req = self._wait_requests()[0]
+        self._write_response(req, "defer", always=True)
+        code, out, _err = self._finish(proc)
+        self.assertEqual((code, out), (0, ""))
+
+    # ---- PreToolUse：计划批准 / 提问选择 ----
+    def test_pretool_other_tool_and_missing_tool_are_ignored(self):
+        self._write_heartbeat()
+        for payload in (self._pretool_payload("Bash", {"command": "ls"}),
+                        self._pretool_payload("", {})):
+            res = self._run("PreToolUse", payload)
+            self.assertEqual((res.returncode, res.stdout), (0, ""))
+        self.assertEqual(self._events_lines(), [])
+        self.assertFalse(os.path.exists(self.requests) and os.listdir(self.requests))
+
+    def test_pretool_no_heartbeat_defers_immediately(self):
+        start = time.time()
+        res = self._run("PreToolUse", self._pretool_payload(
+            "ExitPlanMode", self._plan_input()))
+        self.assertLess(time.time() - start, 3.0)
+        self.assertEqual((res.returncode, res.stdout), (0, ""))
+        lines = self._events_lines()
+        self.assertEqual([l["event"] for l in lines], ["PermissionRequest"])
+        self.assertFalse(os.path.exists(self.requests) and os.listdir(self.requests))
+
+    def test_pretool_invalid_structure_falls_back_to_native(self):
+        self._write_heartbeat()
+        bad_inputs = (
+            ("ExitPlanMode", {}),
+            ("ExitPlanMode", {"plan": "   "}),
+            ("ExitPlanMode", {"plan": "x" * 13000}),
+            ("AskUserQuestion", {"questions": []}),
+            ("AskUserQuestion", {"questions": [
+                {"question": "重复", "header": "", "multiSelect": False,
+                 "options": [{"label": "A"}]},
+                {"question": "重复", "header": "", "multiSelect": False,
+                 "options": [{"label": "A"}]},
+            ]}),
+            ("AskUserQuestion", {"questions": [
+                {"question": "Q", "header": "", "multiSelect": False,
+                 "options": [{"label": "A"}, {"label": "A"}]},
+            ]}),
+            ("AskUserQuestion", {"questions": [
+                {"question": "Q", "header": "", "multiSelect": "yes",
+                 "options": [{"label": "A"}]},
+            ]}),
+        )
+        for tool, tool_input in bad_inputs:
+            res = self._run("PreToolUse",
+                            self._pretool_payload(tool, tool_input), wait_s="1")
+            self.assertEqual((res.returncode, res.stdout), (0, ""), tool_input)
+        self.assertFalse(os.path.exists(self.requests) and os.listdir(self.requests))
+
+    def test_pretool_plan_allow_echoes_input(self):
+        self._write_heartbeat()
+        plan_input = self._plan_input()
+        proc = self._start("PreToolUse", self._pretool_payload(
+            "ExitPlanMode", plan_input))
+        req = self._wait_requests()[0]
+        self.assertEqual(req["kind"], "plan")
+        self.assertEqual(req["plan"], plan_input["plan"])
+        self.assertEqual(req["tool_name"], "ExitPlanMode")
+        self.assertIn("ExitPlanMode", req["summary"])
+        self.assertIsNotNone(agent_permission.validate_request(req, req["id"]))
+        self._write_response(req, "allow", always=True)  # PreToolUse 不认 always
+        code, out, err = self._finish(proc)
+        self.assertEqual(code, 0, err)
+        result = json.loads(out)["hookSpecificOutput"]
+        self.assertEqual(result["hookEventName"], "PreToolUse")
+        self.assertEqual(result["permissionDecision"], "allow")
+        self.assertEqual(result["updatedInput"], plan_input)
+        self.assertNotIn("updatedPermissions", result)
+        resolved = [l for l in self._events_lines()
+                    if l["event"] == "PermissionResolved"]
+        self.assertEqual(resolved[0]["decision"], "allow")
+        self.assertFalse(os.path.exists(
+            os.path.join(self.requests, req["id"] + ".json")))
+
+    def test_pretool_plan_deny_and_defer(self):
+        self._write_heartbeat()
+        proc = self._start("PreToolUse", self._pretool_payload(
+            "ExitPlanMode", self._plan_input()))
+        req = self._wait_requests()[0]
+        self.assertTrue(self.inbox.respond(req, "deny"))
+        code, out, err = self._finish(proc)
+        self.assertEqual(code, 0, err)
+        result = json.loads(out)["hookSpecificOutput"]
+        self.assertEqual(result["hookEventName"], "PreToolUse")
+        self.assertEqual(result["permissionDecision"], "deny")
+        self.assertIn("momoyu", result["permissionDecisionReason"])
+        resolved = [l for l in self._events_lines()
+                    if l["event"] == "PermissionResolved"]
+        self.assertEqual(resolved[-1]["decision"], "deny")
+        proc = self._start("PreToolUse", self._pretool_payload(
+            "ExitPlanMode", self._plan_input()))
+        req = self._wait_requests()[0]
+        self.assertTrue(self.inbox.respond(req, "defer"))
+        code, out, _err = self._finish(proc)
+        self.assertEqual((code, out), (0, ""))
+
+    def test_pretool_question_allow_with_answers(self):
+        self._write_heartbeat()
+        q_input = self._question_input()
+        proc = self._start("PreToolUse", self._pretool_payload(
+            "AskUserQuestion", q_input))
+        req = self._wait_requests()[0]
+        self.assertEqual(req["kind"], "question")
+        self.assertEqual(req["questions"][0]["question"], "选哪个方案？")
+        self.assertFalse(req["questions"][0]["multi_select"])
+        self.assertTrue(req["questions"][1]["multi_select"])
+        self.assertIsNotNone(agent_permission.validate_request(req, req["id"]))
+        answers = {"选哪个方案？": "方案 B", "要哪些功能？": "甲, 丙"}
+        self.assertTrue(self.inbox.respond(req, "allow", answers))
+        code, out, err = self._finish(proc)
+        self.assertEqual(code, 0, err)
+        result = json.loads(out)["hookSpecificOutput"]
+        self.assertEqual(result["hookEventName"], "PreToolUse")
+        self.assertEqual(result["permissionDecision"], "allow")
+        self.assertEqual(result["updatedInput"]["answers"], answers)
+        self.assertEqual(result["updatedInput"]["questions"], q_input["questions"])
+        resolved = [l for l in self._events_lines()
+                    if l["event"] == "PermissionResolved"]
+        self.assertEqual(resolved[-1]["decision"], "allow")
+
+    def test_pretool_question_invalid_answers_fall_back_to_native(self):
+        self._write_heartbeat()
+        for bad in ({"选哪个方案？": "方案 B"},  # 缺题
+                    {"选哪个方案？": "不存在", "要哪些功能？": "甲"},  # 非选项
+                    {"选哪个方案？": "方案 A", "要哪些功能？": "丙, 甲"},  # 乱序
+                    {"选哪个方案？": "方案 A", "要哪些功能？": ""}):
+            proc = self._start("PreToolUse", self._pretool_payload(
+                "AskUserQuestion", self._question_input()))
+            req = self._wait_requests()[0]
+            self._write_response(req, "allow", answers=bad)
+            code, out, _err = self._finish(proc)
+            self.assertEqual((code, out), (0, ""), bad)
+        self.assertFalse(any(l["event"] == "PermissionResolved"
+                             for l in self._events_lines()))
+        self.assertFalse(os.path.exists(self.requests) and os.listdir(self.requests))
 
     # ---- 摘要脱敏与截断 ----
     def test_secrets_redacted_from_request(self):

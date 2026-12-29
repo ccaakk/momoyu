@@ -106,6 +106,24 @@ class PathTests(unittest.TestCase):
                     os.path.join(tempfile.gettempdir(), "no-such-home-xyz")),
                 [])
 
+    def test_scan_transcripts_returns_mtime_and_path(self):
+        tmp = tempfile.mkdtemp(prefix="momoyu-aw-")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        home = os.path.join(tmp, "home")
+        top = os.path.join(home, ".claude", "projects", "p1", "s1.jsonl")
+        sub = os.path.join(home, ".claude", "projects", "p1", "s1",
+                           "subagents", "agent-1.jsonl")
+        for path in (top, sub):
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write("{}\n")
+            os.utime(path, (1000.0, 1000.0))
+        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": ""}):
+            entries = dict((path, mtime)
+                           for mtime, path in agent_watch.scan_transcripts(home))
+        self.assertAlmostEqual(entries[top], 1000.0, places=2)
+        self.assertAlmostEqual(entries[sub], 1000.0, places=2)
+
 
 class ReadTailTests(unittest.TestCase):
     def setUp(self):
@@ -516,6 +534,36 @@ class HeartbeatAndRequestTests(_WatcherBase):
         self.assertEqual(resp["nonce"], req["nonce"])
         self.assertFalse(w.respond_request(req, "bogus"))
 
+    def test_respond_request_passes_question_answers(self):
+        w = self._watcher({"enabled": True, "confirm": True})
+        req = self._put_request(
+            "r_question-1", kind="question", tool_name="AskUserQuestion",
+            questions=[{"question": "Q?", "header": "", "multi_select": False,
+                        "options": [{"label": "A"}, {"label": "B"}]}])
+        self.assertFalse(w.respond_request(req, "allow"))
+        self.assertFalse(w.respond_request(req, "allow", {"Q?": "C"}))
+        self.assertTrue(w.respond_request(req, "allow", {"Q?": "B"}))
+        with open(w.inbox().response_path(req["id"]), encoding="utf-8") as fh:
+            resp = json.load(fh)
+        self.assertEqual(resp["decision"], "allow")
+        self.assertEqual(resp["answers"], {"Q?": "B"})
+
+    def test_respond_request_passes_always_flag(self):
+        w = self._watcher({"enabled": True, "confirm": True})
+        suggestions = [{
+            "type": "addRules",
+            "rules": [{"toolName": "Bash", "ruleContent": "npm test"}],
+            "behavior": "allow",
+            "destination": "localSettings",
+        }]
+        plain = self._put_request("r_always00-1")
+        self.assertFalse(w.respond_request(plain, "allow", always=True))
+        req = self._put_request("r_always01-1", suggestions=suggestions)
+        self.assertTrue(w.respond_request(req, "allow", always=True))
+        with open(w.inbox().response_path(req["id"]), encoding="utf-8") as fh:
+            resp = json.load(fh)
+        self.assertTrue(resp["always"])
+
     def test_pending_and_respond_require_confirm(self):
         w = self._watcher({"enabled": True, "confirm": False})
         req = self._put_request()
@@ -540,6 +588,123 @@ class HeartbeatAndRequestTests(_WatcherBase):
         self.assertIs(agent_watch.hooks_installed, agent_hooks.hooks_installed)
         self.assertIs(agent_watch.find_node, agent_hooks.find_node)
         self.assertIs(agent_watch.hook_command, agent_hooks.hook_command)
+
+
+class PollThrottleTests(_WatcherBase):
+    def test_disabled_polls_do_no_work_after_first(self):
+        w = self._watcher({"enabled": False})
+        with mock.patch.object(agent_watch, "scan_transcripts",
+                               wraps=agent_watch.scan_transcripts) as scan, \
+                mock.patch.object(w._inbox, "cleanup",
+                                  wraps=w._inbox.cleanup) as cleanup:
+            self.assertEqual(w.poll(), "")
+            self.assertEqual(scan.call_count, 0)
+            self.assertEqual(cleanup.call_count, 1)
+            for _ in range(5):
+                self.assertEqual(w.poll(), "")
+            self.assertEqual(scan.call_count, 0)
+            self.assertEqual(cleanup.call_count, 1)
+            self.now += agent_watch.CLEANUP_INTERVAL_S
+            self.assertEqual(w.poll(), "")
+            self.assertEqual(cleanup.call_count, 2)
+
+    def test_disabled_reset_removes_heartbeat_and_clears_state(self):
+        cfg = {"enabled": True, "confirm": True}
+        w = self._watcher(lambda: cfg)
+        w.set_ui_attached(True)
+        self._write("s1.jsonl", [_user_line(0)])
+        self.assertEqual(w.poll(), "thinking")
+        self.assertTrue(w.inbox().heartbeat_fresh())
+        cfg["enabled"] = False
+        self.assertEqual(w.poll(), "")
+        self.assertFalse(os.path.exists(w.inbox().heartbeat_path()))
+        self.assertEqual(w.active_count, 0)
+        self.assertEqual(w.counts, {"waiting": 0, "working": 0,
+                                    "thinking": 0, "done": 0})
+
+    def test_scan_throttled_new_file_waits_for_rescan(self):
+        w = self._watcher({"enabled": True})
+        self._write("s1.jsonl", [_user_line(0)])
+        self.assertEqual(w.poll(), "thinking")
+        # 已选中文件追加内容：节流期间仍立即读到
+        self._write("s1.jsonl", [_tool_line(1)], mode="a")
+        self.assertEqual(w.poll(), "working")
+        # 新建会话文件：节流期间不重扫目录，2s 后才被发现
+        self._write("s2.jsonl", [_tool_line(2)], mtime=self.now - 1)
+        self.now += 0.5
+        self.assertEqual(w.poll(), "working")
+        ids = [r["id"] for r in w.status()["sessions"]]
+        self.assertEqual(ids, ["s1"])
+        self.now = EPOCH + 5.0 + agent_watch.TRANSCRIPT_SCAN_S
+        self.assertEqual(w.poll(), "working")
+        ids = sorted(r["id"] for r in w.status()["sessions"])
+        self.assertEqual(ids, ["s1", "s2"])
+
+    def test_heartbeat_write_throttled(self):
+        w = self._watcher({"enabled": True, "confirm": True})
+        w.set_ui_attached(True)
+        with mock.patch.object(w._inbox, "heartbeat",
+                               wraps=w._inbox.heartbeat) as hb:
+            w.poll()
+            self.assertEqual(hb.call_count, 1)
+            self.assertTrue(w.inbox().heartbeat_fresh())
+            self.now += 1.0
+            w.poll()
+            self.assertEqual(hb.call_count, 1)
+            self.assertTrue(w.inbox().heartbeat_fresh())
+            self.now += agent_watch.HEARTBEAT_WRITE_S
+            w.poll()
+            self.assertEqual(hb.call_count, 2)
+        w.set_ui_attached(False)
+        w.poll()
+        self.assertFalse(os.path.exists(w.inbox().heartbeat_path()))
+
+    def test_offline_unlink_only_once_when_not_attached(self):
+        w = self._watcher({"enabled": True, "confirm": False})
+        with mock.patch.object(w._inbox, "offline",
+                               wraps=w._inbox.offline) as off:
+            w.poll()
+            w.poll()
+            w.poll()
+            self.assertEqual(off.call_count, 1)
+
+    def test_cleanup_throttled_when_enabled(self):
+        w = self._watcher({"enabled": True})
+        with mock.patch.object(w._inbox, "cleanup",
+                               wraps=w._inbox.cleanup) as cl:
+            w.poll()
+            self.assertEqual(cl.call_count, 1)
+            self.now += 5.0
+            w.poll()
+            self.assertEqual(cl.call_count, 1)
+            self.now += agent_watch.CLEANUP_INTERVAL_S
+            w.poll()
+            self.assertEqual(cl.call_count, 2)
+
+    def test_disable_enable_does_not_replay_old_events(self):
+        cfg = {"enabled": True, "confirm": False}
+        w = self._watcher(lambda: cfg)
+        self.assertEqual(w.poll(), "")
+        cfg["enabled"] = False
+        self.assertEqual(w.poll(), "")
+        self._events([_hook_event(1, "Stop", session="old")])
+        self.assertEqual(w.poll(), "")
+        cfg["enabled"] = True
+        self.assertEqual(w.poll(), "")
+        self._events([_hook_event(2, "UserPromptSubmit", session="new")])
+        self.assertEqual(w.poll(), "thinking")
+
+    def test_counts_cached_on_poll(self):
+        w = self._watcher({"enabled": True})
+        self._write("s1.jsonl", [_user_line(0)])
+        self._write("s2.jsonl", [_tool_line(1)])
+        self.assertEqual(w.poll(), "working")
+        self.assertEqual(w.counts, {"waiting": 0, "working": 1,
+                                    "thinking": 1, "done": 0})
+        self.assertEqual(w.active_count, 2)
+        self.now = EPOCH + 5 + agent_state.SESSION_IDLE_S + 1
+        self.assertEqual(w.poll(), "")
+        self.assertEqual(w.active_count, 0)
 
 
 if __name__ == "__main__":

@@ -6,17 +6,21 @@
 2. 更新观察器的 UI 附着标志（决定是否写心跳）；
 3. 轮询状态（多会话 + 权限协议）；
 4. 可用时懒创建 ConfirmController 并刷新待确认队列，把已结束会话的待确认请求补 defer；
-5. 不可用时挂起面板（当前请求 defer）并立即撤销心跳。
+5. 不可用时挂起面板（当前请求 defer）并立即撤销心跳；
+6. 同步桌宠常驻状态气泡，并在需要用户操作（waiting）时触发抖动提醒。
 
-依赖 tkinter（经 agent_confirm_ui），不 import work_timer；UI 异常只记录到 ui_error，
-不影响状态推导与心跳逻辑。
+依赖 tkinter（经 agent_confirm_ui / agent_pet_ui），不 import work_timer；UI 异常只记录到
+ui_error，不影响状态推导与心跳逻辑。
 """
 
 from __future__ import annotations
 
 import time
 
+import agent_alert  # 等待确认提醒节奏（纯逻辑）
 import agent_confirm_ui  # 权限确认面板（Tk）
+import agent_pet_ui  # 桌宠常驻气泡与抖动（Tk）
+import agent_sessions  # 气泡文案（单 / 多会话汇总）
 import agent_watch  # 观察器（多会话状态 + 确认协议）
 
 # 配置归一化沿用观察器（enabled / confirm）
@@ -28,13 +32,18 @@ class AgentBridge(agent_watch.AgentWatcher):
     """在 AgentWatcher 之上接入桌宠可见性、确认面板与心跳联动。"""
 
     def __init__(self, app, data_dir: str, cfg=None, *, ui_factory=None,
-                 home: str | None = None, clock=time.time):
+                 pet_ui_factory=None, home: str | None = None, clock=time.time):
         super().__init__(data_dir, cfg=cfg, home=home, clock=clock)
         self._app = app
         self._ui_factory = ui_factory
+        self._pet_ui_factory = pet_ui_factory
         self._controller = None
         self._ui_error = ""
+        self._pet_ui_error = ""
         self._pending: list[dict] = []
+        self._pet_ui = None
+        self._pet_ui_pet = None
+        self._alert = agent_alert.WaitingAlert(clock=clock)
 
     # ---- 查询 ----
     def controller(self):
@@ -44,7 +53,7 @@ class AgentBridge(agent_watch.AgentWatcher):
     def status(self) -> dict:
         """在观察器状态上补充面板附着与 UI 错误信息。"""
         st = super().status()
-        st["ui_error"] = self._ui_error
+        st["ui_error"] = self._ui_error or self._pet_ui_error
         st["panel_active"] = bool(
             self._controller is not None and self._controller.active)
         return st
@@ -74,7 +83,7 @@ class AgentBridge(agent_watch.AgentWatcher):
 
     # ---- 轮询 ----
     def poll(self) -> str:
-        """轮询状态并同步确认面板 / 心跳；永不抛异常。"""
+        """轮询状态并同步确认面板 / 心跳 / 桌宠气泡与提醒；永不抛异常。"""
         active = self._confirm_active()
         self.set_ui_attached(active)
         state = super().poll()
@@ -82,6 +91,10 @@ class AgentBridge(agent_watch.AgentWatcher):
             self._sync_ui(active)
         except Exception as exc:
             self._ui_error = f"{type(exc).__name__}: {exc}"
+        try:
+            self._sync_pet_ui()
+        except Exception as exc:
+            self._pet_ui_error = f"{type(exc).__name__}: {exc}"
         return state
 
     def _sync_ui(self, active: bool) -> None:
@@ -140,6 +153,54 @@ class AgentBridge(agent_watch.AgentWatcher):
             return None
         return agent_confirm_ui.ConfirmController(
             root, self._pet, self.pending_requests, self.respond_request)
+
+    # ---- 桌宠气泡与提醒 ----
+    def _panel_visible(self) -> bool:
+        """确认面板当前是否在屏幕上（面板本身就是等待操作时的弹窗提醒）。"""
+        ctrl = self._controller
+        if ctrl is None:
+            return False
+        panel = getattr(ctrl, "panel", None)
+        if panel is None:
+            return False
+        exists = getattr(panel, "exists", None)
+        try:
+            return bool(exists()) if callable(exists) else bool(panel)
+        except Exception:
+            return False
+
+    def _make_pet_ui(self, pet):
+        """创建桌宠表现对象（测试可注入 pet_ui_factory）。"""
+        if self._pet_ui_factory is not None:
+            return self._pet_ui_factory(pet)
+        return agent_pet_ui.AgentPetUI(pet)
+
+    def _sync_pet_ui(self) -> None:
+        """同步桌宠常驻状态气泡与等待确认抖动提醒；桌宠不可用时复位。"""
+        pet = self._pet()
+        if not self._pet_ready(pet):
+            self._pet_ui = None
+            self._pet_ui_pet = None
+            self._alert.reset()
+            self._pet_ui_error = ""
+            return
+        if self._pet_ui is None or pet is not self._pet_ui_pet:
+            self._pet_ui = self._make_pet_ui(pet)
+            self._pet_ui_pet = pet
+            if self._pet_ui is None:
+                return
+        text = agent_sessions.bubble_text(self.state, self.counts)
+        try:
+            now = float(self._clock())
+        except Exception:
+            now = None
+        try:
+            alert = bool(self._alert.update(
+                self.state, now, panel_visible=self._panel_visible()))
+        except Exception:
+            alert = False
+        self._pet_ui.sync(text, alert=alert)
+        self._pet_ui_error = ""
 
 
 __all__ = [

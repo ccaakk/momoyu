@@ -37,21 +37,23 @@ HOOK_EVENT_STATES = {
 }
 HOOK_EVENTS = tuple(HOOK_EVENT_STATES)
 
-# 新版安装的 5 个钩子事件（含会话结束与权限确认）
+# 新版安装的 6 个钩子事件（含会话结束、权限确认与计划 / 提问交互）
 INSTALLED_HOOK_EVENTS = (
     "UserPromptSubmit",
     "Notification",
     "Stop",
     "SessionEnd",
     "PermissionRequest",
+    "PreToolUse",
 )
-# 写入 settings.json 的钩子命令超时（秒）：权限确认要等用户点击
+# 写入 settings.json 的钩子命令超时（秒）：权限确认 / 计划 / 提问要等用户点击
 HOOK_EVENT_TIMEOUTS = {
     "UserPromptSubmit": 5,
     "Notification": 5,
     "Stop": 5,
     "SessionEnd": 5,
     "PermissionRequest": 600,
+    "PreToolUse": 600,
 }
 
 # 新版钩子事件 → 状态效果（"clear" 表示清除该会话）

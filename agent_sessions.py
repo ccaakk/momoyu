@@ -20,14 +20,21 @@ import agent_state  # Agent 状态取值、HookEvent 与持续时长常量
 
 # 状态优先级（等待确认 > 忙碌 > 思考 > 刚完成）
 STATE_PRIORITY = {"waiting": 3, "working": 2, "thinking": 1, "done": 0}
-# 设置页展示用的状态中文名
+# 状态中文名（摘要 / 会话列表展示用）
 STATE_LABELS = {
     "waiting": "等待确认",
     "working": "忙碌",
     "thinking": "思考",
     "done": "刚完成",
 }
-# 来源中文名（设置页 / 摘要）
+# 桌宠常驻气泡文案（单会话时）；多会话用 format_summary 汇总
+BUBBLE_LABELS = {
+    "thinking": "思考中…",
+    "working": "忙碌中…",
+    "waiting": "等你确认！",
+    "done": "刚完成",
+}
+# 来源中文名（摘要 / 状态快照）
 SOURCE_LABELS = {
     "transcript": "会话文件",
     "hook": "钩子事件",
@@ -125,7 +132,7 @@ def session_ref_from_path(path: object) -> SessionRef:
 
 
 def short_session_id(session: object, length: int = SHORT_ID_CHARS) -> str:
-    """会话 id 的前若干位（设置页 / 面板展示用）。"""
+    """会话 id 的前若干位（摘要 / 状态快照展示用）。"""
     text = _clean_text(session, SESSION_MAX_CHARS)
     return text[:max(1, int(length))]
 
@@ -141,6 +148,26 @@ def format_summary(counts: dict) -> str:
     parts = [f"{safe[state]} {STATE_LABELS[state]}"
              for state in SUMMARY_ORDER if isinstance(safe[state], int) and safe[state] > 0]
     return f"{total} 个活跃会话：" + " · ".join(parts)
+
+
+def bubble_text(state: object, counts: object = None) -> str:
+    """桌宠常驻状态气泡文案；无/未知状态返回空串。
+
+    单个活跃会话（或 counts 缺失 / 非法）→「思考中…」；
+    多个活跃会话 →「3 个活跃会话：1 等待确认 · 2 忙碌」（复用 format_summary）。
+    """
+    if not isinstance(state, str) or state not in STATE_LABELS:
+        return ""
+    active = 0
+    if isinstance(counts, dict):
+        for value in counts.values():
+            if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+                active += value
+    if active > 1:
+        summary = format_summary(counts)
+        if summary:
+            return summary
+    return BUBBLE_LABELS.get(state, STATE_LABELS[state])
 
 
 class SessionRecord:
@@ -384,6 +411,7 @@ def event_precedence(event: object) -> int:
 __all__ = [
     "STATE_PRIORITY",
     "STATE_LABELS",
+    "BUBBLE_LABELS",
     "SOURCE_LABELS",
     "SOURCE_PRECEDENCE",
     "SUMMARY_ORDER",
@@ -394,6 +422,7 @@ __all__ = [
     "session_ref_from_path",
     "short_session_id",
     "format_summary",
+    "bubble_text",
     "event_precedence",
     "SessionRecord",
     "SessionStore",

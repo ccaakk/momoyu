@@ -14,7 +14,6 @@
 
 from __future__ import annotations
 
-import glob
 import os
 import tempfile
 import time
@@ -39,6 +38,10 @@ HOOK_TIMEOUT_S = 5
 # 只跟踪最近 24 小时内修改过的会话记录文件，最多 64 个
 TRANSCRIPT_FRESH_S = 86400.0
 MAX_TRANSCRIPT_FILES = 64
+# 节流：目录重扫间隔 / 收件箱清理间隔 / 心跳写入间隔（秒）
+TRANSCRIPT_SCAN_S = 2.0
+CLEANUP_INTERVAL_S = 30.0
+HEARTBEAT_WRITE_S = 2.0
 # 会话记录行在同时间戳下的优先级
 _TRANSCRIPT_PRECEDENCE = agent_sessions.SOURCE_PRECEDENCE["transcript"]
 
@@ -47,6 +50,7 @@ HOOK_SCRIPT = agent_hooks.HOOK_SCRIPT
 find_node = agent_hooks.find_node
 hook_command = agent_hooks.hook_command
 hooks_installed = agent_hooks.hooks_installed
+partial_hooks_present = agent_hooks.partial_hooks_present
 legacy_hooks_present = agent_hooks.legacy_hooks_present
 install_hooks = agent_hooks.install_hooks
 uninstall_hooks = agent_hooks.uninstall_hooks
@@ -75,20 +79,83 @@ def claude_settings_path(home: str | None = None) -> str:
     return os.path.join(claude_dir(home), "settings.json")
 
 
-def transcript_paths(home: str | None = None) -> list[str]:
-    """列出 Claude Code 会话记录文件（主会话 + 子代理会话）。"""
-    projects = os.path.join(claude_dir(home), "projects")
-    patterns = (
-        os.path.join(projects, "*", "*.jsonl"),
-        os.path.join(projects, "*", "*", "subagents", "*.jsonl"),
-    )
-    found: list[str] = []
-    for pattern in patterns:
-        try:
-            found.extend(glob.glob(pattern))
-        except OSError:
-            continue
+def _entry_mtime(entry: os.DirEntry) -> float | None:
+    """取 DirEntry 的修改时间；失败返回 None。Windows 上属性随目录枚举返回。"""
+    try:
+        return float(entry.stat().st_mtime)
+    except OSError:
+        return None
+
+
+def _scan_jsonl_dir(directory: str) -> list[tuple[float, str]]:
+    """扫描单个目录下的 *.jsonl 文件，返回 (mtime, path)。"""
+    found: list[tuple[float, str]] = []
+    try:
+        with os.scandir(directory) as it:
+            for entry in it:
+                try:
+                    if not entry.name.endswith(".jsonl") or not entry.is_file():
+                        continue
+                except OSError:
+                    continue
+                mtime = _entry_mtime(entry)
+                if mtime is not None:
+                    found.append((mtime, entry.path))
+    except OSError:
+        return found
     return found
+
+
+def _scan_project_dir(path: str) -> list[tuple[float, str]]:
+    """扫描单个项目目录：主会话 *.jsonl 与 <session>/subagents/*.jsonl。"""
+    found: list[tuple[float, str]] = []
+    session_dirs: list[str] = []
+    try:
+        with os.scandir(path) as it:
+            for entry in it:
+                try:
+                    if entry.is_dir():
+                        session_dirs.append(entry.path)
+                    elif entry.name.endswith(".jsonl") and entry.is_file():
+                        mtime = _entry_mtime(entry)
+                        if mtime is not None:
+                            found.append((mtime, entry.path))
+                except OSError:
+                    continue
+    except OSError:
+        return found
+    for session_dir in session_dirs:
+        found.extend(_scan_jsonl_dir(os.path.join(session_dir, "subagents")))
+    return found
+
+
+def scan_transcripts(home: str | None = None) -> list[tuple[float, str]]:
+    """枚举 Claude Code 会话记录文件（主会话 + 子代理），返回 (mtime, path)。
+
+    使用 os.scandir：Windows 上文件属性随目录枚举一起返回，不逐文件 stat。
+    目录不存在或不可读时返回空列表。
+    """
+    projects = os.path.join(claude_dir(home), "projects")
+    project_dirs: list[str] = []
+    try:
+        with os.scandir(projects) as it:
+            for entry in it:
+                try:
+                    if entry.is_dir():
+                        project_dirs.append(entry.path)
+                except OSError:
+                    continue
+    except OSError:
+        return []
+    found: list[tuple[float, str]] = []
+    for project_dir in project_dirs:
+        found.extend(_scan_project_dir(project_dir))
+    return found
+
+
+def transcript_paths(home: str | None = None) -> list[str]:
+    """列出 Claude Code 会话记录文件路径（主会话 + 子代理会话）。"""
+    return [path for _mtime, path in scan_transcripts(home)]
 
 
 def read_tail(path: str, max_bytes: int = TRANSCRIPT_TAIL_BYTES) -> list[str]:
@@ -152,13 +219,22 @@ class AgentWatcher:
         self._cursors: dict[str, dict] = {}
         self._session_files: dict[str, str] = {}
         self._session_projects: dict[str, str] = {}
+        self._scan_cache: list[tuple[float, str]] = []
+        self._scan_ts: float | None = None
         self._events_offset = 0
+        self._last_cleanup: float | None = None
+        self._heartbeat_on = False
+        self._heartbeat_checked = False
+        self._last_hb: float | None = None
+        self._disabled_synced = False
         self._ui_attached = False
         self.state = ""
         self.source = ""
         self.age_s: float | None = None
         self.file = ""
         self.error = ""
+        self.counts = {state: 0 for state in agent_sessions.SUMMARY_ORDER}
+        self.active_count = 0
 
     # ---- 路径 / 配置 ----
     def data_dir(self) -> str:
@@ -203,16 +279,22 @@ class AgentWatcher:
             self._clear()
             return ""
         if not self._enabled():
-            self._reset_disabled()
-            self._safe_cleanup(now)
+            if not self._disabled_synced:
+                self._reset_disabled()
+                self._disabled_synced = True
+            self._maybe_cleanup(now)
             return ""
+        if self._disabled_synced:
+            # 从关闭切回启用：跳过关闭期间写入的旧钩子事件（原实现每秒对齐 EOF）
+            self._sync_events_offset()
+            self._disabled_synced = False
         try:
             events = self._poll_transcripts(now)
             events.extend(self._poll_hooks())
             self._apply_events(events, now)
             self._store.prune(now)
             self._sync_heartbeat(now)
-            self._safe_cleanup(now)
+            self._maybe_cleanup(now)
             agg = self._store.aggregate(now)
             if agg:
                 self.state = agg["state"]
@@ -220,6 +302,7 @@ class AgentWatcher:
                 self.age_s = agg["age_s"]
             else:
                 self._clear()
+            self._update_counts(now)
             self.error = ""
             return self.state
         except Exception as exc:  # 观察器不影响桌宠主流程
@@ -231,43 +314,66 @@ class AgentWatcher:
         self.state = ""
         self.source = ""
         self.age_s = None
+        self.counts = {state: 0 for state in agent_sessions.SUMMARY_ORDER}
+        self.active_count = 0
+
+    def _update_counts(self, now: float) -> None:
+        """缓存各状态活跃会话数，供桌宠气泡 / 状态快照直接使用。"""
+        try:
+            counts = self._store.counts(now)
+        except Exception:
+            counts = {state: 0 for state in agent_sessions.SUMMARY_ORDER}
+        self.counts = counts
+        self.active_count = sum(
+            value for value in counts.values()
+            if isinstance(value, int) and value > 0)
 
     def _reset_disabled(self) -> None:
-        """未启用时清空状态、跳过旧事件并撤销心跳。"""
+        """未启用时清空状态、跳过旧事件并撤销心跳（只在关闭态首次 poll 调用）。"""
         self._clear()
         self.file = ""
         self._store.clear()
         self._cursors.clear()
         self._session_files.clear()
         self._session_projects.clear()
+        self._scan_cache = []
+        self._scan_ts = None
+        self._sync_events_offset()
+        self._ui_attached = False
+        self._heartbeat_on = False
+        self._last_hb = None
+        self._heartbeat_checked = True
+        self._inbox.offline()
+
+    def _sync_events_offset(self) -> None:
+        """把钩子事件读取偏移对齐到当前文件末尾（跳过已有内容）。"""
         try:
             self._events_offset = os.path.getsize(self.events_path())
         except OSError:
             self._events_offset = 0
-        self._ui_attached = False
-        self._inbox.offline()
 
     def _select_transcripts(self, now: float) -> list[tuple[float, str]]:
         """挑出最近 24 小时内修改过的会话记录文件，按修改时间倒序最多 64 个。"""
         try:
-            paths = transcript_paths(self._home)
+            entries = scan_transcripts(self._home)
         except Exception:
             return []
-        fresh: list[tuple[float, str]] = []
-        for path in paths:
-            try:
-                mtime = os.path.getmtime(path)
-            except OSError:
-                continue
-            if now - mtime > TRANSCRIPT_FRESH_S:
-                continue
-            fresh.append((mtime, path))
+        fresh = [(mtime, path) for mtime, path in entries
+                 if now - mtime <= TRANSCRIPT_FRESH_S]
         fresh.sort(reverse=True)
         return fresh[:MAX_TRANSCRIPT_FILES]
 
+    def _selected_transcripts(self, now: float) -> list[tuple[float, str]]:
+        """当前选中的会话文件；目录每 TRANSCRIPT_SCAN_S 秒才重扫一次。"""
+        if (self._scan_ts is None or now < self._scan_ts
+                or now - self._scan_ts >= TRANSCRIPT_SCAN_S):
+            self._scan_cache = self._select_transcripts(now)
+            self._scan_ts = now
+        return self._scan_cache
+
     def _poll_transcripts(self, now: float) -> list[tuple]:
         """增量读取所有活跃会话文件，返回待入库的 (ts, 优先级, 类型, ...) 事件。"""
-        selected = self._select_transcripts(now)
+        selected = self._selected_transcripts(now)
         self.file = selected[0][1] if selected else ""
         active = {path for _mtime, path in selected}
         for path in list(self._cursors):
@@ -393,11 +499,29 @@ class AgentWatcher:
                 self._store.apply_event(ev, project=project, now=now)
 
     def _sync_heartbeat(self, now: float) -> None:
-        """仅在桌宠确认面板附着且打开了确认开关时写心跳，否则立即删除。"""
+        """仅桌宠确认面板附着且打开确认时写心跳（节流 HEARTBEAT_WRITE_S），否则按需删一次。"""
         if self._ui_attached and self._confirm():
-            self._inbox.heartbeat(now)
-        else:
+            if (self._heartbeat_on and self._last_hb is not None
+                    and 0.0 <= now - self._last_hb < HEARTBEAT_WRITE_S):
+                return
+            if self._inbox.heartbeat(now):
+                self._heartbeat_on = True
+                self._last_hb = now
+                self._heartbeat_checked = True
+            return
+        if self._heartbeat_on or not self._heartbeat_checked:
             self._inbox.offline()
+            self._heartbeat_on = False
+            self._last_hb = None
+            self._heartbeat_checked = True
+
+    def _maybe_cleanup(self, now: float) -> None:
+        """按 CLEANUP_INTERVAL_S 节流清理收件箱，避免每次 poll 都 listdir。"""
+        if (self._last_cleanup is not None
+                and 0.0 <= now - self._last_cleanup < CLEANUP_INTERVAL_S):
+            return
+        self._last_cleanup = now
+        self._safe_cleanup(now)
 
     def _safe_cleanup(self, now: float) -> None:
         """清理过期请求 / 孤儿响应 / 残留心跳；失败不影响轮询。"""
@@ -416,8 +540,9 @@ class AgentWatcher:
         except Exception:
             return []
 
-    def respond_request(self, req: object, decision: object) -> bool:
-        """写回用户决定（allow / deny / defer）；未启用或未打开确认时不写任何文件。"""
+    def respond_request(self, req: object, decision: object,
+                        answers: object = None, *, always: bool = False) -> bool:
+        """写回用户决定（allow / deny / defer；question allow 需 answers，permission always 需 suggestions）。"""
         if not self._enabled() or not self._confirm():
             return False
         if not isinstance(decision, str) or decision not in agent_permission.DECISIONS:
@@ -426,9 +551,9 @@ class AgentWatcher:
             now = self._clock()
         except Exception:
             return False
-        return self._inbox.respond(req, decision, now)
+        return self._inbox.respond(req, decision, answers, now, always=always)
 
-    # ---- 设置页状态 ----
+    # ---- 状态快照（调试 / 状态汇总） ----
     def _session_rows(self, now: float) -> list[dict]:
         """活跃会话展示行：在存储快照上补充短 id / 标签 / 状态中文名 / 文件路径。"""
         rows = []
@@ -455,7 +580,7 @@ class AgentWatcher:
         return rows
 
     def status(self) -> dict:
-        """给设置页展示用：开关、聚合状态、多会话摘要 / 列表与确认附着状态。"""
+        """状态快照：开关、聚合状态、多会话摘要 / 列表与确认附着状态（供调试 / 状态汇总用）。"""
         enabled = self._enabled()
         confirm = self._confirm()
         try:
@@ -499,10 +624,14 @@ __all__ = [
     "HOOK_TIMEOUT_S",
     "TRANSCRIPT_FRESH_S",
     "MAX_TRANSCRIPT_FILES",
+    "TRANSCRIPT_SCAN_S",
+    "CLEANUP_INTERVAL_S",
+    "HEARTBEAT_WRITE_S",
     "HOOK_SCRIPT",
     "clean_config",
     "claude_dir",
     "claude_settings_path",
+    "scan_transcripts",
     "transcript_paths",
     "read_tail",
     "read_last_event",
@@ -510,6 +639,7 @@ __all__ = [
     "find_node",
     "hook_command",
     "hooks_installed",
+    "partial_hooks_present",
     "legacy_hooks_present",
     "install_hooks",
     "uninstall_hooks",

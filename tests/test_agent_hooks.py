@@ -62,13 +62,18 @@ class HookInstallTests(unittest.TestCase):
             self.assertIn(agent_hooks.EVENTS_FILE_NAME, cmd)
             self.assertEqual(hook["timeout"],
                              agent_state.HOOK_EVENT_TIMEOUTS[event])
-            if event == "PermissionRequest":
+            if event in agent_hooks.CONFIRM_HOOK_EVENTS:
                 self.assertIn(f'"{confirm_dir}"', cmd)
-                self.assertTrue(cmd.endswith('"540"'))
-                self.assertEqual(hook["timeout"], 600)
+                self.assertTrue(cmd.endswith('"540"'), event)
+                self.assertEqual(hook["timeout"], 600, event)
             else:
                 self.assertNotIn("agent_confirm", cmd)
                 self.assertEqual(hook["timeout"], 5)
+            if event == "PreToolUse":
+                self.assertEqual(entries[0].get("matcher"),
+                                 agent_hooks.PRETOOL_MATCHER)
+            else:
+                self.assertNotIn("matcher", entries[0])
         script = os.path.join(self.data, agent_state.HOOK_MARKER)
         with open(script, encoding="utf-8") as fh:
             self.assertEqual(fh.read(), agent_hooks.HOOK_SCRIPT)
@@ -89,8 +94,9 @@ class HookInstallTests(unittest.TestCase):
         data = self._read(self.settings)
         self.assertEqual(data["model"], "opus")
         self.assertEqual(data["permissions"], {"allow": ["Bash"]})
-        self.assertEqual(data["hooks"]["PreToolUse"],
-                         original["hooks"]["PreToolUse"])
+        pre_entries = data["hooks"]["PreToolUse"]
+        self.assertIn(original["hooks"]["PreToolUse"][0], pre_entries)
+        self.assertEqual(len(pre_entries), 2)
 
     def test_install_is_idempotent(self):
         agent_hooks.install_hooks(self.settings, self.data)
@@ -204,6 +210,28 @@ class HookInstallTests(unittest.TestCase):
         data["hooks"].pop("Stop")
         self._write_settings(data)
         self.assertFalse(agent_hooks.hooks_installed(self.settings))
+        self.assertTrue(agent_hooks.partial_hooks_present(self.settings))
+
+    def test_pretool_without_matcher_is_incomplete(self):
+        agent_hooks.install_hooks(self.settings, self.data)
+        data = self._read(self.settings)
+        data["hooks"]["PreToolUse"][0].pop("matcher")
+        self._write_settings(data)
+        self.assertFalse(agent_hooks.hooks_installed(self.settings))
+        self.assertTrue(agent_hooks.partial_hooks_present(self.settings))
+        ok, msg = agent_hooks.install_hooks(self.settings, self.data)
+        self.assertTrue(ok, msg)
+        self.assertTrue(agent_hooks.hooks_installed(self.settings))
+        self.assertEqual(
+            self._read(self.settings)["hooks"]["PreToolUse"][0]["matcher"],
+            agent_hooks.PRETOOL_MATCHER)
+
+    def test_partial_hooks_present_false_when_clean_or_foreign_only(self):
+        self.assertFalse(agent_hooks.partial_hooks_present(self.settings))
+        self._write_settings({"hooks": {"PreToolUse": [{"hooks": [
+            {"type": "command", "command": "echo foreign"}]}]}})
+        self.assertFalse(agent_hooks.partial_hooks_present(self.settings))
+        self.assertFalse(agent_hooks.hooks_installed(self.settings))
 
     def test_old_three_event_install_is_incomplete_and_upgrades(self):
         marker = agent_state.HOOK_MARKER
@@ -247,6 +275,11 @@ class HookInstallTests(unittest.TestCase):
             "node", "hook.mjs", "PermissionRequest", "events.jsonl",
             confirm_dir="c", wait_s=30)
         self.assertTrue(cmd.endswith('"30"'))
+        cmd = agent_hooks.hook_command(
+            "node", "hook.mjs", "PreToolUse", "events.jsonl",
+            confirm_dir=r"D:\my data\agent_confirm")
+        self.assertIn('"PreToolUse"', cmd)
+        self.assertTrue(cmd.endswith('"540"'))
 
     def test_no_temp_files_left_behind(self):
         self._write_settings({"model": "a"})
@@ -261,10 +294,13 @@ class HookInstallTests(unittest.TestCase):
         for token in ("node:fs", "node:path", "node:crypto",
                       "process.exit(0)", "writeSync(1",
                       "hookSpecificOutput", "PermissionRequest",
-                      "PermissionResolved", "AskUserQuestion", "ExitPlanMode",
+                      "PermissionResolved", "PreToolUse", "updatedInput",
+                      "permissionDecision", "permissionDecisionReason",
+                      "permission_suggestions", "updatedPermissions",
+                      "AskUserQuestion", "ExitPlanMode",
                       "***", "Bearer ***"):
             self.assertIn(token, script)
-        for forbidden in ("console.log", "console.error", "updatedInput",
+        for forbidden in ("console.log", "console.error",
                           "node:http", "node:https", "node:net", "fetch(",
                           "require("):
             self.assertNotIn(forbidden, script)

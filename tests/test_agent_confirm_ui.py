@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import gc
 import json
 import os
 import shutil
@@ -56,7 +57,8 @@ class TkPanelSmokeTests(unittest.TestCase):
         self.pet.geometry("200x150+300+300")
         self.pet.update()
         self.addCleanup(self._destroy_widget, self.pet)
-        self.responded: list[tuple[str, str]] = []
+        self.responded: list[tuple] = []
+        self.always_calls: list[tuple[str, bool]] = []
         self.respond_ok = True
 
     def _destroy_root(self):
@@ -64,6 +66,7 @@ class TkPanelSmokeTests(unittest.TestCase):
             self.root.destroy()
         except Exception:
             pass
+        gc.collect()  # 主线程回收残留 Tk 引用环，避免其他线程 GC 触发 Tcl_AsyncDelete
 
     @staticmethod
     def _destroy_widget(widget):
@@ -73,7 +76,7 @@ class TkPanelSmokeTests(unittest.TestCase):
             pass
 
     def _put_request(self, req_id: str = "r_12345678-abcd-ef01",
-                     offset: float = -2.0) -> dict:
+                     offset: float = -2.0, **extra) -> dict:
         now = time.time()
         req = {
             "v": 1, "id": req_id,
@@ -83,6 +86,7 @@ class TkPanelSmokeTests(unittest.TestCase):
             "tool_name": "Bash", "tool_use_id": "t1",
             "summary": "Bash · npm test", "detail": "npm test",
         }
+        req.update(extra)
         directory = self.inbox.requests_dir()
         os.makedirs(directory, exist_ok=True)
         with open(os.path.join(directory, req_id + ".json"), "w",
@@ -90,12 +94,43 @@ class TkPanelSmokeTests(unittest.TestCase):
             json.dump(req, fh)
         return req
 
+    def _put_plan(self, req_id: str = "r_plan0000-1", offset: float = -2.0) -> dict:
+        return self._put_request(
+            req_id, offset=offset, kind="plan", tool_name="ExitPlanMode",
+            summary="ExitPlanMode · plan.md",
+            detail="# 计划\n1. 改 A\n2. 改 B",
+            plan="# 计划\n1. 改 A\n2. 改 B", planFilePath="/tmp/plan.md")
+
+    @staticmethod
+    def _question_defs() -> list[dict]:
+        return [
+            {"question": "选哪个方案？", "header": "方案", "multi_select": False,
+             "options": [
+                 {"label": "方案 A", "description": "先改 A"},
+                 {"label": "方案 B", "description": "先改 B"},
+             ]},
+            {"question": "要哪些功能？", "header": "功能", "multi_select": True,
+             "options": [
+                 {"label": "甲", "description": ""},
+                 {"label": "乙", "description": ""},
+                 {"label": "丙", "description": ""},
+             ]},
+        ]
+
+    def _put_question(self, req_id: str = "r_quest000-1",
+                      offset: float = -2.0) -> dict:
+        return self._put_request(
+            req_id, offset=offset, kind="question", tool_name="AskUserQuestion",
+            summary="AskUserQuestion · 2 个问题", detail="2 个问题",
+            questions=self._question_defs())
+
     def _controller(self, respond=None):
-        def default_respond(req, decision):
-            self.responded.append((req["id"], decision))
+        def default_respond(req, decision, answers=None, always=False):
+            self.responded.append((req["id"], decision, answers))
+            self.always_calls.append((req["id"], bool(always)))
             if not self.respond_ok:
                 return False
-            return self.inbox.respond(req, decision)
+            return self.inbox.respond(req, decision, answers, always=always)
 
         ctrl = ui.ConfirmController(
             self.root, lambda: self.pet, self.inbox.pending,
@@ -122,7 +157,7 @@ class TkPanelSmokeTests(unittest.TestCase):
         expected = ui._panel_position(
             self.pet.winfo_rootx(), self.pet.winfo_rooty(),
             self.pet.winfo_width(), self.pet.winfo_height(),
-            panel.WIDTH, panel.winfo_reqheight(),
+            panel.WIDTH, panel.layout_height(),
             self.root.winfo_screenwidth(), self.root.winfo_screenheight())
         self.assertLessEqual(abs(panel.winfo_x() - expected[0]), 2)
         self.assertLessEqual(abs(panel.winfo_y() - expected[1]), 2)
@@ -134,8 +169,11 @@ class TkPanelSmokeTests(unittest.TestCase):
         self.assertEqual(panel._detail.get("1.0", "end-1c"), "npm test")
         panel._allow_btn.invoke()
         self.root.update()
-        self.assertEqual(self.responded, [(req["id"], "allow")])
+        self.assertEqual(self.responded, [(req["id"], "allow", None)])
+        self.assertEqual(self.always_calls, [(req["id"], False)])
         self.assertEqual(self._response(req["id"])["decision"], "allow")
+        self.assertNotIn("answers", self._response(req["id"]))
+        self.assertNotIn("always", self._response(req["id"]))
         self.assertIsNone(ctrl.current)
         self.assertIsNone(ctrl.panel)
 
@@ -257,6 +295,242 @@ class TkPanelSmokeTests(unittest.TestCase):
         self.assertIsNotNone(ctrl.panel)
         ctrl.destroy()
 
+    def test_plan_panel_approve_writes_allow(self):
+        ctrl = self._controller()
+        req = self._put_plan()
+        ctrl.resume()
+        ctrl.refresh()
+        self.root.update()
+        panel = ctrl.panel
+        self.assertIsNotNone(panel)
+        self.assertEqual(panel._title_lbl.cget("text"), ui.TITLE_PLAN_TEXT)
+        self.assertIsNone(panel._allow_btn)
+        self.assertIsNone(panel._always_btn)
+        self.assertIsNotNone(panel._plan_body)
+        panel._approve_btn.invoke()
+        self.root.update()
+        self.assertEqual(self.responded, [(req["id"], "allow", None)])
+        data = self._response(req["id"])
+        self.assertEqual(data["decision"], "allow")
+        self.assertNotIn("answers", data)
+        self.assertIsNone(ctrl.current)
+
+    def test_plan_panel_reject_and_defer(self):
+        ctrl = self._controller()
+        req1 = self._put_plan("r_planrej-1")
+        ctrl.resume()
+        ctrl.refresh()
+        self.root.update()
+        ctrl.panel._reject_btn.invoke()
+        self.root.update()
+        self.assertEqual(self._response(req1["id"])["decision"], "deny")
+        req2 = self._put_plan("r_plandef-2")
+        ctrl.refresh()
+        self.root.update()
+        ctrl.panel._defer_btn.invoke()
+        self.root.update()
+        self.assertEqual(self._response(req2["id"])["decision"], "defer")
+
+    def test_question_panel_requires_all_answers_then_submits(self):
+        ctrl = self._controller()
+        req = self._put_question()
+        ctrl.resume()
+        ctrl.refresh()
+        self.root.update()
+        panel = ctrl.panel
+        self.assertIsNotNone(panel)
+        self.assertEqual(panel._title_lbl.cget("text"), ui.TITLE_QUESTION_TEXT)
+        self.assertEqual(str(panel._submit_btn.cget("state")), "disabled")
+        panel._submit_btn.invoke()
+        self.root.update()
+        self.assertEqual(self.responded, [])
+        self.assertIsNone(self._response(req["id"]))
+        body = panel._question_body
+        states = body._states
+        states[0]["var"].set("方案 B")
+        body._notify()
+        self.root.update()
+        self.assertEqual(str(panel._submit_btn.cget("state")), "disabled")
+        for label, var in states[1]["items"]:
+            var.set(label in ("丙", "甲"))
+        body._notify()
+        self.root.update()
+        self.assertEqual(str(panel._submit_btn.cget("state")), "normal")
+        panel._submit_btn.invoke()
+        self.root.update()
+        expected = {"选哪个方案？": "方案 B", "要哪些功能？": "甲, 丙"}
+        self.assertEqual(self.responded, [(req["id"], "allow", expected)])
+        data = self._response(req["id"])
+        self.assertEqual(data["decision"], "allow")
+        self.assertEqual(data["answers"], expected)
+        self.assertIsNone(ctrl.current)
+
+    def test_question_panel_escape_and_defer_button_defer_without_answers(self):
+        ctrl = self._controller()
+        req1 = self._put_question("r_qesc000-1")
+        ctrl.resume()
+        ctrl.refresh()
+        self.root.update()
+        panel = ctrl.panel
+        panel.focus_force()
+        self.root.update()
+        panel.event_generate("<Escape>", when="now")
+        self.root.update()
+        data = self._response(req1["id"])
+        self.assertEqual(data["decision"], "defer")
+        self.assertNotIn("answers", data)
+        req2 = self._put_question("r_qdef000-2")
+        ctrl.refresh()
+        self.root.update()
+        ctrl.panel._defer_btn.invoke()
+        self.root.update()
+        self.assertEqual(self._response(req2["id"])["decision"], "defer")
+
+    def test_powershell_style_shell_and_buttons(self):
+        ctrl = self._controller()
+        self._put_request()
+        ctrl.resume()
+        ctrl.refresh()
+        self.root.update()
+        panel = ctrl.panel
+        self.assertEqual(panel._prompt_lbl.cget("text"), "PS>")
+        titles = [w.cget("text") for w in panel._titlebar.winfo_children()
+                  if hasattr(w, "cget")]
+        self.assertIn("Windows PowerShell", titles)
+        self.assertEqual(panel._title_lbl.cget("text"), ui.TITLE_TEXT)
+        self.assertEqual(panel._allow_btn.cget("text"), "[ 允许一次 ]")
+        self.assertEqual(panel._deny_btn.cget("text"), "[ 拒绝 ]")
+        self.assertIsNone(panel._always_btn)
+        self.assertIs(panel._defer_btn.master, panel._btns2)
+        self.assertEqual(set(panel._title_btns),
+                         {"close", "minimize", "maximize"})
+
+    def test_default_size_matches_powershell_console(self):
+        ctrl = self._controller()
+        self._put_request()
+        ctrl.resume()
+        ctrl.refresh()
+        self.root.update()
+        panel = ctrl.panel
+        self.assertEqual(panel.WIDTH, ui.PANEL_WIDTH)
+        self.assertGreaterEqual(panel.WIDTH, 600)
+        self.assertGreaterEqual(panel.layout_height(), ui.PANEL_MIN_HEIGHT)
+        self.assertGreaterEqual(int(panel.winfo_height()), ui.PANEL_MIN_HEIGHT - 2)
+
+    def test_maximize_fills_screen_and_restores(self):
+        ctrl = self._controller()
+        self._put_request()
+        ctrl.resume()
+        ctrl.refresh()
+        self.root.update()
+        panel = ctrl.panel
+        panel._toggle_maximize()
+        self.root.update()
+        self.assertEqual(panel._win_state, "maximized")
+        self.assertEqual(panel._title_btns["maximize"].cget("text"),
+                         ui.agent_confirm_chrome.GLYPH_RESTORE)
+        geo = panel.geometry()
+        width, _, rest = geo.partition("x")
+        self.assertEqual(int(width), int(self.root.winfo_screenwidth()))
+        ctrl._position_panel()
+        self.root.update()
+        self.assertEqual(int(panel.geometry().partition("x")[0]),
+                         int(self.root.winfo_screenwidth()))
+        panel._toggle_maximize()
+        self.root.update()
+        self.assertEqual(panel._win_state, "normal")
+        self.assertEqual(panel._title_btns["maximize"].cget("text"),
+                         ui.agent_confirm_chrome.GLYPH_MAXIMIZE)
+        ctrl._position_panel()
+        self.root.update()
+        self.assertEqual(int(panel.geometry().partition("x")[0]),
+                         ui.PANEL_WIDTH)
+
+    def test_minimize_collapses_to_titlebar_and_restores(self):
+        ctrl = self._controller()
+        self._put_request()
+        ctrl.resume()
+        ctrl.refresh()
+        self.root.update()
+        panel = ctrl.panel
+        panel._toggle_minimize()
+        self.root.update()
+        self.assertEqual(panel._win_state, "minimized")
+        self.assertEqual(panel._body.winfo_manager(), "")
+        self.assertEqual(panel.layout_height(), panel._titlebar_height())
+        ctrl._position_panel()
+        self.root.update()
+        self.assertEqual(int(panel.geometry().partition("x")[2].partition("+")[0]),
+                         panel._titlebar_height())
+        panel._toggle_minimize()
+        self.root.update()
+        self.assertEqual(panel._win_state, "normal")
+        self.assertEqual(panel._body.winfo_manager(), "pack")
+        ctrl._position_panel()
+        self.root.update()
+        self.assertGreaterEqual(int(panel.winfo_height()), ui.PANEL_MIN_HEIGHT - 2)
+
+    def test_titlebar_close_button_defers(self):
+        ctrl = self._controller()
+        req = self._put_request()
+        ctrl.resume()
+        ctrl.refresh()
+        self.root.update()
+        panel = ctrl.panel
+        panel._title_btns["close"].event_generate("<Button-1>", when="now")
+        self.root.update()
+        self.assertEqual(self._response(req["id"])["decision"], "defer")
+        self.assertIsNone(ctrl.panel)
+
+    def test_new_request_restores_minimized_panel(self):
+        ctrl = self._controller()
+        self._put_request("r_min0000-1", offset=-5.0)
+        self._put_request("r_min0000-2", offset=-1.0)
+        ctrl.resume()
+        ctrl.refresh()
+        self.root.update()
+        panel = ctrl.panel
+        panel._toggle_minimize()
+        self.root.update()
+        self.assertEqual(panel._win_state, "minimized")
+        panel._deny_btn.invoke()
+        self.root.update()
+        self.assertEqual(panel._win_state, "normal")
+        self.assertEqual(panel._body.winfo_manager(), "pack")
+        self.assertEqual(ctrl.current["id"], "r_min0000-2")
+
+    def test_always_allow_button_writes_always_true(self):
+        suggestions = [{
+            "type": "addRules",
+            "rules": [{"toolName": "Bash", "ruleContent": "npm test"}],
+            "behavior": "allow",
+            "destination": "localSettings",
+        }]
+        ctrl = self._controller()
+        req = self._put_request("r_always00-1", suggestions=suggestions)
+        ctrl.resume()
+        ctrl.refresh()
+        self.root.update()
+        panel = ctrl.panel
+        self.assertIsNotNone(panel._always_btn)
+        self.assertEqual(panel._always_btn.cget("text"), "[ 总是允许 ]")
+        panel._always_btn.invoke()
+        self.root.update()
+        self.assertEqual(self.responded, [(req["id"], "allow", None)])
+        self.assertEqual(self.always_calls, [(req["id"], True)])
+        data = self._response(req["id"])
+        self.assertEqual(data["decision"], "allow")
+        self.assertTrue(data["always"])
+        self.assertIsNone(ctrl.current)
+
+    def test_question_panel_hides_always_button(self):
+        ctrl = self._controller()
+        self._put_question()
+        ctrl.resume()
+        ctrl.refresh()
+        self.root.update()
+        self.assertIsNone(ctrl.panel._always_btn)
+
     def test_refresh_without_pending_creates_no_panel(self):
         ctrl = self._controller()
         ctrl.resume()
@@ -264,6 +538,48 @@ class TkPanelSmokeTests(unittest.TestCase):
         self.root.update()
         self.assertIsNone(ctrl.panel)
         self.assertIsNone(ctrl.current)
+
+    def test_idle_tick_does_not_scan_pending(self):
+        scans = []
+        ctrl = ui.ConfirmController(
+            self.root, lambda: self.pet,
+            lambda: scans.append(1) or [], lambda r, d, a=None, w=False: True, tick_ms=60)
+        self.addCleanup(ctrl.destroy)
+        ctrl.resume()
+        ctrl._tick()
+        self.root.update()
+        self.assertEqual(scans, [])
+        self.assertIsNone(ctrl.panel)
+
+    def test_panel_tick_refreshes_at_most_once_per_refresh_ms(self):
+        scans = []
+        now = [1000.0]
+
+        def pending_getter():
+            scans.append(1)
+            return self.inbox.pending()
+
+        self._put_request()
+        ctrl = ui.ConfirmController(
+            self.root, lambda: self.pet, pending_getter,
+            lambda r, d, a=None, w=False: self.inbox.respond(r, d, a, always=w),
+            clock=lambda: now[0], tick_ms=60, refresh_ms=1000)
+        self.addCleanup(ctrl.destroy)
+        ctrl.resume()
+        ctrl.refresh()
+        self.root.update()
+        self.assertIsNotNone(ctrl.panel)
+        before = len(scans)
+        self.assertGreaterEqual(before, 1)
+        ctrl._tick()
+        self.root.update()
+        self.assertEqual(len(scans), before)  # 未到间隔：只重新定位
+        self.assertIsNotNone(ctrl.panel)
+        now[0] += 1000.0
+        ctrl._tick()
+        self.root.update()
+        self.assertEqual(len(scans), before + 1)  # 到期才重新扫描
+        self.assertIsNotNone(ctrl.panel)
 
 
 if __name__ == "__main__":

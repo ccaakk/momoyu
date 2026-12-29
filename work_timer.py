@@ -32,6 +32,7 @@ import crash_log          # 未捕获异常写本地日志（纯标准库）
 import fitting_room_client  # 试衣间桌宠客户端（纯标准库，仅用户操作时联网）
 import fitting_room_dialog  # 试衣间桌宠窗口（Tk）
 import pet_ai             # 可选 AI 接入；纯标准库，无网络副作用
+import pet_bubble         # 桌宠头顶气泡绘制（Tk）
 import pet_mind           # 桌宠心智：心情/好感/内心台词调度（纯逻辑）
 import pet_motion         # 桌宠桌面物理：甩抛/弹弓/趴着/打瞌睡/位置记忆（不依赖 Tk）
 import pet_state          # 桌宠状态机：时段/摸鱼/提醒/聊天/拖拽折叠 + 动作池与台词分组（纯逻辑）
@@ -3146,37 +3147,12 @@ class BigFishPet(tk.Toplevel):
             pad = self.skin.bubble_pad
             max_w = max(self._px(80),
                         min(self.skin.bubble_max_width, self.W - self._px(44)))
-            if kind == "thinking":
-                fg, fill, outline = "#6b7785", "#eef2f7", "#c9d3df"
-                tags = ("bubble", "thinking")
-            else:
-                fg, fill, outline = "#20303c", "#f4f8ff", "#cfe0f0"
-                tags = ("bubble", kind)
-            font_size = max(7, int(round(9 * self.zoom)))
-            t = self.cv.create_text(
-                anchor_x, top + self._px(14), text=text, fill=fg, tags=tags,
-                font=("Microsoft YaHei UI", font_size), width=max_w,
-                justify="center")
-            bbox = self.cv.bbox(t)
-            if not bbox:
+            ok = pet_bubble.draw_bubble(
+                self.cv, anchor_x=anchor_x, top=top, pad=pad, max_w=max_w,
+                width=self.W, side=self._px(8), zoom=float(self.zoom or 1.0),
+                head_top=hy1, text=text, kind=kind)
+            if not ok:
                 return False
-            side = self._px(8)
-            x1 = max(side, bbox[0] - pad)
-            y1 = max(top, bbox[1] - self._px(9))
-            x2 = min(self.W - side, bbox[2] + pad)
-            y2 = bbox[3] + self._px(9)
-            tail_w = self._px(18)
-            tail_x = min(max(x1 + tail_w, bbox[0] + self._px(12)),
-                         x2 - self._px(26))
-            tail_tip_y = min(y2 + self._px(13),
-                             max(y2 + self._px(8), hy1 - self._px(4)))
-            self.cv.create_polygon(rr_points(x1, y1, x2, y2, self._px(10)),
-                                   smooth=True, fill=fill, outline=outline,
-                                   tags=tags)
-            self.cv.create_polygon(tail_x, y2 - 1, tail_x + self._px(9),
-                                   tail_tip_y, tail_x + tail_w, y2 - 1,
-                                   fill=fill, outline=outline, tags=tags)
-            self.cv.tag_raise(t)
             self._bubble_priority = int(priority)
             self._bubble_serial += 1
             serial = self._bubble_serial

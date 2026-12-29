@@ -13,7 +13,7 @@ import queue
 import tkinter as tk
 from tkinter import messagebox, ttk
 
-import settings_agent  # Agent 联动页（含钩子安装 / 状态刷新）
+import settings_agent  # Agent 联动页（含钩子安装 / 钩子状态刷新）
 import settings_ops  # 动作与异步任务（测试连接 / 更新 / 碎碎念）
 import settings_pages  # 其余页签内容
 import settings_save  # 校验与配置合并（纯逻辑）
@@ -33,7 +33,7 @@ NAV_ITEMS = (
 SIDEBAR_WIDTH = 150
 # destroy 时需要取消的轮询定时器属性名
 POLL_ATTRS = ("_ai_test_poll", "_fitting_poll", "_mind_poll",
-              "_update_poll", "_agent_refresh_id")
+              "_update_poll")
 
 
 def collect_fields(dlg) -> dict:
@@ -106,7 +106,6 @@ class SettingsDialog(tk.Toplevel):
         self._fitting_poll = None
         self._update_poll = None
         self._mind_poll = None
-        self._agent_refresh_id = None
         self._ai_testing = False
         self._fitting_testing = False
         self._update_checking = False
@@ -268,7 +267,7 @@ class SettingsDialog(tk.Toplevel):
         self._canvas.yview_moveto(0)
         self.app._settings_tab = key
         if key == "agent":
-            settings_agent.refresh_agent_status(self)
+            settings_agent.refresh_agent_hooks(self)
 
     # ---- 动作 / 保存 / 关闭 ----
     def _sync_mode_fields(self) -> None:

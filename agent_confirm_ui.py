@@ -1,12 +1,22 @@
 # -*- coding: utf-8 -*-
-"""权限确认面板（Tk）：在桌宠旁弹出无边框确认卡片，把用户的允许 / 拒绝 / 交给原生框写回协议。
+"""权限 / 计划 / 提问确认面板（Tk）：PowerShell 经典蓝底无边框卡片，把用户决定写回协议。
 
 设计目标：
-- 只依赖 tkinter 与 settings_theme；不 import work_timer，不做任何网络请求。
-- 安全：不绑 Enter 允许、不 focus_force、不 grab_set；Esc / 关闭按钮 = 交给 Claude Code 原生确认框；
-  写入失败时保留当前条目并显示错误，不会自动放行。
+- 只依赖 tkinter 与 agent_confirm_theme / agent_confirm_chrome / agent_confirm_bodies；
+  不 import settings_theme / work_timer，不做网络请求。
+- 外观：白色标题条（Windows PowerShell + — 最小化 / □ 最大化 / × 关闭，双击标题也切换最大化）+
+  深蓝控制台主体、PS> 提示符、Consolas 等宽字、方括号风格按钮（主按钮反选白底）；
+  默认 640×≥430（约 PowerShell 经典 80×25 控制台），可最大化铺满屏幕或收成标题条。
+- 按请求 kind 切换面板（permission 普通工具权限 / plan 计划批准 / question 提问选择）：
+  * permission：允许一次 / 总是允许（仅当 Claude Code 给出可记住的规则建议时显示）/ 拒绝 /
+    交给 CC 原生确认框；
+  * plan：可滚动计划正文 + 批准并执行 / 拒绝，继续规划 / 交给 CC 原生确认框；
+  * question：单选 / 多选（复选框）问题，全部选好才能提交，提交时把 answers 一起写回。
+- 安全：不绑 Enter 放行、不 focus_force、不 grab_set；Esc / 关闭按钮 = 交给原生界面；
+  写入失败时保留当前条目并显示错误，不会自动放行或提交。
 - 队列：(created_ts, id) FIFO；当前展示项不被新请求替换；过期 / 消失自动切下一条并尽力 defer。
-- 跟随桌宠：每 250ms 重新定位到桌宠旁；桌宠关闭 / 不可见时挂起（当前请求 defer）并销毁面板。
+- 跟随桌宠：普通状态每 250ms 重新定位到桌宠旁；最大化时不再跟随；桌宠关闭 / 不可见时挂起
+  （当前请求 defer）并销毁面板。
 - 模态兼容：若 root.grab_current() 存在（如设置窗口 grab_set），面板以该窗口为 master 保证可点击。
 """
 
@@ -15,54 +25,47 @@ from __future__ import annotations
 import time
 import tkinter as tk
 
+import agent_confirm_bodies  # 计划 / 提问动态内容体（Tk，PowerShell 配色）
+import agent_confirm_chrome  # PowerShell 风格按钮 / 滚动条 / 标题条
+import agent_confirm_layout as layout  # 面板默认尺寸 / 窗口状态 / 屏幕内定位（纯逻辑）
+import agent_confirm_theme as ps  # PowerShell 经典蓝底配色与等宽字体
+import agent_permission  # 规则建议校验（总是允许按钮是否显示）
 import agent_sessions  # 会话短 id（面板副标题用）
-import settings_theme as theme  # 设置窗口配色与控件工厂
 
-# 面板尺寸与定位常量
-PANEL_WIDTH = 380
-PANEL_GAP = 12
-PANEL_MARGIN = 8
-PANEL_DETAIL_LINES = 5
-# 跟随桌宠 / 刷新队列的间隔（毫秒）
+# 面板尺寸与定位常量（来自纯逻辑模块 agent_confirm_layout；保留原名供外部引用/测试）
+PANEL_WIDTH = layout.PANEL_WIDTH
+PANEL_MIN_HEIGHT = layout.PANEL_MIN_HEIGHT
+PANEL_GAP = layout.PANEL_GAP
+PANEL_MARGIN = layout.PANEL_MARGIN
+PANEL_DETAIL_LINES = layout.PANEL_DETAIL_LINES
+# 窗口状态：normal 跟随桌宠 / maximized 铺满屏幕 / minimized 收成标题条
+WIN_STATES = layout.WIN_STATES
+# 跟随桌宠 / 刷新队列的间隔（毫秒）：有面板时 250ms 跟随，空闲时 1s 慢续约；
+# 队列扫描最多每 REFRESH_MS 一次（无面板时完全交给桥的每秒 poll）
 TICK_MS = 250
-# 决定取值（与 agent_permission.DECISIONS 一致）
+IDLE_TICK_MS = 1000
+REFRESH_MS = 1000
+# 决定取值（与 agent_permission.DECISIONS 一致）与请求种类
 DECISIONS = ("allow", "deny", "defer")
+REQUEST_KINDS = ("permission", "question", "plan")
 # 文案
 TITLE_TEXT = "Claude Code 需要你确认"
-FOOTER_TEXT = "只对这一次生效；关闭或超时将交给 Claude Code 原生确认框。"
+TITLE_PLAN_TEXT = "Claude Code 等待你批准计划"
+TITLE_QUESTION_TEXT = "Claude Code 需要你的选择"
+FOOTER_TEXT = ("「允许一次」只对这一次生效；「总是允许」会按 Claude Code 建议的规则记住"
+               "（可能写入会话或设置文件）；关闭或超时将交给 Claude Code 原生确认框。")
+FOOTER_PLAN_TEXT = ("批准后 Claude Code 会退出计划模式并开始执行（沿用当前会话）；"
+                    "关闭或超时将交给 Claude Code 原生确认框。")
+FOOTER_QUESTION_TEXT = ("提交后 Claude Code 会直接采用你的选择；未选完时可关闭或"
+                        "交给 Claude Code 原生确认框。")
 
 
-def _clamp(value: int, low: int, high: int) -> int:
-    """把 value 夹进 [low, high]；区间非法时返回 low。"""
-    if high < low:
-        return low
-    return max(low, min(high, value))
-
-
-def _panel_position(pet_x: int, pet_y: int, pet_w: int, pet_h: int,
-                    panel_w: int, panel_h: int, screen_w: int,
-                    screen_h: int) -> tuple[int, int]:
-    """计算面板左上角：优先桌宠右侧 12px，其次左侧 / 上方 / 下方，最后夹进屏幕。"""
-    max_x = max(PANEL_MARGIN, screen_w - panel_w - PANEL_MARGIN)
-    max_y = max(PANEL_MARGIN, screen_h - panel_h - PANEL_MARGIN)
-    mid_x = pet_x + (pet_w - panel_w) // 2
-    mid_y = pet_y + (pet_h - panel_h) // 2
-    candidates = (
-        (pet_x + pet_w + PANEL_GAP, mid_y),
-        (pet_x - PANEL_GAP - panel_w, mid_y),
-        (mid_x, pet_y - PANEL_GAP - panel_h),
-        (mid_x, pet_y + pet_h + PANEL_GAP),
-    )
-    for x, y in candidates:
-        if PANEL_MARGIN <= x <= max_x and PANEL_MARGIN <= y <= max_y:
-            return (int(x), int(y))
-    x, y = candidates[0]
-    return (_clamp(int(x), PANEL_MARGIN, max_x),
-            _clamp(int(y), PANEL_MARGIN, max_y))
+# 保留旧名 `_panel_position`（等同 layout.panel_position），供定位逻辑与测试直接引用
+_panel_position = layout.panel_position
 
 
 class PermissionConfirmPanel(tk.Toplevel):
-    """无边框置顶确认卡片：显示一条权限请求与三个按钮，点击回调控制器。"""
+    """PowerShell 蓝底无边框置顶确认卡片：按请求种类显示内容与方括号按钮，回调控制器。"""
 
     WIDTH = PANEL_WIDTH
 
@@ -71,80 +74,316 @@ class PermissionConfirmPanel(tk.Toplevel):
         self._on_decision = on_decision
         self._closed = False
         self._busy = False
+        self._kind = "permission"
+        self._action_btns: list[tk.Button] = []
+        self._question_body = None
+        self._plan_body = None
+        self._win_state = "normal"
+        self._tool_lbl = self._summary_lbl = self._detail = None
+        self._allow_btn = self._always_btn = self._deny_btn = self._defer_btn = None
+        self._approve_btn = self._reject_btn = self._submit_btn = None
         self.overrideredirect(True)
         try:
             self.attributes("-topmost", True)
-            self.attributes("-alpha", 0.98)
+            self.attributes("-alpha", 1.0)
         except tk.TclError:
             pass
-        self.configure(bg=theme.BORDER)
-        self._build()
+        self.configure(bg=ps.BORDER)
+        self._build_shell()
         self.bind("<Escape>", lambda _e: self._decide("defer"))
         self.protocol("WM_DELETE_WINDOW", lambda: self._decide("defer"))
 
-    # ---- 构建 ----
-    def _build(self) -> None:
-        body = tk.Frame(self, bg=theme.PANEL)
-        body.pack(fill="both", expand=True, padx=1, pady=1)
-        head = tk.Frame(body, bg=theme.PANEL)
-        head.pack(fill="x", padx=14, pady=(12, 2))
-        tk.Label(head, text=TITLE_TEXT, bg=theme.PANEL, fg=theme.FG,
-                 font=theme.FONT_CARD, anchor="w").pack(side="left")
-        self._close_lbl = tk.Label(head, text="×", bg=theme.PANEL,
-                                   fg=theme.MUTED, font=theme.FONT_CARD,
-                                   cursor="hand2")
-        self._close_lbl.pack(side="right")
-        self._close_lbl.bind("<Button-1>", lambda _e: self._decide("defer"))
-        self._queue_lbl = tk.Label(body, text="", bg=theme.PANEL,
-                                   fg=theme.MUTED, font=theme.FONT_SMALL,
-                                   anchor="w")
-        self._queue_lbl.pack(fill="x", padx=14)
-        self._sub_lbl = tk.Label(body, text="", bg=theme.PANEL,
-                                 fg=theme.MUTED, font=theme.FONT_SMALL,
-                                 anchor="w")
-        self._sub_lbl.pack(fill="x", padx=14, pady=(0, 6))
-        self._tool_lbl = tk.Label(body, text="", bg=theme.PANEL,
-                                  fg=theme.ACCENT,
-                                  font=(theme.FONT_FAMILY, 9, "bold"),
-                                  anchor="w")
-        self._tool_lbl.pack(fill="x", padx=14)
-        self._summary_lbl = tk.Label(body, text="", bg=theme.PANEL,
-                                     fg=theme.FG, font=theme.FONT_BODY,
-                                     anchor="w", justify="left",
-                                     wraplength=PANEL_WIDTH - 32)
-        self._summary_lbl.pack(fill="x", padx=14, pady=(2, 6))
-        self._detail = tk.Text(
-            body, height=PANEL_DETAIL_LINES, width=40, bg=theme.INPUT,
-            fg=theme.FG, relief="flat", highlightthickness=1,
-            highlightbackground=theme.BORDER, font=theme.FONT_SMALL,
-            wrap="word", state="disabled", insertbackground=theme.ACCENT,
-            padx=6, pady=4, takefocus=0)
-        self._detail.pack(fill="x", padx=14, pady=(0, 6))
-        self._error_lbl = tk.Label(body, text="", bg=theme.PANEL,
-                                   fg=theme.DANGER, font=theme.FONT_SMALL,
-                                   anchor="w", justify="left",
-                                   wraplength=PANEL_WIDTH - 32)
-        self._error_lbl.pack(fill="x", padx=14)
-        btns = tk.Frame(body, bg=theme.PANEL)
-        btns.pack(fill="x", padx=14, pady=(6, 4))
-        self._allow_btn = theme.flat_button(
-            btns, "允许（本次）", lambda: self._decide("allow"), kind="primary")
-        self._allow_btn.pack(side="left")
-        self._deny_btn = theme.flat_button(
-            btns, "拒绝", lambda: self._decide("deny"), kind="danger")
-        self._deny_btn.pack(side="left", padx=(8, 0))
-        self._defer_btn = theme.flat_button(
-            btns, "交给 CC 原生确认框", lambda: self._decide("defer"))
-        self._defer_btn.pack(side="right")
-        for btn in (self._allow_btn, self._deny_btn, self._defer_btn):
+    # ---- 构建外壳（PowerShell 蓝底控制台）----
+    def _build_shell(self) -> None:
+        """白色标题条（含最小化 / 最大化 / 关闭）+ 深蓝控制台主体。"""
+        self._titlebar, self._title_btns = agent_confirm_chrome.build_titlebar(
+            self, lambda: self._decide("defer"),
+            on_minimize=self._toggle_minimize,
+            on_maximize=self._toggle_maximize,
+            on_double=self._toggle_maximize)
+        self._close_lbl = self._title_btns["close"]
+        self._titlebar.pack(fill="x")
+        body = tk.Frame(self, bg=ps.BG, highlightthickness=1,
+                        highlightbackground=ps.BORDER, highlightcolor=ps.BORDER)
+        body.pack(fill="both", expand=True)
+        self._body = body
+        self._build_prompt(body)
+        self._content_host = tk.Frame(body, bg=ps.BG)
+        self._content_host.pack(fill="both", expand=True)
+        self._build_actions(body)
+
+    # ---- 窗口控制（最小化到标题条 / 最大化铺满屏幕 / 关闭 = 交给原生框）----
+    def _titlebar_height(self) -> int:
+        """标题条高度（像素），最小化时窗口只保留这一条。"""
+        try:
+            self._titlebar.update_idletasks()
+            return max(1, int(self._titlebar.winfo_reqheight()))
+        except tk.TclError:
+            return 28
+
+    def _set_body_visible(self, visible: bool) -> None:
+        """显示 / 隐藏控制台主体（最小化时只留标题条）。"""
+        try:
+            if visible:
+                if not self._body.winfo_manager():
+                    self._body.pack(fill="both", expand=True)
+            elif self._body.winfo_manager():
+                self._body.pack_forget()
+        except tk.TclError:
+            pass
+
+    def _sync_win_buttons(self) -> None:
+        """按窗口状态刷新最大化 / 还原按钮字形。"""
+        btn = self._title_btns.get("maximize")
+        if btn is None:
+            return
+        glyph = (agent_confirm_chrome.GLYPH_RESTORE
+                 if self._win_state == "maximized"
+                 else agent_confirm_chrome.GLYPH_MAXIMIZE)
+        try:
+            btn.config(text=glyph)
+        except tk.TclError:
+            pass
+
+    def layout_height(self) -> int:
+        """当前状态下的窗口高度：最小化 = 标题条；最大化 = 屏幕；普通 = ≥ PANEL_MIN_HEIGHT。"""
+        if self._win_state == "minimized":
+            return self._titlebar_height()
+        if self._win_state == "maximized":
             try:
-                btn.config(takefocus=0)
+                return max(1, int(self.winfo_height()))
             except tk.TclError:
-                pass
-        tk.Label(body, text=FOOTER_TEXT, bg=theme.PANEL, fg=theme.MUTED,
-                 font=theme.FONT_SMALL, anchor="w", justify="left",
-                 wraplength=PANEL_WIDTH - 32).pack(
-                     fill="x", padx=14, pady=(0, 10))
+                return PANEL_MIN_HEIGHT
+        try:
+            self.update_idletasks()
+            need = max(1, int(self.winfo_reqheight()))
+        except tk.TclError:
+            need = PANEL_MIN_HEIGHT
+        return max(PANEL_MIN_HEIGHT, need)
+
+    def _reset_geometry(self) -> None:
+        """退出最大化 / 最小化后按当前坐标恢复普通窗口尺寸（随后由控制器归位）。"""
+        try:
+            x, y = int(self.winfo_x()), int(self.winfo_y())
+            self.geometry(f"{self.WIDTH}x{self.layout_height()}+{x}+{y}")
+        except tk.TclError:
+            pass
+
+    def _toggle_maximize(self) -> None:
+        """最大化 / 还原：铺满当前屏幕（+0+0），再次点击还原为普通窗口。"""
+        if self._closed:
+            return
+        if self._win_state == "minimized":
+            self._win_state = "normal"
+            self._set_body_visible(True)
+            self._sync_win_buttons()
+        if self._win_state == "maximized":
+            self._win_state = "normal"
+            self._sync_win_buttons()
+            self._reset_geometry()
+            return
+        self._win_state = "maximized"
+        self._sync_win_buttons()
+        try:
+            sw = int(self.winfo_screenwidth())
+            sh = int(self.winfo_screenheight())
+            self.geometry(f"{sw}x{sh}+0+0")
+        except tk.TclError:
+            pass
+
+    def _toggle_minimize(self) -> None:
+        """最小化 / 还原：收成只有标题条的一行（仍可点 □ 还原），再次点击恢复主体。"""
+        if self._closed:
+            return
+        if self._win_state == "minimized":
+            self._win_state = "normal"
+            self._set_body_visible(True)
+            self._sync_win_buttons()
+            self._reset_geometry()
+            return
+        self._win_state = "minimized"
+        self._set_body_visible(False)
+        self._sync_win_buttons()
+        try:
+            x, y = int(self.winfo_x()), int(self.winfo_y())
+            self.geometry(f"{self.WIDTH}x{self._titlebar_height()}+{x}+{y}")
+        except tk.TclError:
+            pass
+
+    def _build_prompt(self, body: tk.Frame) -> None:
+        """提示符区：PS> 标题行、队列与项目 · 会话副标题。"""
+        row = tk.Frame(body, bg=ps.BG)
+        row.pack(fill="x", padx=12, pady=(10, 0))
+        self._prompt_lbl = tk.Label(row, text="PS>", bg=ps.BG, fg=ps.ACCENT,
+                                    font=ps.FONT_PROMPT, anchor="w")
+        self._prompt_lbl.pack(side="left")
+        self._title_lbl = tk.Label(row, text=TITLE_TEXT, bg=ps.BG, fg=ps.FG,
+                                   font=ps.FONT_TITLE, anchor="w")
+        self._title_lbl.pack(side="left", padx=(8, 0))
+        self._queue_lbl = tk.Label(body, text="", bg=ps.BG, fg=ps.MUTED,
+                                   font=ps.FONT_SMALL, anchor="w")
+        self._queue_lbl.pack(fill="x", padx=12, pady=(4, 0))
+        self._sub_lbl = tk.Label(body, text="", bg=ps.BG, fg=ps.MUTED,
+                                 font=ps.FONT_SMALL, anchor="w")
+        self._sub_lbl.pack(fill="x", padx=12, pady=(0, 6))
+
+    def _build_actions(self, body: tk.Frame) -> None:
+        """错误提示、两行按钮区（行 1 主操作 / 行 2 交给原生框）与页脚。"""
+        self._error_lbl = tk.Label(body, text="", bg=ps.BG, fg=ps.ERROR,
+                                   font=ps.FONT_SMALL, anchor="w",
+                                   justify="left", wraplength=PANEL_WIDTH - 32)
+        self._error_lbl.pack(fill="x", padx=12)
+        self._btns = tk.Frame(body, bg=ps.BG)
+        self._btns.pack(fill="x", padx=12, pady=(8, 2))
+        self._btns2 = tk.Frame(body, bg=ps.BG)
+        self._btns2.pack(fill="x", padx=12, pady=(0, 4))
+        self._footer_lbl = tk.Label(body, text=FOOTER_TEXT, bg=ps.BG,
+                                    fg=ps.MUTED, font=ps.FONT_SMALL,
+                                    anchor="w", justify="left",
+                                    wraplength=PANEL_WIDTH - 32)
+        self._footer_lbl.pack(fill="x", padx=12, pady=(0, 10))
+
+    def _add_btn(self, text: str, command, kind: str = "secondary",
+                 side: str = "left", row: int = 0,
+                 padx: tuple[int, int] = (0, 0)) -> tk.Button:
+        """创建并摆放一个 PowerShell 方括号按钮（不抢焦点），登记到 _action_btns。"""
+        host = self._btns2 if row else self._btns
+        btn = agent_confirm_chrome.ps_button(host, text, command, kind=kind)
+        if side == "right":
+            btn.pack(side="right")
+        else:
+            btn.pack(side="left", padx=padx)
+        self._action_btns.append(btn)
+        return btn
+
+    def _clear_content(self) -> None:
+        """清空并销毁上一次请求的内容体与两行按钮，重置对应属性。"""
+        for host in (self._content_host, self._btns, self._btns2):
+            for child in list(host.winfo_children()):
+                child.destroy()
+        self._action_btns = []
+        self._question_body = None
+        for name in ("_tool_lbl", "_summary_lbl", "_detail", "_allow_btn",
+                     "_always_btn", "_deny_btn", "_defer_btn", "_approve_btn",
+                     "_reject_btn", "_submit_btn", "_plan_body"):
+            setattr(self, name, None)
+
+    # ---- 按种类构建内容 ----
+    def _build_permission(self, req: dict) -> None:
+        """普通工具权限：工具名 + 摘要 + 只读详情；允许一次 / 总是允许 / 拒绝 / 原生框。"""
+        self._title_lbl.config(text=TITLE_TEXT)
+        self._footer_lbl.config(text=FOOTER_TEXT)
+        content = tk.Frame(self._content_host, bg=ps.BG)
+        content.pack(fill="x", padx=12)
+        self._tool_lbl = tk.Label(
+            content, text="", bg=ps.BG, fg=ps.ACCENT, font=ps.FONT_HEADER,
+            anchor="w")
+        self._tool_lbl.pack(fill="x")
+        self._summary_lbl = tk.Label(
+            content, text="", bg=ps.BG, fg=ps.FG, font=ps.FONT_BODY,
+            anchor="w", justify="left", wraplength=PANEL_WIDTH - 32)
+        self._summary_lbl.pack(fill="x", pady=(2, 6))
+        self._detail = tk.Text(
+            content, height=PANEL_DETAIL_LINES, width=1, bg=ps.INPUT_BG,
+            fg=ps.FG, relief="flat", highlightthickness=1,
+            highlightbackground=ps.BORDER, font=ps.FONT_SMALL, wrap="word",
+            state="disabled", insertbackground=ps.ACCENT,
+            selectbackground=ps.SELECT_BG, selectforeground=ps.FG,
+            padx=8, pady=6, takefocus=0)
+        self._detail.pack(fill="x", pady=(0, 4))
+        self._allow_btn = self._add_btn(
+            "允许一次", lambda: self._decide("allow"), kind="primary")
+        if agent_permission.validate_suggestions(req.get("suggestions")):
+            self._always_btn = self._add_btn(
+                "总是允许", lambda: self._decide("allow", None, True),
+                padx=(6, 0))
+        self._deny_btn = self._add_btn(
+            "拒绝", lambda: self._decide("deny"), kind="danger", padx=(6, 0))
+        self._defer_btn = self._add_btn(
+            "交给 CC 原生确认框", lambda: self._decide("defer"),
+            side="right", row=1)
+
+    def _fill_permission(self, req: dict) -> None:
+        """填充普通权限请求的文本内容。"""
+        tool = str(req.get("tool_name") or "")
+        self._tool_lbl.config(text=f"工具：{tool}" if tool else "")
+        self._summary_lbl.config(text=str(req.get("summary") or ""))
+        try:
+            self._detail.config(state="normal")
+            self._detail.delete("1.0", "end")
+            self._detail.insert("1.0", self._detail_text(req))
+            self._detail.config(state="disabled")
+        except tk.TclError:
+            pass
+
+    def _build_plan(self, req: dict) -> None:
+        """计划批准：可滚动计划正文 + 批准并执行 / 拒绝，继续规划 / 交给原生框。"""
+        self._title_lbl.config(text=TITLE_PLAN_TEXT)
+        self._footer_lbl.config(text=FOOTER_PLAN_TEXT)
+        content = tk.Frame(self._content_host, bg=ps.BG)
+        content.pack(fill="both", expand=True, padx=12, pady=(0, 4))
+        self._plan_body = agent_confirm_bodies.PlanBody(
+            content, str(req.get("plan") or ""))
+        self._plan_body.frame.pack(fill="both", expand=True)
+        self._approve_btn = self._add_btn(
+            "批准并执行", lambda: self._decide("allow"), kind="primary")
+        self._reject_btn = self._add_btn(
+            "拒绝，继续规划", lambda: self._decide("deny"),
+            kind="danger", padx=(6, 0))
+        self._defer_btn = self._add_btn(
+            "交给 CC 原生确认框", lambda: self._decide("defer"),
+            side="right", row=1)
+
+    def _build_question(self, req: dict) -> None:
+        """提问选择：单选 / 多选问题体 + 提交选择（全部答完才可用）/ 交给原生框。"""
+        self._title_lbl.config(text=TITLE_QUESTION_TEXT)
+        self._footer_lbl.config(text=FOOTER_QUESTION_TEXT)
+        content = tk.Frame(self._content_host, bg=ps.BG)
+        content.pack(fill="both", expand=True, padx=12, pady=(0, 4))
+        self._question_body = agent_confirm_bodies.QuestionBody(
+            content, req.get("questions") or [])
+        self._question_body.frame.pack(fill="both", expand=True)
+        self._question_body.on_change(self._refresh_submit)
+        self._submit_btn = self._add_btn(
+            "提交选择", self._submit_question, kind="primary")
+        self._defer_btn = self._add_btn(
+            "交给 CC 原生确认框", lambda: self._decide("defer"),
+            side="right", row=1)
+        self._refresh_submit()
+
+    def _refresh_submit(self) -> None:
+        """按答题是否完整刷新「提交选择」按钮可用性。"""
+        btn = getattr(self, "_submit_btn", None)
+        body = getattr(self, "_question_body", None)
+        if btn is None or body is None:
+            return
+        try:
+            ok = (not self._busy) and body.answers() is not None
+            btn.config(state="normal" if ok else "disabled")
+        except tk.TclError:
+            pass
+
+    def _submit_question(self) -> None:
+        """提交当前选择：把 answers 一起交给控制器。"""
+        body = getattr(self, "_question_body", None)
+        if body is None:
+            return
+        answers = body.answers()
+        if answers is None:
+            return
+        self._decide("allow", answers)
+
+    def _render(self, req: dict, kind: str) -> None:
+        """按请求种类重建内容与按钮。"""
+        self._clear_content()
+        self._kind = kind
+        if kind == "plan":
+            self._build_plan(req)
+        elif kind == "question":
+            self._build_question(req)
+        else:
+            self._build_permission(req)
+            self._fill_permission(req)
 
     # ---- 展示 ----
     @staticmethod
@@ -161,19 +400,17 @@ class PermissionConfirmPanel(tk.Toplevel):
         return detail or str(req.get("summary") or "")
 
     def show(self, req: dict, index: int, total: int) -> None:
-        """填充一条请求并显示（会清空错误提示、恢复按钮）。"""
+        """按请求种类重建内容并显示（会清空错误提示、恢复按钮；最小化时自动还原）。"""
+        kind = req.get("kind")
+        if kind not in REQUEST_KINDS:
+            kind = "permission"
+        if self._win_state == "minimized":
+            self._win_state = "normal"
+            self._set_body_visible(True)
+            self._sync_win_buttons()
         self._queue_lbl.config(text=f"第 {max(1, index)} / {max(1, total)} 个")
         self._sub_lbl.config(text=self._sub_text(req))
-        tool = str(req.get("tool_name") or "")
-        self._tool_lbl.config(text=f"工具：{tool}" if tool else "")
-        self._summary_lbl.config(text=str(req.get("summary") or ""))
-        try:
-            self._detail.config(state="normal")
-            self._detail.delete("1.0", "end")
-            self._detail.insert("1.0", self._detail_text(req))
-            self._detail.config(state="disabled")
-        except tk.TclError:
-            pass
+        self._render(req, kind)
         self._error_lbl.config(text="")
         self.set_busy(False)
         self.deiconify()
@@ -190,19 +427,26 @@ class PermissionConfirmPanel(tk.Toplevel):
             pass
 
     def set_busy(self, busy: bool) -> None:
-        """提交决定期间禁用三个按钮，避免重复点击。"""
+        """提交决定期间禁用全部按钮，避免重复点击；提问的提交按钮另按答题完整度刷新。"""
         self._busy = bool(busy)
         state = "disabled" if busy else "normal"
-        for btn in (self._allow_btn, self._deny_btn, self._defer_btn):
+        for btn in self._action_btns:
             try:
                 btn.config(state=state)
             except tk.TclError:
                 pass
+        self._refresh_submit()
 
     def update_position(self, x: int, y: int, height: int) -> None:
-        """按给定左上角与高度移动面板（宽度固定 PANEL_WIDTH）。"""
+        """按给定左上角与高度移动面板（宽度固定 PANEL_WIDTH）；最大化时不跟随。"""
         try:
-            self.geometry(f"{self.WIDTH}x{max(1, int(height))}+{int(x)}+{int(y)}")
+            if self._win_state == "maximized":
+                return
+            if self._win_state == "minimized":
+                h = self._titlebar_height()
+            else:
+                h = max(PANEL_MIN_HEIGHT, int(height))
+            self.geometry(f"{self.WIDTH}x{max(1, h)}+{int(x)}+{int(y)}")
         except tk.TclError:
             pass
 
@@ -225,23 +469,28 @@ class PermissionConfirmPanel(tk.Toplevel):
         except tk.TclError:
             pass
 
-    def _decide(self, decision: str) -> None:
+    def _decide(self, decision: str, answers: dict | None = None,
+                always: bool = False) -> None:
+        """把决定（提问带 answers，总是允许带 always）交给控制器；关闭 / 忙碌时不重复触发。"""
         if self._closed or self._busy:
             return
-        self._on_decision(decision)
+        self._on_decision(decision, answers, bool(always))
 
 
 class ConfirmController:
     """确认面板控制器：维护队列与当前请求、写回决定、跟随桌宠与挂起清理。"""
 
     def __init__(self, root: tk.Misc, pet_getter, pending_getter, respond, *,
-                 clock=time.time, tick_ms: int = TICK_MS):
+                 clock=time.time, tick_ms: int = TICK_MS,
+                 refresh_ms: int = REFRESH_MS):
         self._root = root
         self._pet_getter = pet_getter
         self._pending_getter = pending_getter
         self._respond = respond
         self._clock = clock
         self._tick_ms = tick_ms
+        self._refresh_ms = max(1, int(refresh_ms))
+        self._last_refresh_ts: float | None = None
         self._panel: PermissionConfirmPanel | None = None
         self._current: dict | None = None
         self._pending: list[dict] = []
@@ -288,6 +537,7 @@ class ConfirmController:
         if self._current is not None:
             self._defer_current()
         self._pending = []
+        self._last_refresh_ts = None
         self._destroy_panel()
         self._suspended = True
 
@@ -310,6 +560,10 @@ class ConfirmController:
             if isinstance(r, dict) and isinstance(r.get("id"), str)]
         ids = {r["id"] for r in self._pending}
         self._handled &= ids
+        try:
+            self._last_refresh_ts = float(self._clock())
+        except Exception:
+            self._last_refresh_ts = None
         self._sync()
 
     # ---- 队列同步 ----
@@ -373,7 +627,10 @@ class ConfirmController:
             screen_w = int(self._root.winfo_screenwidth())
             screen_h = int(self._root.winfo_screenheight())
             panel.update_idletasks()
-            panel_h = max(int(panel.winfo_reqheight()), 1)
+            if hasattr(panel, "layout_height"):
+                panel_h = max(int(panel.layout_height()), 1)
+            else:
+                panel_h = max(int(panel.winfo_reqheight()), 1)
             x, y = _panel_position(pet_x, pet_y, pet_w, pet_h,
                                    panel.WIDTH, panel_h, screen_w, screen_h)
             panel.update_position(x, y, panel_h)
@@ -381,17 +638,20 @@ class ConfirmController:
             pass
 
     # ---- 决定 ----
-    def _on_decision(self, decision: str) -> None:
+    def _on_decision(self, decision: str, answers: dict | None = None,
+                     always: bool = False) -> None:
         if self._busy or self._destroyed or self._current is None:
             return
         if decision not in DECISIONS:
             return
         req = self._current
+        always = (bool(always) and decision == "allow"
+                  and req.get("kind", "permission") == "permission")
         self._busy = True
         if self._panel is not None and self._panel.exists():
             self._panel.set_busy(True)
         try:
-            ok = bool(self._respond(req, decision))
+            ok = bool(self._respond(req, decision, answers, always))
             err = ""
         except Exception as exc:
             ok, err = False, f"{type(exc).__name__}: {exc}"
@@ -422,16 +682,17 @@ class ConfirmController:
 
     def _respond_quiet(self, req: dict, decision: str) -> bool:
         try:
-            return bool(self._respond(req, decision))
+            return bool(self._respond(req, decision, None, False))
         except Exception:
             return False
 
     # ---- 定时跟随 ----
-    def _schedule_tick(self) -> None:
+    def _schedule_tick(self, delay_ms: int | None = None) -> None:
         if self._destroyed or self._suspended:
             return
+        delay = self._tick_ms if delay_ms is None else delay_ms
         try:
-            self._tick_id = self._root.after(self._tick_ms, self._tick)
+            self._tick_id = self._root.after(max(1, int(delay)), self._tick)
         except Exception:
             self._tick_id = None
 
@@ -444,6 +705,16 @@ class ConfirmController:
             pass
         self._tick_id = None
 
+    def _refresh_due(self) -> bool:
+        """距上次刷新是否已到 REFRESH_MS（时钟异常时按到期处理）。"""
+        if self._last_refresh_ts is None:
+            return True
+        try:
+            elapsed = float(self._clock()) - self._last_refresh_ts
+        except Exception:
+            return True
+        return elapsed < 0.0 or elapsed >= self._refresh_ms
+
     def _tick(self) -> None:
         self._cancel_tick()
         if self._destroyed or self._suspended:
@@ -451,11 +722,19 @@ class ConfirmController:
         if not self._pet_alive(self._pet()):
             self.suspend("pet_closed")
             return
+        has_panel = self._panel is not None and self._panel.exists()
+        if not has_panel and self._current is None:
+            # 无面板时队列由桥的每秒 poll 刷新，这里只慢速续约，避免高频 listdir
+            self._schedule_tick(IDLE_TICK_MS)
+            return
         try:
-            self.refresh()
+            if not has_panel or self._refresh_due():
+                self.refresh()
+            else:
+                self._position_panel()
         except Exception as exc:
             self._error = f"{type(exc).__name__}: {exc}"
-        self._schedule_tick()
+        self._schedule_tick(TICK_MS)
 
     # ---- 工具 ----
     def _pet(self):
@@ -485,11 +764,18 @@ class ConfirmController:
 
 __all__ = [
     "PANEL_WIDTH",
+    "PANEL_MIN_HEIGHT",
+    "WIN_STATES",
     "PANEL_GAP",
     "PANEL_MARGIN",
     "TICK_MS",
+    "IDLE_TICK_MS",
+    "REFRESH_MS",
     "DECISIONS",
+    "REQUEST_KINDS",
     "TITLE_TEXT",
+    "TITLE_PLAN_TEXT",
+    "TITLE_QUESTION_TEXT",
     "FOOTER_TEXT",
     "PermissionConfirmPanel",
     "ConfirmController",

@@ -11,6 +11,7 @@ import unittest
 from datetime import datetime, timezone
 from unittest import mock
 
+import agent_alert
 import agent_bridge
 import agent_watch
 
@@ -248,6 +249,147 @@ class BridgeDeferTests(_BridgeBase):
         self.cfg["confirm"] = False
         self.assertFalse(b.respond_request(req2, "allow"))
         self.assertIsNone(self._response(req2["id"]))
+
+    def test_respond_request_passes_plan_and_question(self):
+        b = self._bridge()
+        plan = self._put_request(
+            "r_plan0000-1", session="s1", kind="plan",
+            tool_name="ExitPlanMode", plan="# 计划")
+        self.assertTrue(b.respond_request(plan, "allow"))
+        self.assertEqual(self._response(plan["id"])["decision"], "allow")
+        question = self._put_request(
+            "r_question-1", session="s1", kind="question",
+            tool_name="AskUserQuestion",
+            questions=[{"question": "Q?", "header": "", "multi_select": False,
+                        "options": [{"label": "A"}, {"label": "B"}]}])
+        self.assertFalse(b.respond_request(question, "allow"))
+        self.assertTrue(b.respond_request(question, "allow", {"Q?": "A"}))
+        self.assertEqual(self._response(question["id"])["answers"], {"Q?": "A"})
+
+
+class FakePetUI:
+    """记录气泡文案与提醒调用的桌宠表现替身。"""
+
+    def __init__(self, pet):
+        self.pet = pet
+        self.calls: list[tuple[str, bool]] = []
+        self.fail = False
+
+    def sync(self, text, alert=False):
+        if self.fail:
+            raise RuntimeError("pet ui broke")
+        self.calls.append((text, bool(alert)))
+
+
+class BridgePetUITests(_BridgeBase):
+    def _bridge_with_ui(self, fail=False):
+        self.pet_uis: list[FakePetUI] = []
+
+        def factory(pet):
+            ui = FakePetUI(pet)
+            ui.fail = fail
+            self.pet_uis.append(ui)
+            return ui
+
+        def ctrl_factory(**kwargs):
+            ctrl = FakeController()
+            self.controllers.append(ctrl)
+            return ctrl
+
+        return agent_bridge.AgentBridge(
+            self.app, self.data, cfg=lambda: self.cfg,
+            ui_factory=ctrl_factory, pet_ui_factory=factory,
+            home=self.home, clock=lambda: self.now)
+
+    def test_thinking_shows_bubble_without_alert(self):
+        b = self._bridge_with_ui()
+        self._write_transcript("s1.jsonl", 0)
+        self.assertEqual(b.poll(), "working")
+        ui = self.pet_uis[0]
+        self.assertEqual(ui.calls[-1], ("忙碌中…", False))
+
+    def test_waiting_alerts_once_then_throttles(self):
+        b = self._bridge_with_ui()
+        self._events([{"v": 1, "ts": self.now - 1, "event": "PermissionRequest",
+                       "session": "s1"}])
+        self.assertEqual(b.poll(), "waiting")
+        ui = self.pet_uis[0]
+        self.assertEqual(ui.calls[-1], ("等你确认！", True))
+        self.now += 5.0
+        b.poll()
+        self.assertEqual(ui.calls[-1], ("等你确认！", False))
+        self.now += agent_alert.WAIT_REMIND_S
+        b.poll()
+        self.assertEqual(ui.calls[-1], ("等你确认！", True))
+
+    def test_multi_session_bubble_summary(self):
+        b = self._bridge_with_ui()
+        self._write_transcript("s1.jsonl", 0)
+        self._events([{"v": 1, "ts": self.now - 1, "event": "PermissionRequest",
+                       "session": "s2"}])
+        self.assertEqual(b.poll(), "waiting")
+        ui = self.pet_uis[0]
+        self.assertEqual(ui.calls[-1][0],
+                         "2 个活跃会话：1 等待确认 · 1 忙碌")
+        self.assertTrue(ui.calls[-1][1])
+
+    def test_panel_visible_suppresses_alert(self):
+        b = self._bridge_with_ui()
+        self._events([{"v": 1, "ts": self.now - 1, "event": "PermissionRequest",
+                       "session": "s1"}])
+        self.assertEqual(b.poll(), "waiting")
+        ui = self.pet_uis[0]
+        self.assertTrue(ui.calls[-1][1])
+        ctrl = self.controllers[0]
+        ctrl.panel = object()
+        self.now += 1.0
+        self._events([{"v": 1, "ts": self.now - 0.5,
+                       "event": "PermissionRequest", "session": "s2"}])
+        self.assertEqual(b.poll(), "waiting")
+        self.assertFalse(ui.calls[-1][1])
+
+    def test_disabled_hides_bubble_and_resets_alert(self):
+        b = self._bridge_with_ui()
+        self._events([{"v": 1, "ts": self.now - 1, "event": "PermissionRequest",
+                       "session": "s1"}])
+        b.poll()
+        ui = self.pet_uis[0]
+        self.assertTrue(ui.calls[-1][1])
+        self.cfg["enabled"] = False
+        self.assertEqual(b.poll(), "")
+        self.assertEqual(ui.calls[-1], ("", False))
+        self.cfg["enabled"] = True
+        self.assertEqual(b.poll(), "")
+        self.assertEqual(ui.calls[-1], ("", False))
+
+    def test_new_pet_gets_new_ui_and_re_alerts(self):
+        b = self._bridge_with_ui()
+        self._events([{"v": 1, "ts": self.now - 1, "event": "PermissionRequest",
+                       "session": "s1"}])
+        b.poll()
+        self.assertEqual(len(self.pet_uis), 1)
+        self.pet._closed = True
+        b.poll()
+        self.app.pet = FakePet()
+        self.assertEqual(b.poll(), "waiting")
+        self.assertEqual(len(self.pet_uis), 2)
+        self.assertIs(self.pet_uis[1].pet, self.app.pet)
+        self.assertTrue(self.pet_uis[1].calls[-1][1])
+
+    def test_pet_ui_error_recorded_and_poll_returns_state(self):
+        b = self._bridge_with_ui(fail=True)
+        self._write_transcript("s1.jsonl", 0)
+        self.assertEqual(b.poll(), "working")
+        self.assertIn("pet ui broke", b.status()["ui_error"])
+        self.pet_uis[0].fail = False
+        self.assertEqual(b.poll(), "working")
+        self.assertEqual(b.status()["ui_error"], "")
+
+    def test_default_ui_tolerates_fake_pet_without_canvas(self):
+        b = self._bridge()
+        self._write_transcript("s1.jsonl", 0)
+        self.assertEqual(b.poll(), "working")
+        self.assertEqual(b.status()["ui_error"], "")
 
 
 class BridgeErrorTests(_BridgeBase):

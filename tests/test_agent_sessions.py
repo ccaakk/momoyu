@@ -371,5 +371,34 @@ class PruneAndCapTests(unittest.TestCase):
         self.assertEqual(store.state(NOW), "")
 
 
+class BubbleTextTests(unittest.TestCase):
+    def test_single_session_labels(self):
+        counts = {"waiting": 0, "working": 0, "thinking": 1, "done": 0}
+        self.assertEqual(ags.bubble_text("thinking", counts), "思考中…")
+        self.assertEqual(ags.bubble_text("working", {"working": 1}), "忙碌中…")
+        self.assertEqual(ags.bubble_text("waiting", {"waiting": 1}), "等你确认！")
+        self.assertEqual(ags.bubble_text("done", {"done": 1}), "刚完成")
+
+    def test_empty_or_unknown_state_hides_bubble(self):
+        for state in ("", None, "bogus", 1, ["thinking"]):
+            self.assertEqual(ags.bubble_text(state), "", state)
+
+    def test_multi_session_uses_summary(self):
+        counts = {"waiting": 1, "working": 0, "thinking": 1, "done": 0}
+        self.assertEqual(
+            ags.bubble_text("waiting", counts),
+            "2 个活跃会话：1 等待确认 · 1 思考")
+        counts = {"waiting": 0, "working": 2, "thinking": 1, "done": 0}
+        self.assertEqual(
+            ags.bubble_text("working", counts),
+            "3 个活跃会话：2 忙碌 · 1 思考")
+
+    def test_missing_or_invalid_counts_fall_back_to_single(self):
+        for counts in (None, {}, "x", [], {"thinking": "bad"},
+                       {"thinking": True}, {"thinking": 0}):
+            self.assertEqual(ags.bubble_text("thinking", counts),
+                             "思考中…", counts)
+
+
 if __name__ == "__main__":
     unittest.main()
