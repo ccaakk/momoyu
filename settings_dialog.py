@@ -77,7 +77,10 @@ def collect_fields(dlg) -> dict:
             "base_url": dlg.fitting_base_var.get(),
             "token": dlg.fitting_token_var.get(),
         },
-        "agent_watch": {"enabled": bool(dlg.agent_enabled_var.get())},
+        "agent_watch": {
+            "enabled": bool(dlg.agent_enabled_var.get()),
+            "confirm": bool(dlg.agent_confirm_var.get()),
+        },
     }
 
 

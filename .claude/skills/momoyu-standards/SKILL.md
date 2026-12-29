@@ -56,7 +56,8 @@ work_timer.py / *_dialog.py / *_view.py   （UI / 编排）
 `markdown_lite.py`、`chat_theme.py`、`code_highlight.py`、`pet_ai.py`、`app_update.py`、
 `fitting_room_client.py`、`fitting_room_meta.py`、`atlas_model.py`、`skin_switch.py`、
 `pet_open.py`、`pet_physics.py`、`pet_motion.py`、`pet_state.py`、`agent_state.py`、
-`agent_watch.py`、`settings_save.py`、`config_io.py`、`crash_log.py`、`single_instance.py`。
+`agent_sessions.py`、`agent_permission.py`、`agent_hooks.py`、`agent_watch.py`、
+`settings_save.py`、`config_io.py`、`crash_log.py`、`single_instance.py`。
 
 - 新功能只要包含「能算出来、不依赖窗口」的部分，就先把这部分放进纯逻辑模块，再在 UI 层调用它。
 - 模块 docstring 要写明「不依赖 tkinter / Pillow，可离线单测」之类的边界声明。

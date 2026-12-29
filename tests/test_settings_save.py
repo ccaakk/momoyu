@@ -55,7 +55,7 @@ def _fields(**overrides) -> dict:
             "pool_cooldown_min": "30",
         },
         "fitting_room": {"base_url": "", "token": ""},
-        "agent_watch": {"enabled": False},
+        "agent_watch": {"enabled": False, "confirm": False},
     }
     for key, value in overrides.items():
         if isinstance(value, dict) and isinstance(fields.get(key), dict):
@@ -104,28 +104,41 @@ class BuildNewConfigTests(unittest.TestCase):
         self.assertEqual(cfg["mind"]["thought_interval_s"], 60)
         self.assertEqual(cfg["mind"]["quiet_start"], "23:00")
         self.assertEqual(cfg["fitting_room"], {"base_url": "", "token": ""})
-        self.assertEqual(cfg["agent_watch"], {"enabled": False})
+        self.assertEqual(cfg["agent_watch"],
+                         {"enabled": False, "confirm": False})
 
     def test_hourly_mode_and_single_weekend_mapping(self):
         fields = _fields(pay_mode="hourly", hourly_salary="88.5",
                          weekend_mode="single", rest_day="sat",
-                         agent_watch={"enabled": True})
+                         agent_watch={"enabled": True, "confirm": True})
         cfg, err = settings_save.build_new_config(fields, {})
         self.assertEqual(err, "")
         self.assertEqual(cfg["pay_mode"], "hourly")
         self.assertEqual(cfg["hourly_salary"], 88.5)
         self.assertEqual(cfg["weekend_mode"], "single")
         self.assertEqual(cfg["rest_day"], "sat")
-        self.assertEqual(cfg["agent_watch"], {"enabled": True})
+        self.assertEqual(cfg["agent_watch"],
+                         {"enabled": True, "confirm": True})
+
+    def test_agent_confirm_normalization(self):
+        cfg, _err = settings_save.build_new_config(
+            _fields(agent_watch={"enabled": True, "confirm": "yes"}), {})
+        self.assertEqual(cfg["agent_watch"],
+                         {"enabled": True, "confirm": False})
+        cfg, _err = settings_save.build_new_config(
+            _fields(agent_watch={"enabled": False, "confirm": True}), {})
+        self.assertEqual(cfg["agent_watch"],
+                         {"enabled": False, "confirm": True})
 
     def test_unknown_option_values_normalize(self):
         fields = _fields(pay_mode="???", weekend_mode="weird", rest_day="x",
-                         agent_watch={"enabled": "yes"})
+                         agent_watch={"enabled": "yes", "confirm": "true"})
         cfg, _err = settings_save.build_new_config(fields, {})
         self.assertEqual(cfg["pay_mode"], "monthly")
         self.assertEqual(cfg["weekend_mode"], "double")
         self.assertEqual(cfg["rest_day"], "sun")
-        self.assertEqual(cfg["agent_watch"], {"enabled": False})
+        self.assertEqual(cfg["agent_watch"],
+                         {"enabled": False, "confirm": False})
 
     def test_active_salary_invalid_or_nonpositive(self):
         cfg, err = settings_save.build_new_config(
@@ -288,7 +301,8 @@ class BuildNewConfigTests(unittest.TestCase):
         self.assertEqual(err, "")
         self.assertEqual(cfg["ai"]["enabled"], False)
         self.assertEqual(cfg["fitting_room"]["token"], "")
-        self.assertEqual(cfg["agent_watch"], {"enabled": False})
+        self.assertEqual(cfg["agent_watch"],
+                         {"enabled": False, "confirm": False})
         cfg, err = settings_save.build_new_config(None, {})
         self.assertIsNone(cfg)
         self.assertIn("薪资", err)

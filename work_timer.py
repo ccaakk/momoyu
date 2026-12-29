@@ -24,7 +24,7 @@ from tkinter import messagebox
 
 petdex = None             # 桌宠库依赖 Pillow，延迟到首次打开桌宠库时再导入
 
-import agent_watch        # AI Agent 状态观察 / 钩子安装（纯逻辑 + 本地文件 IO）
+import agent_bridge       # AI Agent 状态观察 / 确认面板桥接（纯逻辑 + 本地文件 IO）
 import chat_theme         # 聊天界面双主题调色板（纯数据）
 import chat_view          # 聊天气泡视图（可选功能，纯 Tk）
 import config_io          # 配置读写：损坏备份 / 原子写（纯标准库）
@@ -114,7 +114,7 @@ DEFAULT_CONFIG = {
     # 桌宠心智：心情/好感/内心独白；大部分行为零 token
     "mind": dict(pet_mind.DEFAULT_MIND_CONFIG),
     # AI Agent 状态联动（默认关；开启后才读取本机 Claude Code 会话文件）
-    "agent_watch": dict(agent_watch.DEFAULT_CONFIG),
+    "agent_watch": dict(agent_bridge.DEFAULT_CONFIG),
 }
 
 # 健康提醒文案：每次随机挑一条
@@ -176,7 +176,7 @@ def load_config():
     cfg["fitting_room"] = fitting_room_client.clean_fitting_config(
         cfg.get("fitting_room"))
     cfg["mind"] = pet_mind.clean_mind_config(cfg.get("mind"))
-    cfg["agent_watch"] = agent_watch.clean_config(cfg.get("agent_watch"))
+    cfg["agent_watch"] = agent_bridge.clean_config(cfg.get("agent_watch"))
     cfg["chat_theme"] = chat_theme.normalize_theme_name(cfg.get("chat_theme"))
     cfg["dock_edge"] = validate_dock_edge(cfg.get("dock_edge"))
     cfg["pet_scale"] = pet_zoom.normalize_percent(cfg.get("pet_scale"))
@@ -538,8 +538,8 @@ class FloatingWindow:
         self._pet_opener = None         # 打开桌宠会话（懒创建，见 toggle_pet）
         self._agent_state = ""          # 最近一次轮询到的 AI Agent 状态（""=未检测）
         self._settings_tab = "work"     # 设置窗口上次所在页签
-        self._agent_watch = agent_watch.AgentWatcher(
-            os.path.dirname(CONFIG_PATH), cfg=lambda: self.cfg.get("agent_watch"))
+        self._agent_watch = agent_bridge.AgentBridge(
+            self, os.path.dirname(CONFIG_PATH), cfg=lambda: self.cfg.get("agent_watch"))
 
         # 健康提醒（运行时状态，不写入配置）
         self._reminder_dialog = None     # 当前提醒弹窗，保证同时只有一个

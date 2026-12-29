@@ -19,7 +19,7 @@ MAX_FUNC_LINES = 80
 
 # 已超过 800 行的冻结文件及其基线行数：只允许修 bug，不得继续增长。
 FROZEN_BASELINES = {
-    "work_timer.py": 6468,
+    "work_timer.py": 5337,
     "pet_ai.py": 2228,
     "pet_mind.py": 1101,
     "pet_skin.py": 1047,
@@ -47,6 +47,9 @@ PURE_LOGIC_MODULES = {
     "pet_motion.py",
     "pet_state.py",
     "agent_state.py",
+    "agent_sessions.py",
+    "agent_permission.py",
+    "agent_hooks.py",
     "agent_watch.py",
     "settings_save.py",
     "config_io.py",

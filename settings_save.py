@@ -14,7 +14,7 @@
 - 子对象：ai{enabled, provider, base_url, model, api_key, timeout_s, chat_reply_length}、
   mind{enabled, ai_heartbeat_enabled, heartbeat_per_day, heartbeat_idle_min, thought_interval_s,
   quiet_start, quiet_end, auto_pool_supplement, pool_cooldown_min}、
-  fitting_room{base_url, token}、agent_watch{enabled}。
+  fitting_room{base_url, token}、agent_watch{enabled, confirm}。
 """
 
 from __future__ import annotations

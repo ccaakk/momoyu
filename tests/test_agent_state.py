@@ -138,6 +138,76 @@ class ParseHookLineTests(unittest.TestCase):
             self.assertIsNone(agent_state.parse_hook_line(bad))
 
 
+class ParseHookEventTests(unittest.TestCase):
+    def _parse(self, **obj):
+        return agent_state.parse_hook_event(_line(obj))
+
+    def test_basic_events_with_session(self):
+        for event, effect in (("UserPromptSubmit", "thinking"),
+                              ("Notification", "waiting"),
+                              ("Stop", "done"),
+                              ("SessionEnd", "clear"),
+                              ("PermissionRequest", "waiting")):
+            ev = self._parse(ts=1000.0, event=event, session="sess-1")
+            self.assertIsNotNone(ev, event)
+            self.assertEqual(ev.effect, effect)
+            self.assertEqual(ev.ts, 1000.0)
+            self.assertEqual(ev.session, "sess-1")
+            self.assertEqual(ev.event, event)
+            self.assertEqual(ev.decision, "")
+            self.assertEqual(ev.notification_type, "")
+
+    def test_missing_session_and_type_legacy(self):
+        ev = self._parse(ts=5, event="Notification")
+        self.assertEqual(ev.effect, "waiting")
+        self.assertEqual(ev.session, "")
+        self.assertEqual(ev.notification_type, "")
+        ev = self._parse(ts=5, event="Notification", type="")
+        self.assertEqual(ev.effect, "waiting")
+        self.assertEqual(ev.notification_type, "")
+
+    def test_notification_type_whitelist(self):
+        for ntype in ("permission_prompt", "idle_prompt",
+                      "agent_needs_input", "elicitation_dialog"):
+            ev = self._parse(ts=5, event="Notification", type=ntype)
+            self.assertIsNotNone(ev, ntype)
+            self.assertEqual(ev.effect, "waiting")
+            self.assertEqual(ev.notification_type, ntype)
+        for ntype in ("auth_success", "agent_completed", "other", 123):
+            self.assertIsNone(self._parse(ts=5, event="Notification", type=ntype),
+                              ntype)
+
+    def test_permission_resolved(self):
+        ev = self._parse(ts=7, event="PermissionResolved", decision="allow",
+                         session="s")
+        self.assertEqual(ev.effect, "working")
+        self.assertEqual(ev.decision, "allow")
+        ev = self._parse(ts=7, event="PermissionResolved", decision="deny")
+        self.assertEqual(ev.effect, "thinking")
+        self.assertEqual(ev.decision, "deny")
+        for bad in ("defer", "", None, "ALLOW", 1):
+            self.assertIsNone(self._parse(ts=7, event="PermissionResolved",
+                                          decision=bad), bad)
+
+    def test_session_cleaning(self):
+        ev = self._parse(ts=5, event="Stop", session=" a\x00b\nc ")
+        self.assertEqual(ev.session, "abc")
+        ev = self._parse(ts=5, event="Stop", session="x" * 200)
+        self.assertEqual(len(ev.session), 128)
+        ev = self._parse(ts=5, event="Stop", session=123)
+        self.assertEqual(ev.session, "")
+
+    def test_bad_lines(self):
+        for bad in ("", "oops", "[]", None, 3,
+                    _line({"ts": "5", "event": "Stop"}),
+                    _line({"ts": True, "event": "Stop"}),
+                    _line({"ts": float("nan"), "event": "Stop"}),
+                    _line({"ts": 5, "event": "PreToolUse"}),
+                    _line({"ts": 5, "event": 123}),
+                    _line({"ts": 5})):
+            self.assertIsNone(agent_state.parse_hook_event(bad), bad)
+
+
 class MergeStateTests(unittest.TestCase):
     NOW = 10_000.0
 

@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import math
 from datetime import datetime, timezone
+from typing import NamedTuple
 
 # Agent 状态取值（空串表示无活跃会话）
 AGENT_STATES = ("thinking", "working", "waiting", "done")
@@ -28,13 +29,53 @@ STATE_TTL_S = {
     "done": DONE_TTL_S,
 }
 
-# Claude Code 钩子事件 → Agent 状态（只订阅这 3 个低频事件）
+# Claude Code 钩子事件 → Agent 状态（旧版 3 个低频事件，保留兼容）
 HOOK_EVENT_STATES = {
     "UserPromptSubmit": "thinking",
     "Notification": "waiting",
     "Stop": "done",
 }
 HOOK_EVENTS = tuple(HOOK_EVENT_STATES)
+
+# 新版安装的 5 个钩子事件（含会话结束与权限确认）
+INSTALLED_HOOK_EVENTS = (
+    "UserPromptSubmit",
+    "Notification",
+    "Stop",
+    "SessionEnd",
+    "PermissionRequest",
+)
+# 写入 settings.json 的钩子命令超时（秒）：权限确认要等用户点击
+HOOK_EVENT_TIMEOUTS = {
+    "UserPromptSubmit": 5,
+    "Notification": 5,
+    "Stop": 5,
+    "SessionEnd": 5,
+    "PermissionRequest": 600,
+}
+
+# 新版钩子事件 → 状态效果（"clear" 表示清除该会话）
+HOOK_EVENT_EFFECTS = {
+    "UserPromptSubmit": "thinking",
+    "Notification": "waiting",
+    "Stop": "done",
+    "SessionEnd": "clear",
+    "PermissionRequest": "waiting",
+}
+PERMISSION_RESOLVED_EFFECTS = {"allow": "working", "deny": "thinking"}
+
+# Notification 钩子里真正需要用户处理的通知类型（空 / 缺失按旧格式仍算等待）
+WAITING_NOTIFICATION_TYPES = frozenset({
+    "permission_prompt",
+    "idle_prompt",
+    "agent_needs_input",
+    "elicitation_dialog",
+})
+
+# 多会话状态的持续规则：思考 / 忙碌 30 分钟无活动失效；等待最长 24 小时清理
+SESSION_IDLE_S = 1800
+SESSION_PRUNE_S = 86400
+MAX_TRACKED_SESSIONS = 64
 
 # 钩子命令里用来识别 / 卸载 momoyu 写入条目的脚本文件名
 HOOK_MARKER = "momoyu-agent-hook.mjs"
@@ -44,6 +85,17 @@ FUTURE_TOLERANCE_S = 5.0
 
 # 会话行里 assistant 结束一轮的 stop_reason 取值
 TURN_END_REASONS = ("end_turn", "stop_sequence")
+
+
+class HookEvent(NamedTuple):
+    """一条钩子事件解析结果：状态效果、时间戳、会话与原始事件名。"""
+
+    effect: str
+    ts: float
+    session: str = ""
+    event: str = ""
+    decision: str = ""
+    notification_type: str = ""
 
 
 def normalize_state(value: object) -> str:
@@ -135,6 +187,64 @@ def parse_hook_line(line: str) -> tuple[str, float] | None:
     return (state, ts)
 
 
+def notification_is_waiting(value: object) -> bool:
+    """Notification 的 notification_type 是否代表需要用户处理（空 / 缺失按旧格式算等待）。"""
+    if value is None:
+        return True
+    if not isinstance(value, str):
+        return False
+    text = value.strip()
+    return not text or text in WAITING_NOTIFICATION_TYPES
+
+
+def _clean_session(value: object) -> str:
+    """清洗会话标识：去掉控制字符、压缩空白并限制长度；非法返回空串。"""
+    if not isinstance(value, str):
+        return ""
+    text = "".join(ch for ch in value if ch >= " " and ch != "\x7f").strip()
+    return text[:128]
+
+
+def parse_hook_event(line: object) -> HookEvent | None:
+    """解析新版钩子事件 JSONL 的一行 → HookEvent；兼容无 session / type 的旧行。"""
+    if not isinstance(line, str):
+        return None
+    try:
+        obj = json.loads(line)
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(obj, dict):
+        return None
+    ts = obj.get("ts")
+    if isinstance(ts, bool) or not isinstance(ts, (int, float)):
+        return None
+    ts = float(ts)
+    if not math.isfinite(ts):
+        return None
+    event = obj.get("event")
+    if not isinstance(event, str):
+        return None
+    session = _clean_session(obj.get("session"))
+    if event == "PermissionResolved":
+        decision = obj.get("decision")
+        effect = (PERMISSION_RESOLVED_EFFECTS.get(decision)
+                  if isinstance(decision, str) else None)
+        if effect is None:
+            return None
+        return HookEvent(effect, ts, session, event, decision)
+    effect = HOOK_EVENT_EFFECTS.get(event)
+    if effect is None:
+        return None
+    ntype = ""
+    if event == "Notification":
+        raw_type = obj.get("type")
+        if not notification_is_waiting(raw_type):
+            return None
+        if isinstance(raw_type, str):
+            ntype = raw_type.strip()
+    return HookEvent(effect, ts, session, event, "", ntype)
+
+
 def _fresh(state: str, ts: float, now: float) -> bool:
     """候选事件是否仍在 TTL 内且时间戳不离谱。"""
     ttl = STATE_TTL_S.get(state)
@@ -177,12 +287,23 @@ __all__ = [
     "STATE_TTL_S",
     "HOOK_EVENT_STATES",
     "HOOK_EVENTS",
+    "INSTALLED_HOOK_EVENTS",
+    "HOOK_EVENT_TIMEOUTS",
+    "HOOK_EVENT_EFFECTS",
+    "PERMISSION_RESOLVED_EFFECTS",
+    "WAITING_NOTIFICATION_TYPES",
+    "SESSION_IDLE_S",
+    "SESSION_PRUNE_S",
+    "MAX_TRACKED_SESSIONS",
     "HOOK_MARKER",
     "FUTURE_TOLERANCE_S",
     "TURN_END_REASONS",
+    "HookEvent",
     "normalize_state",
     "parse_iso_ts",
     "parse_transcript_line",
     "parse_hook_line",
+    "notification_is_waiting",
+    "parse_hook_event",
     "merge_state",
 ]

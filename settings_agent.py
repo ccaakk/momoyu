@@ -32,14 +32,21 @@ STATE_COLORS = {
 SOURCE_LABELS = {
     "transcript": "会话记录文件",
     "hook": "Claude Code 钩子事件",
+    "resolved": "权限确认结果",
+    "permission_request": "权限确认请求",
+    "session_end": "会话结束",
     "": "—",
 }
 EMPTY_STATUS = {
-    "enabled": False, "state": "", "source": "", "age_s": None,
-    "file": "", "error": "",
+    "enabled": False, "confirm": False, "state": "", "source": "",
+    "age_s": None, "file": "", "error": "", "ui_attached": False,
+    "counts": {"waiting": 0, "working": 0, "thinking": 0, "done": 0},
+    "active_count": 0, "summary": "", "sessions": [], "pending": 0,
 }
 # 实时状态刷新间隔（毫秒）
 REFRESH_MS = 1000
+# 会话列表最多展示条数
+SESSION_LIST_MAX = 5
 
 
 def _watch(dlg):
@@ -68,8 +75,30 @@ def _short_path(path: str) -> str:
     return "/".join(parts[-2:]) if len(parts) > 2 else path
 
 
+def _render_sessions(dlg, st: dict) -> None:
+    """把多会话摘要与会话列表（最多 5 条）渲染到「实时状态」卡片。"""
+    summary = str(st.get("summary") or "")
+    active = int(st.get("active_count") or 0)
+    dlg.agent_sessions_lbl.config(
+        text=summary if summary else "没有活跃会话",
+        fg=theme.FG if active else theme.MUTED)
+    rows = st.get("sessions") or []
+    lines = []
+    for row in rows[:SESSION_LIST_MAX]:
+        if not isinstance(row, dict):
+            continue
+        label = str(row.get("label") or row.get("id") or "会话")
+        state = str(row.get("state_label")
+                    or STATE_LABELS.get(str(row.get("state") or ""), ""))
+        age = _age_text(row.get("activity_age_s", row.get("age_s")))
+        lines.append(f"{label} — {state}（{age}）")
+    if len(rows) > SESSION_LIST_MAX:
+        lines.append(f"… 另有 {len(rows) - SESSION_LIST_MAX} 个会话")
+    dlg.agent_session_list_lbl.config(text="\n".join(lines) if lines else "—")
+
+
 def _render_state(dlg, st: dict) -> None:
-    """把观察器状态渲染到「实时状态」卡片的四个标签。"""
+    """把观察器状态渲染到「实时状态」卡片的各个标签。"""
     enabled = bool(st.get("enabled"))
     if not enabled:
         dlg.agent_state_lbl.config(
@@ -77,6 +106,8 @@ def _render_state(dlg, st: dict) -> None:
         dlg.agent_source_lbl.config(text="—")
         dlg.agent_age_lbl.config(text="—", fg=theme.FG)
         dlg.agent_file_lbl.config(text="—")
+        dlg.agent_sessions_lbl.config(text="—", fg=theme.MUTED)
+        dlg.agent_session_list_lbl.config(text="—")
         return
     state = str(st.get("state") or "")
     dlg.agent_state_lbl.config(text=STATE_LABELS.get(state, state),
@@ -90,6 +121,7 @@ def _render_state(dlg, st: dict) -> None:
         dlg.agent_age_lbl.config(text=_age_text(st.get("age_s")), fg=theme.FG)
     path = str(st.get("file") or "")
     dlg.agent_file_lbl.config(text=_short_path(path) if path else "—")
+    _render_sessions(dlg, st)
 
 
 def _render_hooks(dlg) -> None:
@@ -102,15 +134,25 @@ def _render_hooks(dlg) -> None:
     settings = agent_watch.claude_settings_path()
     dlg.agent_settings_lbl.config(text=settings)
     installed = agent_watch.hooks_installed(settings)
-    dlg.agent_hook_lbl.config(
-        text="已安装：UserPromptSubmit / Notification / Stop 三个事件" if installed
-        else "未安装（可选）：只靠会话文件也能检测思考 / 忙碌 / 完成，装钩子后可即时感知「等你确认」",
-        fg=theme.GREEN if installed else theme.MUTED)
+    legacy = (not installed) and agent_watch.legacy_hooks_present(settings)
+    if installed:
+        text = ("已安装：UserPromptSubmit / Notification / Stop / "
+                "SessionEnd / PermissionRequest 五个事件")
+        fg = theme.GREEN
+    elif legacy:
+        text = ("检测到旧版 3 事件钩子（未完整安装）：点「安装 Claude Code 钩子」"
+                "升级到 5 个事件，不会重复添加，.bak 备份不会被覆盖")
+        fg = theme.ORANGE
+    else:
+        text = ("未安装（可选）：只靠会话文件也能检测思考 / 忙碌 / 完成，"
+                "装钩子后可即时感知「等你确认」，并支持在桌宠旁确认权限")
+        fg = theme.MUTED
+    dlg.agent_hook_lbl.config(text=text, fg=fg)
     try:
         dlg.agent_install_btn.config(
             state="normal" if (node and not installed) else "disabled")
         dlg.agent_uninstall_btn.config(
-            state="normal" if installed else "disabled")
+            state="normal" if (installed or legacy) else "disabled")
     except tk.TclError:
         pass
 
@@ -153,7 +195,7 @@ def _data_dir(dlg) -> str:
 
 
 def install_claude_hooks(dlg) -> None:
-    """按钮回调：安装 Claude Code 钩子（首次改 settings.json 前备份；只加 3 个事件）。"""
+    """按钮回调：安装 Claude Code 钩子（首次改 settings.json 前备份；5 个事件）。"""
     settings = agent_watch.claude_settings_path()
     ok, msg = agent_watch.install_hooks(settings, _data_dir(dlg))
     if not ok:
@@ -174,8 +216,9 @@ def _build_hook_card(dlg, parent) -> None:
     """「Claude Code 钩子（可选）」卡片：Node 检测、settings.json 路径、状态与安装 / 卸载按钮。"""
     body = theme.card(
         parent, "Claude Code 钩子（可选）",
-        "钩子让桌宠在「需要你确认权限 / 等待输入」时立刻叫你（Notification），并在提交提示词 / "
-        "回答结束时即时更新状态；只订阅 3 个低频事件，命令只把事件名追加到本地文件，不联网、不读正文。")
+        "钩子让桌宠即时感知提交提示词 / 需要确认 / 回答结束 / 会话结束，并在打开「桌宠旁确认」"
+        "时等待你点击允许或拒绝（最长约 9 分钟，超时 / 关桌宠 / 关开关自动交回 Claude Code "
+        "原生确认框）；只写本地文件，不联网、不读消息正文。")
     host = theme.field_row(body, "Node.js", 9)
     dlg.agent_node_lbl = tk.Label(
         host, text="检测中…", bg=theme.PANEL, fg=theme.MUTED,
@@ -203,9 +246,9 @@ def _build_hook_card(dlg, parent) -> None:
     theme.hint(
         body,
         "安装时会修改 ~/.claude/settings.json：首次修改前备份为 settings.json.momoyu.bak；"
-        "只追加 UserPromptSubmit / Notification / Stop 三个事件，其它设置与钩子原样保留；"
-        "「卸载钩子」只删除 momoyu 写入的条目。新开的 Claude Code 会话自动生效，"
-        "已在运行的会话重启后生效。")
+        "只追加 UserPromptSubmit / Notification / Stop / SessionEnd / PermissionRequest "
+        "五个事件，其它设置与钩子原样保留；「卸载钩子」只删除 momoyu 写入的条目。"
+        "新开的 Claude Code 会话自动生效，已在运行的会话重启后生效。")
 
 
 def build_agent_page(dlg, parent) -> None:
@@ -214,11 +257,22 @@ def build_agent_page(dlg, parent) -> None:
     body = theme.card(
         parent, "联动开关",
         "默认关闭。开启后桌宠会随 Claude Code 的状态改变动作与台词；只读本机 "
-        "~/.claude/projects 下的会话文件与本地钩子事件，不读消息正文、不联网、不消耗 Token。")
+        "~/.claude/projects 下的会话文件与本地钩子事件，不读消息正文、不联网、不消耗 Token。"
+        "多会话时按「等待确认 > 忙碌 > 思考 > 刚完成」汇总，状态持续跟随 Claude Code。")
     dlg.agent_enabled_var = tk.BooleanVar(value=bool(agent_cfg["enabled"]))
     ttk.Checkbutton(body, text="启用 AI Agent 状态联动（首版仅支持 Claude Code）",
                     variable=dlg.agent_enabled_var,
                     style="wt.TCheckbutton").pack(anchor="w")
+    dlg.agent_confirm_var = tk.BooleanVar(value=bool(agent_cfg["confirm"]))
+    ttk.Checkbutton(body, text="在桌宠旁弹出权限确认框（默认关闭）",
+                    variable=dlg.agent_confirm_var,
+                    style="wt.TCheckbutton").pack(anchor="w", pady=(4, 0))
+    theme.hint(
+        body,
+        "开启确认框后：Claude Code 发出权限请求时，桌宠旁会弹出「允许（本次）/ 拒绝 / "
+        "交给 CC 原生确认框」；只有你亲手点「允许」才会放行，超时、关闭桌宠或关闭开关都会"
+        "交回 Claude Code 原生确认框；AskUserQuestion / ExitPlanMode 始终走原生界面。"
+        "需要安装新版钩子。")
 
     body = theme.card(parent, "实时状态", "修改上方开关后点「保存」立即生效，无需重启。")
     host = theme.field_row(body, "当前状态", 9)
@@ -237,6 +291,16 @@ def build_agent_page(dlg, parent) -> None:
     dlg.agent_file_lbl = tk.Label(host, text="—", bg=theme.PANEL, fg=theme.MUTED,
                                   font=theme.FONT_SMALL, anchor="w")
     dlg.agent_file_lbl.pack(side="left")
+    host = theme.field_row(body, "多会话", 9)
+    dlg.agent_sessions_lbl = tk.Label(
+        host, text="—", bg=theme.PANEL, fg=theme.MUTED,
+        font=theme.FONT_SMALL, anchor="w", justify="left", wraplength=330)
+    dlg.agent_sessions_lbl.pack(side="left")
+    host = theme.field_row(body, "会话列表", 9)
+    dlg.agent_session_list_lbl = tk.Label(
+        host, text="—", bg=theme.PANEL, fg=theme.FG, font=theme.FONT_SMALL,
+        anchor="w", justify="left", wraplength=330)
+    dlg.agent_session_list_lbl.pack(side="left")
     _build_hook_card(dlg, parent)
     start_status_refresh(dlg)
 
