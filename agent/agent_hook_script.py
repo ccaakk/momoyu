@@ -323,10 +323,13 @@ function writePretoolDeny(reason) {
   }));
 }
 
-function writePermissionAllow(updatedPermissions) {
+function writePermissionAllow(updatedPermissions, updatedInput) {
   const decision = { behavior: "allow" };
   if (Array.isArray(updatedPermissions) && updatedPermissions.length > 0) {
     decision.updatedPermissions = updatedPermissions;
+  }
+  if (updatedInput && typeof updatedInput === "object" && !Array.isArray(updatedInput)) {
+    decision.updatedInput = updatedInput;
   }
   writeStdout(JSON.stringify({
     hookSpecificOutput: {
@@ -637,8 +640,11 @@ function writePermissionDecision(input, toolName, request, result) {
   if (decision !== "allow" && decision !== "deny") return;
   if (toolName === "ExitPlanMode") {
     if (decision === "allow") {
-      // 不要回传 updatedInput：ExitPlanMode 复核仍为 ask，会被重开原生框
-      writePermissionAllow(planExitPermissions(input));
+      // 必须原样回传 updatedInput：ExitPlanMode 是 requiresUserInteraction 工具，
+      // 不带 updatedInput 的 allow 会被 Claude Code 直接丢弃（原生框仍要手按回车）
+      const ti = input.tool_input && typeof input.tool_input === "object"
+        && !Array.isArray(input.tool_input) ? input.tool_input : null;
+      writePermissionAllow(planExitPermissions(input), ti);
     } else {
       writePermissionDeny(DENY_PLAN_MSG);
     }

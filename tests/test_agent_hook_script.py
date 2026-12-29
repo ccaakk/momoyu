@@ -503,8 +503,11 @@ class HookScriptTests(unittest.TestCase):
         self.assertEqual(decision["updatedPermissions"],
                          [{"type": "setMode", "mode": "auto",
                            "destination": "session"}])
-        # 不带 updatedInput（否则 ExitPlanMode 复核仍为 ask 会重开原生框）
-        self.assertEqual(set(decision), {"behavior", "updatedPermissions"})
+        # 必须原样回传 updatedInput：ExitPlanMode requiresUserInteraction，
+        # 不带 updatedInput 的 allow 会被 Claude Code 丢弃，原生框仍要手按回车
+        self.assertEqual(decision["updatedInput"], plan_input)
+        self.assertEqual(set(decision),
+                         {"behavior", "updatedInput", "updatedPermissions"})
         resolved = [l for l in self._events_lines()
                     if l["event"] == "PermissionResolved"]
         self.assertEqual(resolved[-1]["decision"], "allow")
@@ -513,15 +516,17 @@ class HookScriptTests(unittest.TestCase):
 
     def test_permission_plan_allow_outside_plan_mode_is_plain_allow(self):
         self._write_heartbeat()
+        plan_input = self._plan_input()
         proc = self._start("PermissionRequest", self._perm_payload(
-            tool_name="ExitPlanMode", tool_input=self._plan_input(),
+            tool_name="ExitPlanMode", tool_input=plan_input,
             permission_mode="default"))
         req = self._wait_requests()[0]
         self.assertTrue(self.inbox.respond(req, "allow"))
         code, out, err = self._finish(proc)
         self.assertEqual(code, 0, err)
         decision = json.loads(out)["hookSpecificOutput"]["decision"]
-        self.assertEqual(decision, {"behavior": "allow"})
+        self.assertEqual(decision, {"behavior": "allow",
+                                    "updatedInput": plan_input})
 
     def test_permission_plan_invalid_structure_falls_back_to_native(self):
         self._write_heartbeat()
