@@ -3,6 +3,7 @@
 
 从桌宠右键菜单 / 设置页打开：
     「刷新」拉取当前账号在试衣间生成的桌宠皮肤列表（只发一次 GET /api/pet/skins）
+    刷新后在后台按 previewUrl 取列表缩略图（失败不影响列表）
     「下载并换装」下载 bundle.zip -> 校验 -> 原子安装 -> 切换桌宠
     「使用」「删除」本地已安装的试衣间皮肤（只删 source.provider=fitting-room）
 不做后台定时轮询：打开窗口只读本地已安装列表，点刷新、点下载时才联网。
@@ -10,6 +11,7 @@
 
 from __future__ import annotations
 
+import io
 import queue
 import threading
 import tkinter as tk
@@ -19,6 +21,7 @@ from tkinter import messagebox
 
 import fitting_room_client
 import fitting_room_meta  # 皮肤安装元数据（纯标准库）
+import fitting_room_preview  # 列表缩略图下载（纯标准库）
 
 CARD = "#191e26"
 BG = "#20242c"
@@ -27,6 +30,22 @@ ACCENT = "#4fc3f7"
 GREEN = "#6ee7a0"
 GRAY = "#8b93a1"
 P_ERROR = "#ff8a80"
+PREVIEW_W = 54   # 列表缩略图宽（480×640 待机帧按 3:4 缩放）
+PREVIEW_H = 72   # 列表缩略图高
+
+
+def _preview_photo(data, master):
+    """PNG 字节 -> 列表缩略图 PhotoImage；Pillow 缺失或图片损坏返回 None。"""
+    if not data:
+        return None
+    try:
+        from PIL import Image, ImageTk
+        with Image.open(io.BytesIO(data)) as img:
+            img = img.convert("RGBA")
+            img.thumbnail((PREVIEW_W, PREVIEW_H), Image.LANCZOS)
+            return ImageTk.PhotoImage(img, master=master)
+    except Exception:
+        return None
 
 STATUS_LABELS = {
     "running": "生成中…",
@@ -77,6 +96,8 @@ class FittingRoomDialog(tk.Toplevel):
         self._local = []       # 本地已安装的试衣间皮肤
         self._row_buttons = {}  # skin id -> 下载/更新按钮
         self._row_labels = {}   # skin id -> 按钮默认文案
+        self._preview_photos = {}  # skin id -> 列表缩略图 PhotoImage（保持引用）
+        self._preview_cfg = None   # 本次刷新用的配置，供缩略图后台线程复用
         self._loaded = False
 
         self.title("WorkTimer 试衣间桌宠")
@@ -198,10 +219,12 @@ class FittingRoomDialog(tk.Toplevel):
         gen = self._gen
         self._loaded = False
         self._skins = []
+        self._preview_photos = {}
         self._local = self._read_local()
         self._render()
         self._status("正在刷新列表…", ACCENT)
         cfg = self._effective_cfg()
+        self._preview_cfg = cfg
 
         def worker():
             try:
@@ -212,6 +235,29 @@ class FittingRoomDialog(tk.Toplevel):
                 self._queue.put(("list", gen, None, "刷新失败，请稍后再试。"))
             else:
                 self._queue.put(("list", gen, skins, ""))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _start_previews(self, gen, skins):
+        """后台按 previewUrl 顺序取缩略图；某张失败只影响该张占位。"""
+        targets = [s for s in skins
+                   if s.status == "succeeded" and s.preview_path]
+        if not targets:
+            return
+        cfg = self._preview_cfg
+
+        def worker():
+            got = {}
+            for skin in targets:
+                if gen != self._gen:
+                    return
+                try:
+                    got[skin.id] = fitting_room_preview.download_preview(
+                        cfg, skin)
+                except Exception:
+                    continue
+            if got:
+                self._queue.put(("previews", gen, got))
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -234,6 +280,22 @@ class FittingRoomDialog(tk.Toplevel):
 
     def _handle(self, msg):
         kind = msg[0]
+        if kind == "previews":
+            _, gen, got = msg
+            if gen != self._gen or self._closed:
+                return
+            known = {s.id for s in self._skins}
+            changed = False
+            for skin_id, data in got.items():
+                if skin_id not in known:
+                    continue
+                photo = _preview_photo(data, self)
+                if photo is not None:
+                    self._preview_photos[skin_id] = photo
+                    changed = True
+            if changed:
+                self._render(keep_scroll=True)
+            return
         if kind == "list":
             _, gen, skins, err = msg
             if gen != self._gen or self._closed:
@@ -248,6 +310,7 @@ class FittingRoomDialog(tk.Toplevel):
             self._skins = skins
             self._local = self._read_local()
             self._render()
+            self._start_previews(gen, skins)
             if skins:
                 self._status(f"共 {len(skins)} 个皮肤", GREEN)
             else:
@@ -407,6 +470,7 @@ class FittingRoomDialog(tk.Toplevel):
 
         row = tk.Frame(self.rows, bg=CARD)
         row.pack(fill="x", padx=6, pady=3)
+        self._build_thumb(row, skin.id)
         info = tk.Frame(row, bg=CARD)
         info.pack(side="left", fill="x", expand=True, padx=(8, 4), pady=4)
         self._server_info(info, skin, has_update)
@@ -415,6 +479,19 @@ class FittingRoomDialog(tk.Toplevel):
         self._server_buttons(btns, skin, installed, dir_name, current,
                              has_update)
         self._bind_wheel(row)
+
+    def _build_thumb(self, row, skin_id):
+        """服务器行最左侧的全身待机缩略图；未取到或解码失败时显示占位。"""
+        holder = tk.Frame(row, bg=CARD, width=PREVIEW_W, height=PREVIEW_H)
+        holder.pack(side="left", padx=(8, 0), pady=4)
+        holder.pack_propagate(False)
+        photo = self._preview_photos.get(skin_id)
+        if photo is not None:
+            tk.Label(holder, image=photo, bg=CARD).pack(expand=True)
+        else:
+            tk.Label(holder, text="暂无\n预览", bg=CARD, fg=GRAY,
+                     justify="center",
+                     font=("Microsoft YaHei UI", 7)).pack(expand=True)
 
     def _build_local_row(self, entry):
         dir_name = entry["id"]

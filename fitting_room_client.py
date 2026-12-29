@@ -276,6 +276,7 @@ class SkinSummary:
     error: str = ""
     bundle_path: str = ""
     source_path: str = ""
+    preview_path: str = ""
     render_kind: str = ""
     render_actions: tuple[str, ...] = ()
     expressions: tuple[str, ...] = ()
@@ -306,6 +307,14 @@ class SkinSummary:
             parts.append(
                 f"{_ACTION_LABELS.get(name, name)} {len(keys)} 帧")
         return " · ".join(parts)
+
+
+def _parse_preview_path(item: dict[str, Any], skin_id: str) -> str:
+    """只接受服务端为本皮肤给出的预览路径，拒绝任意地址。"""
+    raw = item.get("previewUrl")
+    if isinstance(raw, str) and raw == f"/api/pet/skins/{skin_id}/preview":
+        return raw
+    return ""
 
 
 def _parse_skin(item: Any) -> SkinSummary | None:
@@ -363,6 +372,7 @@ def _parse_skin(item: Any) -> SkinSummary | None:
         error=str(item.get("error") or ""),
         bundle_path=str(item.get("bundleUrl") or ""),
         source_path=str(item.get("sourceUrl") or ""),
+        preview_path=_parse_preview_path(item, skin_id),
         render_kind=render_kind,
         render_actions=render_actions,
         expressions=expressions,
