@@ -73,9 +73,11 @@ class PanelDragTests(unittest.TestCase):
         def respond(req, decision, answers=None, *, always=False):
             return self.inbox.respond(req, decision, answers, always=always)
 
+        # 不用周期 tick：本文件的定位都显式调用 ctrl._position_panel()，而 60ms 的 tick 在慢机器
+        # （CI）上会在断言前触发，把 update_position 传入的高度改回 layout_height()（449）导致竞态
         ctrl = ConfirmController(
             self.root, lambda: self.pet, self.inbox.pending,
-            respond, tick_ms=60)
+            respond, tick_ms=60_000)
         self.addCleanup(ctrl.destroy)
         self._put_request()
         ctrl.resume()
