@@ -233,3 +233,4 @@ ai_cache/
 .idea
 ./docs
 .superpowers/
+.claude/settings.local.json
