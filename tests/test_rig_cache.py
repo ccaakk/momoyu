@@ -9,7 +9,7 @@ from unittest import mock
 
 from PIL import Image, ImageChops
 
-import rig_cache
+import pet.rig_cache as rig_cache
 
 
 def _img(color, size=(8, 8)):

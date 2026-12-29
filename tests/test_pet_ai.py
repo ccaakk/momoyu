@@ -11,8 +11,8 @@ import urllib.error
 from datetime import datetime, timedelta
 from unittest import mock
 
-import pet_ai
-import pet_mind
+import pet.pet_ai as pet_ai
+import pet.pet_mind as pet_mind
 
 
 def cfg(**overrides):

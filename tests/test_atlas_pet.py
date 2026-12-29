@@ -9,9 +9,9 @@ import unittest
 
 from PIL import Image, ImageChops, ImageDraw
 
-import atlas_model
-import atlas_pet
-import pet_skin
+import pet.atlas_model as atlas_model
+import pet.atlas_pet as atlas_pet
+import pet.pet_skin as pet_skin
 
 CELL_W, CELL_H = 192, 208
 SHEET_W, SHEET_H = CELL_W * 8, CELL_H * 9

@@ -11,10 +11,10 @@ import unittest
 from datetime import datetime, timezone
 from unittest import mock
 
-import agent_hooks
-import agent_permission
-import agent_state
-import agent_watch
+import agent.agent_hooks as agent_hooks
+import agent.agent_permission as agent_permission
+import agent.agent_state as agent_state
+import agent.agent_watch as agent_watch
 
 EPOCH = agent_state.parse_iso_ts("2026-12-29T05:33:10Z")
 

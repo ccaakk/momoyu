@@ -10,9 +10,9 @@ import types
 import unittest
 from unittest import mock
 
-import pet_skin
-import pet_zoom
-import skin_switch
+import pet.pet_skin as pet_skin
+import pet.pet_zoom as pet_zoom
+import pet.skin_switch as skin_switch
 import test_atlas_pet as ta
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))

@@ -7,9 +7,9 @@ import threading
 import unittest
 from unittest import mock
 
-import pet_open
-import pet_skin
-import rig_pet
+import pet.pet_open as pet_open
+import pet.pet_skin as pet_skin
+import pet.rig_pet as rig_pet
 import test_rig_pet as tr
 import test_skin_switch as ts
 
@@ -305,7 +305,7 @@ class PetOpenerTests(unittest.TestCase):
     def test_missing_pet_skin_module_reports_error(self):
         app = _App()
         opener = self._opener(app)
-        with mock.patch.dict(sys.modules, {"pet_skin": None}):
+        with mock.patch.dict(sys.modules, {"pet.pet_skin": None}):
             ok = opener.open()
         self.assertFalse(ok)
         self.assertIsNone(app.pet)

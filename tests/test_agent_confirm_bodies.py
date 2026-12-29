@@ -7,8 +7,8 @@ import gc
 import tkinter as tk
 import unittest
 
-import agent_confirm_bodies as bodies
-import agent_confirm_theme as ps
+import agent.agent_confirm_bodies as bodies
+import agent.agent_confirm_theme as ps
 
 
 def _questions() -> list[dict]:

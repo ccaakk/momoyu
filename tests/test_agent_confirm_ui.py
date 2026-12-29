@@ -12,10 +12,10 @@ import time
 import tkinter as tk
 import unittest
 
-import agent_confirm_theme as ps
-import agent_confirm_ui as ui
-import agent_permission
-from agent_confirm_controller import ConfirmController
+import agent.agent_confirm_theme as ps
+import agent.agent_confirm_ui as ui
+import agent.agent_permission as agent_permission
+from agent.agent_confirm_controller import ConfirmController
 
 
 class PanelPositionTests(unittest.TestCase):

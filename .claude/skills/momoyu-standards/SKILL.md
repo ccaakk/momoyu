@@ -5,7 +5,7 @@ description: momoyu 仓库（WorkTimer 摸鱼计时 + AI 桌宠，Python/Tk 桌�
 
 # momoyu 编码规范
 
-本规范从 momoyu 现有代码里归纳而来（`pet_zoom.py`、`rig_model.py`、`stream_pacing.py` 等近期拆分出的模块是范本）。
+本规范从 momoyu 现有代码里归纳而来（`pet/pet_zoom.py`、`pet/rig_model.py`、`chat/stream_pacing.py` 等近期拆分出的模块是范本）。
 目标是让仓库不再继续长出 `work_timer.py` 这样的巨型文件，并保证纯逻辑模块能在无 GUI 环境下离线单测。
 
 本规范有两种用法：
@@ -14,6 +14,12 @@ description: momoyu 仓库（WorkTimer 摸鱼计时 + AI 桌宠，Python/Tk 桌�
 - **审查模式**：用户要求检查/审查代码时，执行文末「审查模式」流程。
 
 ## 一、模块划分与规模
+
+Python 模块按领域放在根目录的 6 个包中：`agent/`、`pet/`、`chat/`、`fitting_room/`、
+`settings/`、`core/`；入口 `work_timer.py` 与版本 `version.py` 留在根目录，测试平铺在
+`tests/`。包内保留原模块文件名；每个包的 `__init__.py` 只写 docstring，不导入子模块。
+跨模块导入写完整包路径并保留模块别名：`import agent.agent_watch as agent_watch`、
+`from pet.pet_skin import ...`；不建顶层兼容壳文件。
 
 ### 1.1 行数上限
 
@@ -33,11 +39,11 @@ description: momoyu 仓库（WorkTimer 摸鱼计时 + AI 桌宠，Python/Tk 桌�
 | 文件 | 现状（2026-12-29） |
 | --- | --- |
 | `work_timer.py` | 5337 行 |
-| `pet_ai.py` | 2228 行 |
-| `pet_mind.py` | 1101 行 |
-| `pet_skin.py` | 1045 行 |
-| `chat_view.py` | 980 行 |
-| `petdex.py` | 817 行 |
+| `pet/pet_ai.py` | 2228 行 |
+| `pet/pet_mind.py` | 1101 行 |
+| `pet/pet_skin.py` | 1045 行 |
+| `chat/chat_view.py` | 980 行 |
+| `pet/petdex.py` | 817 行 |
 
 `work_timer.py` 里新增的入口/编排逻辑，要么调用新模块，要么新建 `*_dialog.py` / `*_view.py`。
 
@@ -52,33 +58,37 @@ work_timer.py / *_dialog.py / *_view.py   （UI / 编排）
 纯逻辑模块（无 Tk，可离线单测）
 ```
 
-当前的纯逻辑模块：`pet_zoom.py`、`rig_model.py`、`stream_pacing.py`、`pet_mind.py`、
-`markdown_lite.py`、`chat_theme.py`、`code_highlight.py`、`pet_ai.py`、`app_update.py`、
-`fitting_room_client.py`、`fitting_room_meta.py`、`atlas_model.py`、`skin_switch.py`、
-`pet_open.py`、`pet_physics.py`、`pet_motion.py`、`pet_state.py`、`agent_state.py`、
-`agent_alert.py`、`agent_sessions.py`、`agent_permission.py`、`agent_confirm_layout.py`、
-`agent_hooks.py`、`agent_watch.py`、
-`settings_save.py`、`config_io.py`、`crash_log.py`、`single_instance.py`。
+当前的纯逻辑模块：`pet/pet_zoom.py`、`pet/rig_model.py`、`chat/stream_pacing.py`、
+`pet/pet_mind.py`、`chat/markdown_lite.py`、`chat/chat_theme.py`、`chat/code_highlight.py`、
+`pet/pet_ai.py`、`core/app_update.py`、`fitting_room/fitting_room_client.py`、
+`fitting_room/fitting_room_meta.py`、`pet/atlas_model.py`、`pet/skin_switch.py`、
+`pet/pet_open.py`、`pet/pet_physics.py`、`pet/pet_motion.py`、`pet/pet_state.py`、
+`agent/agent_state.py`、`agent/agent_alert.py`、`agent/agent_sessions.py`、
+`agent/agent_permission.py`、`agent/agent_confirm_layout.py`、`agent/agent_hooks.py`、
+`agent/agent_watch.py`、`settings/settings_save.py`、`core/config_io.py`、`core/crash_log.py`、
+`core/single_instance.py`、`core/app_paths.py`。
 
 - 新功能只要包含「能算出来、不依赖窗口」的部分，就先把这部分放进纯逻辑模块，再在 UI 层调用它。
 - 模块 docstring 要写明「不依赖 tkinter / Pillow，可离线单测」之类的边界声明。
-- Pillow / Pygments 只在渲染、高亮、图像相关模块里使用（`rig_render.py`、`rig_pet.py`、
-  `rig_cache.py`、`zoom_preview.py`、`pet_icon.py`、`fish_art.py`、`code_highlight.py`、
-  `pet_skin.py` 等）；可选依赖缺失必须降级而不是崩溃
+- Pillow / Pygments 只在渲染、高亮、图像相关模块里使用（`pet/rig_render.py`、`pet/rig_pet.py`、
+  `pet/rig_cache.py`、`pet/zoom_preview.py`、`pet/pet_icon.py`、`pet/fish_art.py`、
+  `chat/code_highlight.py`、`pet/pet_skin.py` 等）；可选依赖缺失必须降级而不是崩溃
   （缺 Pygments 回退纯文本、坏 rig 数据回退大肥鱼）。
-- 联网模块（`app_update.py`、`fitting_room_client.py`、`pet_ai.py`）只在用户操作时发请求，
-  import 时不得有 IO / 网络副作用。
+- 联网模块（`core/app_update.py`、`fitting_room/fitting_room_client.py`、`pet/pet_ai.py`）
+  只在用户操作时发请求，import 时不得有 IO / 网络副作用。
 
 ### 1.4 文件命名与职责
 
-- UI 对话框/窗口：`*_dialog.py`、`*_view.py`（如 `fitting_room_dialog.py`、`chat_view.py`）。
-- 纯逻辑：按领域命名（`pet_zoom.py`、`rig_model.py`、`pet_mind.py`、`stream_pacing.py`）。
+- UI 对话框/窗口：`*_dialog.py`、`*_view.py`（如 `fitting_room/fitting_room_dialog.py`、
+  `chat/chat_view.py`）。
+- 纯逻辑：按领域命名（`pet/pet_zoom.py`、`pet/rig_model.py`、`pet/pet_mind.py`、
+  `chat/stream_pacing.py`）。
 - 测试：`tests/test_<模块名>.py`。
 - 入口脚本：`bin/momoyu.js`（CommonJS）、`scripts/*.mjs`（ESM）。
 
 ## 二、文件内部结构
 
-新 Python 文件按以下顺序组织，与 `pet_zoom.py` / `rig_model.py` 一致：
+新 Python 文件按以下顺序组织，与 `pet/pet_zoom.py` / `pet/rig_model.py` 一致：
 
 1. `# -*- coding: utf-8 -*-`
 2. 模块 docstring：职责列表、设计目标、是否依赖 Tk / 是否可离线单测
@@ -95,13 +105,13 @@ work_timer.py / *_dialog.py / *_view.py   （UI / 编排）
 - 公共函数/类必须有中文 docstring，写清职责和边界条件（非法输入、空值、超长等）。
 - 私有辅助函数以 `_` 开头。
 - 命名：函数/变量 `snake_case`、类 `PascalCase`、常量 `UPPER_SNAKE_CASE`。
-- 新代码带类型注解（参照 `pet_zoom.py` 的 `def normalize_percent(value) -> int:`）。
+- 新代码带类型注解（参照 `pet/pet_zoom.py` 的 `def normalize_percent(value) -> int:`）。
 - 注释与文档串一律用中文。
 
 ## 三、编写建议
 
 - **配置**：读写统一走 `work_timer.load_config / save_config`。新配置项要加进 `DEFAULT_CONFIG`，
-  读取时做类型/范围归一化（参照 `pet_zoom.normalize_percent` 与 `tests/test_pet_zoom.py` 的用例）。
+  读取时做类型/范围归一化（参照 `pet.pet_zoom.normalize_percent` 与 `tests/test_pet_zoom.py` 的用例）。
 - **外部输入**（配置、网络、文件）一律做类型/范围校验并给默认值，不裸 `int()` / `float()`；
   非法值返回默认值而不是抛异常。
 - **异常不吞**：降级路径要留下默认值或 warning，不静默改变行为；`except` 里至少 `except Exception` 并记录。
@@ -123,7 +133,7 @@ work_timer.py / *_dialog.py / *_view.py   （UI / 编排）
    只看用户指定的文件时，把 `.` 换成那些路径。脚本报告：超过 800 行的非冻结文件、
    冻结文件相对基线的增长、超过 80 行的函数、纯逻辑模块里的 `tkinter` / `work_timer` 导入。
    整仓运行会报出下列**存量**问题（2026-12-29 记录，非本次改动引入）：`tests/test_pet_ai.py`
-   超 800 行，`rig_model.py:249 validate_rig` 超过 80 行。
+   超 800 行，`pet/rig_model.py:249 validate_rig` 超过 80 行。
    审查时只把与本次改动相关的项算作问题，存量项标注“存量”。
 2. **再按条款人工检查** 用户指定的文件（或本次改动），重点看脚本查不出来的部分：
    文件头结构、docstring、命名、配置归一化、异常处理、测试覆盖、README/版本同步。

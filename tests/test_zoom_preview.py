@@ -4,8 +4,8 @@
 import unittest
 from unittest import mock
 
-import pet_skin
-import zoom_preview
+import pet.pet_skin as pet_skin
+import pet.zoom_preview as zoom_preview
 
 
 class _Base:

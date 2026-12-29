@@ -29,6 +29,7 @@ FROZEN_BASELINES = {
 
 # 纯逻辑模块：不得 import tkinter，也不得反向 import work_timer。
 PURE_LOGIC_MODULES = {
+    "app_paths.py",
     "pet_zoom.py",
     "rig_model.py",
     "stream_pacing.py",

@@ -24,26 +24,26 @@ from tkinter import messagebox
 
 petdex = None             # 桌宠库依赖 Pillow，延迟到首次打开桌宠库时再导入
 
-import agent_bridge       # AI Agent 状态观察 / 确认面板桥接（纯逻辑 + 本地文件 IO）
-import chat_theme         # 聊天界面双主题调色板（纯数据）
-import chat_view          # 聊天气泡视图（可选功能，纯 Tk）
-import config_io          # 配置读写：损坏备份 / 原子写（纯标准库）
-import crash_log          # 未捕获异常写本地日志（纯标准库）
-import fitting_room_client  # 试衣间桌宠客户端（纯标准库，仅用户操作时联网）
-import fitting_room_dialog  # 试衣间桌宠窗口（Tk）
-import pet_ai             # 可选 AI 接入；纯标准库，无网络副作用
-import pet_bubble         # 桌宠头顶气泡绘制（Tk）
-import pet_mind           # 桌宠心智：心情/好感/内心台词调度（纯逻辑）
-import pet_motion         # 桌宠桌面物理：甩抛/弹弓/趴着/打瞌睡/位置记忆（不依赖 Tk）
-import pet_state          # 桌宠状态机：时段/摸鱼/提醒/聊天/拖拽折叠 + 动作池与台词分组（纯逻辑）
-import pet_open           # 打开桌宠：同步 / 占位异步加载（不依赖 Tk）
-import pet_zoom           # 桌宠缩放纯函数 / 滚轮钩子（纯标准库）
-import settings_dialog    # 设置窗口：多页签左侧导航（Tk）
-import single_instance    # Windows 单实例互斥（纯标准库）
-import skin_switch        # 桌宠切皮肤：后台加载 + 原地换皮（不依赖 Tk）
-import stream_pacing      # 流式打字机节奏（纯数值，无 Tk）
-import zoom_preview       # 桌宠缩放预览缓存（Pillow，不依赖 Tk）
-import window_policy      # 窗口层级策略：普通表单不置顶
+import agent.agent_bridge as agent_bridge       # AI Agent 状态观察 / 确认面板桥接（纯逻辑 + 本地文件 IO）
+import chat.chat_theme as chat_theme         # 聊天界面双主题调色板（纯数据）
+import chat.chat_view as chat_view          # 聊天气泡视图（可选功能，纯 Tk）
+import core.config_io as config_io          # 配置读写：损坏备份 / 原子写（纯标准库）
+import core.crash_log as crash_log          # 未捕获异常写本地日志（纯标准库）
+import fitting_room.fitting_room_client as fitting_room_client  # 试衣间桌宠客户端（纯标准库，仅用户操作时联网）
+import fitting_room.fitting_room_dialog as fitting_room_dialog  # 试衣间桌宠窗口（Tk）
+import pet.pet_ai as pet_ai             # 可选 AI 接入；纯标准库，无网络副作用
+import pet.pet_bubble as pet_bubble         # 桌宠头顶气泡绘制（Tk）
+import pet.pet_mind as pet_mind           # 桌宠心智：心情/好感/内心台词调度（纯逻辑）
+import pet.pet_motion as pet_motion         # 桌宠桌面物理：甩抛/弹弓/趴着/打瞌睡/位置记忆（不依赖 Tk）
+import pet.pet_state as pet_state          # 桌宠状态机：时段/摸鱼/提醒/聊天/拖拽折叠 + 动作池与台词分组（纯逻辑）
+import pet.pet_open as pet_open           # 打开桌宠：同步 / 占位异步加载（不依赖 Tk）
+import pet.pet_zoom as pet_zoom           # 桌宠缩放纯函数 / 滚轮钩子（纯标准库）
+import settings.settings_dialog as settings_dialog    # 设置窗口：多页签左侧导航（Tk）
+import core.single_instance as single_instance    # Windows 单实例互斥（纯标准库）
+import pet.skin_switch as skin_switch        # 桌宠切皮肤：后台加载 + 原地换皮（不依赖 Tk）
+import chat.stream_pacing as stream_pacing      # 流式打字机节奏（纯数值，无 Tk）
+import pet.zoom_preview as zoom_preview       # 桌宠缩放预览缓存（Pillow，不依赖 Tk）
+import core.window_policy as window_policy      # 窗口层级策略：普通表单不置顶
 
 
 def rr_points(x1, y1, x2, y2, r):
@@ -719,7 +719,7 @@ class FloatingWindow:
     def _selected_skin_dir(self):
         """配置里选中的桌宠目录；空/失效时返回 None（走内置 girl 逻辑）。"""
         try:
-            from pet_skin import resolve_skin_dir
+            from pet.pet_skin import resolve_skin_dir
             return resolve_skin_dir(self.cfg.get("pet_skin"))
         except Exception:
             return None
@@ -738,7 +738,7 @@ class FloatingWindow:
         if not path:
             return
         try:
-            from petdex import upgrade_installed
+            from pet.petdex import upgrade_installed
             self.root.config(cursor="watch")
             self.root.update_idletasks()
             try:
@@ -754,11 +754,11 @@ class FloatingWindow:
         """20px 桌宠图标：优先当前皮肤头部裁剪，失败回退迷你鲸鱼。"""
         try:
             from PIL import ImageTk
-            from pet_skin import render_mini_icon
+            from pet.pet_skin import render_mini_icon
             # 桌宠开着时以它实际加载的皮肤为准，避免切换后图标滞后
             skin = getattr(self.pet, "skin", None) or self.pet_skin
             if skin is None:   # 未加载皮肤：只读 manifest + 小图，不整包加载
-                from pet_icon import render_icon
+                from pet.pet_icon import render_icon
                 img = render_icon(self._selected_skin_dir(), 20, bg=CARD)
             else:
                 img = render_mini_icon(skin, 20, bg=CARD)
@@ -773,7 +773,7 @@ class FloatingWindow:
         """20px 迷你鲸鱼图标；Pillow 不可用时返回 None。"""
         try:
             from PIL import ImageTk
-            from fish_art import render_mini_whale
+            from pet.fish_art import render_mini_whale
             img = render_mini_whale(20, color=color, bg=CARD)
             self._icon_photo = ImageTk.PhotoImage(img, master=self.root)
             return self._icon_photo
@@ -1340,7 +1340,7 @@ class FloatingWindow:
         global petdex
         if petdex is None:
             try:
-                import petdex  # 延迟导入：首次打开桌宠库才加载 Pillow
+                import pet.petdex as petdex  # 延迟导入：首次打开桌宠库才加载 Pillow
             except Exception:
                 petdex = None
         for win in self.root.winfo_children():
@@ -1434,7 +1434,7 @@ class BigFishPet(tk.Toplevel):
         super().__init__(app.root)
         self.app = app
         if skin is None:
-            from pet_skin import load_or_fallback
+            from pet.pet_skin import load_or_fallback
             pct = pet_zoom.normalize_percent(app.cfg.get("pet_scale"))
             skin = load_or_fallback(zoom=pet_zoom.percent_to_zoom(pct))
         self.skin = skin
@@ -1654,7 +1654,7 @@ class BigFishPet(tk.Toplevel):
     # ---- 右键菜单 ----
     def _current_skin_name(self):
         """配置里实际生效的皮肤目录名；失效/被删时按内置皮肤算。"""
-        from pet_skin import resolve_skin_dir
+        from pet.pet_skin import resolve_skin_dir
         name = str(self.app.cfg.get("pet_skin") or "")
         return name if resolve_skin_dir(name) else ""
 
@@ -1684,7 +1684,7 @@ class BigFishPet(tk.Toplevel):
     def _popup_menu(self, e):
         """右键：快速切换已安装皮肤，或收起桌宠。"""
         self._motion.wake()
-        import pet_skin
+        import pet.pet_skin as pet_skin
         current = self._current_skin_name()
         menu = tk.Menu(self, tearoff=0)
         switch = tk.Menu(menu, tearoff=0)
@@ -1998,7 +1998,7 @@ class BigFishPet(tk.Toplevel):
 
         def worker():
             try:
-                import pet_skin
+                import pet.pet_skin as pet_skin
                 skin = pet_skin.load_strict(path, zoom=zoom)
                 results.put((token, pct, skin, None))
             except Exception as exc:  # noqa: BLE001
@@ -2374,7 +2374,7 @@ class BigFishPet(tk.Toplevel):
         try:
             skin_dir = self.app._selected_skin_dir()
             if not skin_dir:
-                from pet_skin import find_skin_dir
+                from pet.pet_skin import find_skin_dir
                 skin_dir = find_skin_dir()
             name = str(self.skin.manifest.get("display_name") or "")
             self._ai_meta = pet_ai.character_meta(skin_dir, display_name=name)
@@ -5136,7 +5136,7 @@ class PetdexDialog(tk.Toplevel):
         current = self.app.cfg.get("pet_skin") or ""
         builtin_thumb = ""
         try:
-            from pet_skin import find_skin_dir
+            from pet.pet_skin import find_skin_dir
             base = find_skin_dir()
             if base:
                 candidate = os.path.join(base, "mini.png")
@@ -5254,7 +5254,7 @@ class PetdexDialog(tk.Toplevel):
         meta = None
         if drop_cache:
             try:
-                from pet_skin import resolve_skin_dir
+                from pet.pet_skin import resolve_skin_dir
                 skin_dir = resolve_skin_dir(skin_id)
                 if skin_dir:
                     meta = pet_ai.character_meta(

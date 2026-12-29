@@ -9,7 +9,7 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-import agent_confirm_layout as layout  # noqa: E402
+import agent.agent_confirm_layout as layout  # noqa: E402
 
 
 class LayoutConstantTests(unittest.TestCase):
@@ -25,7 +25,7 @@ class LayoutConstantTests(unittest.TestCase):
     def test_module_has_no_tkinter_import(self):
         path = os.path.join(
             os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-            "agent_confirm_layout.py")
+            "agent", "agent_confirm_layout.py")
         with open(path, encoding="utf-8") as fh:
             source = fh.read()
         self.assertNotIn("import tkinter", source)

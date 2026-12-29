@@ -7,8 +7,8 @@ import gc
 import tkinter as tk
 import unittest
 
-import agent_confirm_markup as mk
-import agent_confirm_theme as ps
+import agent.agent_confirm_markup as mk
+import agent.agent_confirm_theme as ps
 
 
 class PlainInlineTests(unittest.TestCase):

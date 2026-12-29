@@ -10,7 +10,7 @@ import unittest
 from types import SimpleNamespace
 from unittest import mock
 
-import agent_pet_ui as pet_ui
+import agent.agent_pet_ui as pet_ui
 
 
 class _FakePet(tk.Toplevel):

@@ -3,8 +3,8 @@
 
 import unittest
 
-import stream_pacing
-from stream_pacing import next_delay_ms, typewriter_step
+import chat.stream_pacing as stream_pacing
+from chat.stream_pacing import next_delay_ms, typewriter_step
 
 
 class TypewriterStepTests(unittest.TestCase):

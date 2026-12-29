@@ -16,10 +16,10 @@ import tkinter as tk
 import unittest
 from types import SimpleNamespace
 
-import agent_confirm_layout as layout
-import agent_confirm_ui as ui
-import agent_permission
-from agent_confirm_controller import ConfirmController
+import agent.agent_confirm_layout as layout
+import agent.agent_confirm_ui as ui
+import agent.agent_permission as agent_permission
+from agent.agent_confirm_controller import ConfirmController
 
 
 class PanelDragTests(unittest.TestCase):

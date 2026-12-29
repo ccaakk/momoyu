@@ -6,7 +6,7 @@ import os
 import tempfile
 import unittest
 
-import fitting_room_meta as frm
+import fitting_room.fitting_room_meta as frm
 
 SHA_A = "a" * 64
 SHA_B = "b" * 64

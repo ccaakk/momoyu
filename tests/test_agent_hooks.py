@@ -13,8 +13,8 @@ import tempfile
 import unittest
 from unittest import mock
 
-import agent_hooks
-import agent_state
+import agent.agent_hooks as agent_hooks
+import agent.agent_state as agent_state
 
 
 class HookInstallTests(unittest.TestCase):

@@ -12,8 +12,8 @@ import unittest
 from types import SimpleNamespace
 from unittest import mock
 
-import settings_dialog
-import window_policy
+import settings.settings_dialog as settings_dialog
+import core.window_policy as window_policy
 
 
 class TkWindowPolicyTests(unittest.TestCase):

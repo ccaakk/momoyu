@@ -6,7 +6,7 @@ import os
 import unittest
 from unittest import mock
 
-import app_update
+import core.app_update as app_update
 
 
 class FakeResponse:
@@ -80,7 +80,7 @@ class FetchLatestVersionTests(unittest.TestCase):
 
     def test_fetch_success(self):
         body = json.dumps({"version": "0.2.0"}).encode("utf-8")
-        with mock.patch("app_update.urllib.request.urlopen",
+        with mock.patch("core.app_update.urllib.request.urlopen",
                         return_value=FakeResponse(body)) as m:
             self.assertEqual(app_update.fetch_latest_version(timeout=1), "0.2.0")
         req = m.call_args[0][0]
@@ -88,13 +88,13 @@ class FetchLatestVersionTests(unittest.TestCase):
         self.assertEqual(m.call_args[1]["timeout"], 1)
 
     def test_fetch_network_error_wrapped(self):
-        with mock.patch("app_update.urllib.request.urlopen",
+        with mock.patch("core.app_update.urllib.request.urlopen",
                         side_effect=OSError("network down")):
             with self.assertRaises(app_update.UpdateError):
                 app_update.fetch_latest_version()
 
     def test_fetch_bad_body_wrapped(self):
-        with mock.patch("app_update.urllib.request.urlopen",
+        with mock.patch("core.app_update.urllib.request.urlopen",
                         return_value=FakeResponse(b"oops")):
             with self.assertRaises(app_update.UpdateError):
                 app_update.fetch_latest_version()

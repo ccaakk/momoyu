@@ -10,8 +10,8 @@ from unittest import mock
 
 from PIL import Image, ImageChops
 
-import pet_skin
-import petdex
+import pet.pet_skin as pet_skin
+import pet.petdex as petdex
 
 
 class IdleCycleTests(unittest.TestCase):

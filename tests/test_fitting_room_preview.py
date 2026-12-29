@@ -8,8 +8,8 @@ import os
 import unittest
 from unittest import mock
 
-import fitting_room_client as frc
-import fitting_room_preview as frp
+import fitting_room.fitting_room_client as frc
+import fitting_room.fitting_room_preview as frp
 from test_fitting_room_client import SKIN_ID, SKIN_ITEM, _Server
 
 PNG = b"\x89PNG\r\n\x1a\n" + b"rest-of-png"

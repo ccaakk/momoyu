@@ -9,8 +9,8 @@ from unittest import mock
 
 from PIL import Image, ImageChops
 
-import pet_icon
-import pet_skin
+import pet.pet_icon as pet_icon
+import pet.pet_skin as pet_skin
 from work_timer import FloatingWindow
 
 

@@ -4,7 +4,7 @@
 import math
 import unittest
 
-import pet_physics
+import pet.pet_physics as pet_physics
 
 
 def _sample_throw(vx, vy, seconds=0.1, start=1.0, x=0.0, y=0.0):

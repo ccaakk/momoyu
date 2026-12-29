@@ -6,8 +6,8 @@ from __future__ import annotations
 import copy
 import unittest
 
-import pet_ai
-import settings_save
+import pet.pet_ai as pet_ai
+import settings.settings_save as settings_save
 
 BASE_CFG = {
     "pay_mode": "monthly",

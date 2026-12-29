@@ -4,8 +4,8 @@
 import re
 import unittest
 
-import code_highlight
-from code_highlight import (
+import chat.code_highlight as code_highlight
+from chat.code_highlight import (
     HAS_PYGMENTS,
     CodeRun,
     highlight_code,

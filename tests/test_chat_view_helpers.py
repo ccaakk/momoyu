@@ -3,9 +3,9 @@
 
 import unittest
 
-import chat_view
-import markdown_lite
-from chat_view import (
+import chat.chat_view as chat_view
+import chat.markdown_lite as markdown_lite
+from chat.chat_view import (
     at_bottom,
     common_block_prefix,
     count_as_int,

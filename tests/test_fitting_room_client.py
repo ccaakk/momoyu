@@ -17,8 +17,8 @@ from unittest import mock
 
 from PIL import Image, ImageDraw
 
-import fitting_room_client as frc
-import pet_skin
+import fitting_room.fitting_room_client as frc
+import pet.pet_skin as pet_skin
 
 FRAME_KEYS = (
     "idle_0", "idle_1", "idle_2", "idle_3",

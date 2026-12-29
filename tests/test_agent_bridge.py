@@ -11,9 +11,9 @@ import unittest
 from datetime import datetime, timezone
 from unittest import mock
 
-import agent_alert
-import agent_bridge
-import agent_watch
+import agent.agent_alert as agent_alert
+import agent.agent_bridge as agent_bridge
+import agent.agent_watch as agent_watch
 
 NOW = 1_800_000_000.0
 

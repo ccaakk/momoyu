@@ -5,7 +5,7 @@ import random
 import unittest
 from datetime import datetime, timedelta
 
-import pet_mind
+import pet.pet_mind as pet_mind
 
 
 NOW = datetime(2026, 11, 13, 10, 0, 0)

@@ -5,7 +5,7 @@ import os
 import sys
 import unittest
 
-import single_instance
+import core.single_instance as single_instance
 
 
 def _unique_name(tag: str) -> str:

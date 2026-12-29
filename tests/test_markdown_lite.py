@@ -3,7 +3,7 @@
 
 import unittest
 
-import markdown_lite
+import chat.markdown_lite as markdown_lite
 
 
 def spans_text(spans):
@@ -178,7 +178,7 @@ class TableFunctionTests(unittest.TestCase):
         self.assertEqual(markdown_lite.display_width(""), 0)
 
     def test_chat_view_reuses_display_width(self):
-        import chat_view
+        import chat.chat_view as chat_view
         self.assertIs(chat_view._display_width, markdown_lite.display_width)
 
 

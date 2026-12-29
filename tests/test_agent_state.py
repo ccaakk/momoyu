@@ -6,7 +6,7 @@ from __future__ import annotations
 import json
 import unittest
 
-import agent_state
+import agent.agent_state as agent_state
 
 TS = "2026-12-29T05:33:10.468Z"
 EPOCH = agent_state.parse_iso_ts(TS)

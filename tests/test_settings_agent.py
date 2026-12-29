@@ -12,8 +12,8 @@ import unittest
 from types import SimpleNamespace
 from unittest import mock
 
-import settings_agent
-import settings_theme as theme
+import settings.settings_agent as settings_agent
+import settings.settings_theme as theme
 
 
 class _FakeDlg:
@@ -170,7 +170,7 @@ class TkSettingsAgentTests(unittest.TestCase):
         settings_agent.refresh_agent_hooks(dlg)
 
     def test_collect_fields_includes_agent_style(self):
-        import settings_dialog
+        import settings.settings_dialog as settings_dialog
 
         class _Var:
             def __init__(self, value=""):

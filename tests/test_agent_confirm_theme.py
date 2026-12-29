@@ -6,7 +6,7 @@ from __future__ import annotations
 import re
 import unittest
 
-import agent_confirm_theme as ps
+import agent.agent_confirm_theme as ps
 
 HEX_RE = re.compile(r"^#[0-9a-f]{6}$")
 COLOR_NAMES = (

@@ -11,8 +11,8 @@ from unittest import mock
 
 from PIL import Image, ImageDraw
 
-import petdex
-import pet_skin
+import pet.petdex as petdex
+import pet.pet_skin as pet_skin
 
 
 def make_sheet(rows=9, scale=1, shift=True, extra_color=None,

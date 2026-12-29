@@ -6,7 +6,7 @@ from __future__ import annotations
 import tkinter as tk
 import unittest
 
-import pet_bubble
+import pet.pet_bubble as pet_bubble
 
 
 class _FakeCanvas:

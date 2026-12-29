@@ -4,8 +4,8 @@
 import re
 import unittest
 
-import chat_theme
-from chat_theme import (
+import chat.chat_theme as chat_theme
+from chat.chat_theme import (
     ChatTheme,
     get_palette,
     load_theme_name,

@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import unittest
 
-import pet_state
+import pet.pet_state as pet_state
 
 # 所有标准动作都可用（模拟功能齐全的图集皮肤）
 ALL_ACTIONS = {name: ("k",) for name in pet_state.ACTION_ORDER}

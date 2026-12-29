@@ -11,12 +11,12 @@ from unittest import mock
 
 from PIL import Image, ImageChops, ImageDraw
 
-import pet_mind
-import pet_skin
-import rig_cache
-import rig_model
-import rig_pet
-import rig_render
+import pet.pet_mind as pet_mind
+import pet.pet_skin as pet_skin
+import pet.rig_cache as rig_cache
+import pet.rig_model as rig_model
+import pet.rig_pet as rig_pet
+import pet.rig_render as rig_render
 import work_timer
 from work_timer import BigFishPet
 

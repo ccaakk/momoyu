@@ -5,8 +5,8 @@ from __future__ import annotations
 
 import unittest
 
-import agent_sessions as ags
-import agent_state
+import agent.agent_sessions as ags
+import agent.agent_state as agent_state
 
 NOW = 1_800_000_000.0
 

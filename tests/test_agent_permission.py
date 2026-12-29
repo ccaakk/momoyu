@@ -10,7 +10,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-import agent_permission as ap
+import agent.agent_permission as ap
 
 NOW = 1_800_000_000.0
 REQ_ID = "r_12345678-abcd-ef01"

@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-import pet_zoom
+import pet.pet_zoom as pet_zoom
 
 
 class PercentTests(unittest.TestCase):

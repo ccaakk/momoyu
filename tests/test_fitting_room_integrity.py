@@ -9,8 +9,8 @@ import os
 import unittest
 from unittest import mock
 
-import fitting_room_client as frc
-import fitting_room_meta
+import fitting_room.fitting_room_client as frc
+import fitting_room.fitting_room_meta as fitting_room_meta
 from test_fitting_room_client import (
     SKIN_ID, SKIN_ITEM, _SkinDirCase, make_bundle)
 

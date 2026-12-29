@@ -8,7 +8,7 @@ import threading
 import unittest
 from unittest import mock
 
-import config_io
+import core.config_io as config_io
 
 
 class ReadConfigTests(unittest.TestCase):

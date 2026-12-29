@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import unittest
 
-import agent_alert
+import agent.agent_alert as agent_alert
 
 
 class WaitingAlertTests(unittest.TestCase):

@@ -6,9 +6,9 @@ import unittest
 from types import SimpleNamespace
 from unittest import mock
 
-import pet_motion
-import pet_physics
-import pet_zoom
+import pet.pet_motion as pet_motion
+import pet.pet_physics as pet_physics
+import pet.pet_zoom as pet_zoom
 
 _GEOM = re.compile(r"^(?:(\d+)x(\d+))?\+(-?\d+)\+(-?\d+)$")
 _WORKAREA = (0, 0, 1000, 800)

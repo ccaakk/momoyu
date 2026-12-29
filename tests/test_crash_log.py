@@ -9,7 +9,7 @@ import unittest
 from types import SimpleNamespace
 from unittest import mock
 
-import crash_log
+import core.crash_log as crash_log
 
 
 def _boom():

@@ -15,9 +15,9 @@ import tempfile
 import time
 import unittest
 
-import agent_hooks
-import agent_permission
-import agent_state
+import agent.agent_hooks as agent_hooks
+import agent.agent_permission as agent_permission
+import agent.agent_state as agent_state
 
 ALLOW_JSON = ('{"hookSpecificOutput":{"hookEventName":"PermissionRequest",'
               '"decision":{"behavior":"allow"}}}')
