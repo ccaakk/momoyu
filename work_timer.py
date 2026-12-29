@@ -33,6 +33,8 @@ import fitting_room_client  # 试衣间桌宠客户端（纯标准库，仅用�
 import fitting_room_dialog  # 试衣间桌宠窗口（Tk）
 import pet_ai             # 可选 AI 接入；纯标准库，无网络副作用
 import pet_mind           # 桌宠心智：心情/好感/内心台词调度（纯逻辑）
+import pet_motion         # 桌宠桌面物理：甩抛/弹弓/趴着/打瞌睡/位置记忆（不依赖 Tk）
+import pet_state          # 桌宠状态机：时段/摸鱼/提醒/聊天/拖拽折叠 + 动作池与台词分组（纯逻辑）
 import pet_open           # 打开桌宠：同步 / 占位异步加载（不依赖 Tk）
 import pet_zoom           # 桌宠缩放纯函数 / 滚轮钩子（纯标准库）
 import single_instance    # Windows 单实例互斥（纯标准库）
@@ -99,6 +101,8 @@ DEFAULT_CONFIG = {
     "commissions": [],
     "pet_skin": "",               # 选中的桌宠目录名；空 = 内置 assets/girl
     "pet_scale": 100,             # 桌宠缩放百分比（50~400，10 的倍数）
+    "pet_x": None,                # 桌宠位置（上次松手/落地）；None=默认放主窗旁
+    "pet_y": None,
     "chat_theme": "dark",         # 聊天窗口主题：dark / light
     # 健康提醒（仅工作时段生效；下次提醒时间等运行时状态不入库）
     "reminder_enabled": True,
@@ -806,8 +810,8 @@ class FloatingWindow:
         return self._skin_switch.apply(name, on_done)
 
     def quote_group(self):
-        """按当前工作状态挑选语录分组；未知状态回退到 working。"""
-        return self._last_state if self._last_state in ("lunch", "after", "rest") else "working"
+        """按当前工作状态与摸鱼检测挑选语录分组；未知状态回退到 working。"""
+        return pet_state.quote_group(self._last_state, self.moyu_active)
 
     def _month_commissions(self, month):
         """某月（YYYY-MM）提成合计。"""
@@ -1190,6 +1194,11 @@ class FloatingWindow:
             except tk.TclError:
                 pass
         self._maybe_remind(now, state)
+        if self.pet is not None and not getattr(self.pet, "_closed", True):
+            try:
+                self.pet._sync_pet_state()
+            except tk.TclError:
+                pass
 
         # 距发薪日 + 本月累计（跨天时才重算已过工作日数）
         if self._month_cache_date != today:
@@ -1381,22 +1390,7 @@ ACTION_LABELS = {
     "review": "张望",
     "failed": "沮丧",
 }
-ACTION_ORDER = ("waving", "jumping", "run_right", "run_left",
-                "running", "waiting", "review", "failed")
 FALLBACK_ACTIONS = frozenset({"waving", "jumping"})
-# 空闲时按工作状态挑随机动作；数值 = 权重
-STATE_ACTION_POOL = {
-    "before": {"waiting": 4, "review": 4},
-    "working": {"review": 5, "waiting": 3, "running": 3, "failed": 2},
-    "lunch": {"waiting": 4, "review": 4},
-    "after": {"waving": 4, "jumping": 4, "review": 2},
-    "rest": {"review": 4, "waving": 3, "jumping": 3},
-}
-RARE_ACTION_WEIGHT = 1   # 池外动作也参与随机，只占 1 份权重
-# 进入这些状态时只播一次，不做持续状态动画
-STATE_ENTER_ACTION = {"lunch": ("waiting",), "after": ("jumping", "waving")}
-AMBIENT_INTERVAL_MS = (10000, 25000)   # 闲置随机动作间隔
-AMBIENT_ACTION_MS = (4000, 7000)       # 单次随机动作持续时长
 MIND_SPEECH_QUIET_S = 30               # 距上一次气泡的最小间隔，避免抢话
 # 动作专属台词：动作开始时说一句；长动作整段只触发一次
 ACTION_QUOTES = {
@@ -1415,54 +1409,6 @@ class BigFishPet(tk.Toplevel):
     """桌宠：图片皮肤驱动（女孩）或大肥鱼兜底，点击互动，右键切换 / 收起。"""
 
     DEFAULT_W, DEFAULT_H = 240, 200
-    QUOTES = {
-        "working": (
-            "摸鱼一时爽，一直摸鱼一直爽",
-            "老板来了！快切回去！",
-            "工资照拿，快乐加倍",
-            "我不是在摸鱼，我是在思考人生",
-            "今天的砖，明天再搬",
-            "嘘——别告诉老板",
-            "劳逸结合，效率翻倍",
-            "这条鱼，先养着",
-            "工位是海，我是自由的鲸",
-            "先游一会儿，再搬砖",
-            "带薪呼吸，也是福利",
-            "摸鱼是打工人的光合作用",
-        ),
-        "lunch": (
-            "午休时间，鱼也要吃饭",
-            "吃饱了才有力气摸鱼",
-            "午睡十分钟，续命两小时",
-            "饭要一口一口吃，鱼要一条一条摸",
-            "午休暂停计薪，但快乐不打烊",
-            "先干饭，再干活",
-            "咕噜——饭点到了",
-        ),
-        "after": (
-            "下班啦，今天也是赚钱的一天",
-            "鱼已上岸，明日再战",
-            "钱到账了吗？我先游为敬",
-            "收工！今天的砖搬得漂亮",
-            "下班后的时间，才是自己的",
-            "游回海里，明天见",
-        ),
-        "rest": (
-            "休息日，禁止想工作",
-            "躺平是正经事",
-            "今天不搬砖，只晒太阳",
-            "海风很好，班先不上",
-            "休息也是生产力",
-        ),
-        "common": (
-            "咕噜咕噜……",
-            "要不要一起摸会儿鱼？",
-            "海浪很大，摸鱼很小",
-            "别太累，鱼也要换气",
-            "我在你旁边，慢慢游",
-            "喝口水，伸个懒腰吧",
-        ),
-    }
     def __init__(self, app, skin=None):
         super().__init__(app.root)
         self.app = app
@@ -1541,6 +1487,11 @@ class BigFishPet(tk.Toplevel):
         self._zoom_tk_bind_id = None
         self._zoom_rect = None
         self._zoom_gesture = pet_zoom.WheelGesture()
+        # 桌面物理与位置记忆：拖拽甩抛 / 弹弓 / 趴着 / 打瞌睡 / 位置保存
+        self._motion = pet_motion.PetMotion(
+            self, save=lambda: save_config(self.app.cfg))
+        # 状态机：展示状态与活动状态（工作时段 + 摸鱼），由 _sync_pet_state 折叠
+        self._pet_state = self._activity = ""
 
         self.overrideredirect(True)
         self.attributes("-topmost", True)
@@ -1548,19 +1499,11 @@ class BigFishPet(tk.Toplevel):
         self.configure(bg=MAGIC)
         self.attributes("-transparentcolor", MAGIC)
 
-        # 优先放在主窗左侧，留 10px 间隙，避免主窗遮住桌宠
+        # 优先恢复上次位置；首次打开放主窗左侧 10px，放不下翻右侧
         root_x, root_y = app.root.winfo_x(), app.root.winfo_y()
-        bounds = pet_zoom.monitor_workarea(root_x + WT // 2, root_y + 20)
-        x = root_x - self.W - 10
-        if x < (bounds[0] if bounds else 0) + 8:
-            x = root_x + WT + 10
-        y = root_y + 20
-        if bounds:
-            x, y = pet_zoom.clamp_window_rect(x, y, self.W, self.H, bounds)
-        else:
-            sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
-            x = max(0, min(x, sw - self.W))
-            y = max(0, min(y, sh - self.H - 40))
+        x, y = pet_motion.initial_position(
+            app.cfg, root_x, root_y, WT, self.W, self.H,
+            (self.winfo_screenwidth(), self.winfo_screenheight()))
         self.geometry(f"{self.W}x{self.H}+{x}+{y}")
 
         self.cv = tk.Canvas(self, width=self.W, height=self.H, bg=MAGIC,
@@ -1580,7 +1523,8 @@ class BigFishPet(tk.Toplevel):
         self._frame_base = initial
 
         self.cv.bind("<Button-1>", self._press)
-        self.cv.bind("<B1-Motion>", self._motion)
+        self.cv.bind("<B1-Motion>", self._drag_motion)
+        self.cv.bind("<Double-Button-1>", self._double_press)
         self.cv.bind("<ButtonRelease-1>", self._release)
         self.cv.bind("<Button-3>", self._popup_menu)
 
@@ -1593,7 +1537,8 @@ class BigFishPet(tk.Toplevel):
         self._schedule(random.randint(4000, 8000), self._blink_loop)
         self._schedule(random.randint(15000, 25000), self._idle_chat)
         self._schedule(random.randint(20000, 35000), self._mind_tick)
-        self._schedule(random.randint(*AMBIENT_INTERVAL_MS), self._ambient_action_loop)
+        self._schedule(random.randint(*pet_state.AMBIENT_INTERVAL_MS),
+                       self._ambient_action_loop)
 
     # ---- 帧缓存 / 生命周期 ----
     def _photo(self, key):
@@ -1625,6 +1570,9 @@ class BigFishPet(tk.Toplevel):
         except Exception:
             pass
         self._closed = True
+        motion = getattr(self, "_motion", None)
+        if motion is not None:
+            motion.on_destroy()
         if getattr(self, "_zoom_dirty", False):
             try:
                 save_config(self.app.cfg)
@@ -1693,7 +1641,7 @@ class BigFishPet(tk.Toplevel):
         """右键「动作」子菜单：列出当前皮肤真实可播的动作。"""
         menu = tk.Menu(parent, tearoff=0)
         shown = False
-        for name in ACTION_ORDER:
+        for name in pet_state.ACTION_ORDER:
             if name in self.skin.actions or name in FALLBACK_ACTIONS:
                 menu.add_command(
                     label=ACTION_LABELS.get(name, name),
@@ -1701,7 +1649,7 @@ class BigFishPet(tk.Toplevel):
                         20, lambda: self._play_action(
                             n, force=True, say_quote=True)))
                 shown = True
-        for name in sorted(set(self.skin.actions) - set(ACTION_ORDER)):
+        for name in sorted(set(self.skin.actions) - set(pet_state.ACTION_ORDER)):
             menu.add_command(
                 label=name,
                 command=lambda n=name: self._schedule(
@@ -1714,6 +1662,7 @@ class BigFishPet(tk.Toplevel):
 
     def _popup_menu(self, e):
         """右键：快速切换已安装皮肤，或收起桌宠。"""
+        self._motion.wake()
         import pet_skin
         current = self._current_skin_name()
         menu = tk.Menu(self, tearoff=0)
@@ -1961,6 +1910,7 @@ class BigFishPet(tk.Toplevel):
             pass
         self._schedule_zoom_preview()
         self._schedule_zoom_final()
+        self._motion.wake()
 
     def _schedule_zoom_preview(self):
         if self._zoom_preview_after is not None:
@@ -2131,6 +2081,9 @@ class BigFishPet(tk.Toplevel):
             self._set_frame(base_key)
         self._apply_pos()
         self._update_zoom_rect(x, y)
+        motion = getattr(self, "_motion", None)
+        if motion is not None:
+            motion.on_skin_changed()
 
     def _idle_key(self):
         if self._idle_keys:
@@ -2259,7 +2212,7 @@ class BigFishPet(tk.Toplevel):
             return
         # 先排下一轮，保证被其它动画打断后眨眼仍会继续
         self._schedule(random.randint(4000, 8000), self._blink_loop)
-        if not self.skin.has_blink or self._anim != "idle":
+        if not self.skin.has_blink or self._anim != "idle" or self._motion.asleep:
             return
         token = self._begin("blink")
         idle_key = self._idle_key()
@@ -2282,12 +2235,13 @@ class BigFishPet(tk.Toplevel):
     def _press(self, e):
         self._drag = {"x": e.x_root, "y": e.y_root,
                       "wx": self.winfo_x(), "wy": self.winfo_y(), "moved": False}
+        self._motion.begin_drag()
         try:
             self.cv.focus_set()      # 回退 Tk 滚轮绑定需要焦点
         except tk.TclError:
             pass
 
-    def _motion(self, e):
+    def _drag_motion(self, e):
         if not self._drag:
             return
         dx, dy = e.x_root - self._drag["x"], e.y_root - self._drag["y"]
@@ -2298,20 +2252,31 @@ class BigFishPet(tk.Toplevel):
             ny = self._drag["wy"] + dy
             self.geometry(f"+{nx}+{ny}")
             self._update_zoom_rect(nx, ny)
+            self._motion.sample(nx, ny)
             direction = "run_right" if dx >= 0 else "run_left"
             if direction in self.skin.actions:
                 if self._active_action != direction or self._anim != "action":
                     self._play_action(direction, loop=True, force=True)
 
+    def _double_press(self, e):
+        """双击：标记为弹弓，松手时向上起跳（松手见 _release）。"""
+        self._press(e)
+        self._drag["double"] = True
+
     def _release(self, e):
-        moved = bool(self._drag and self._drag["moved"])
-        self._drag = None
-        if moved:
+        drag, self._drag = self._drag, None
+        if drag and drag["moved"]:
             if self._active_action in ("run_left", "run_right"):
                 self._stop_action()
+            self._motion.end_drag()
             return
         if self._active_action in ("run_left", "run_right"):
             self._stop_action()
+        self._motion.abort_drag()
+        if drag and drag.get("double"):
+            self._motion.slingshot()
+            return
+        self._motion.wake()
         self._press_effect(on_done=self._interact)
 
     # ---- Q 弹按压 ----
@@ -2345,17 +2310,19 @@ class BigFishPet(tk.Toplevel):
         if self._closed:
             return
         # 心智开启时由 _mind_tick 统一控制说话节奏，避免两个定时器抢气泡
-        if not self._mind_config()["enabled"]:
+        if not self._mind_config()["enabled"] and pet_state.allows_chatter(self._pet_state):
             self._say(self._pick_quote())
         self._schedule(random.randint(25000, 45000), self._idle_chat)
 
-    def _pick_quote(self):
-        group = "working"
-        try:
-            group = self.app.quote_group()
-        except Exception:
-            pass
-        pool = list(self.QUOTES.get(group, ())) + list(self.QUOTES.get("common", ()))
+    def _pick_quote(self, group=None, include_common=True):
+        if group is None:
+            group = "working"
+            try:
+                group = self.app.quote_group()
+            except Exception:
+                pass
+        pool = list(pet_state.quote_list(group) if include_common
+                    else pet_state.QUOTES.get(group, ()))
         if not pool:
             return "咕噜咕噜……"
         if self._last_quote and len(pool) > 1:
@@ -2422,6 +2389,7 @@ class BigFishPet(tk.Toplevel):
     def _open_chat(self):
         if self._closed:
             return
+        self._motion.wake()
         dlg = self._chat_dialog
         if dlg is not None and not getattr(dlg, "_closed", True):
             try:
@@ -2702,6 +2670,8 @@ class BigFishPet(tk.Toplevel):
         return normal
 
     def _can_speak_now(self, min_gap_s=MIND_SPEECH_QUIET_S):
+        if not pet_state.allows_chatter(self._pet_state):
+            return False
         try:
             if self.cv.find_withtag("bubble"):
                 return False
@@ -3031,11 +3001,55 @@ class BigFishPet(tk.Toplevel):
             name, self.skin.action_step_ms)
         return max(step_ms, len(keys) * step_ms)
 
-    def _ambient_action_loop(self):
-        """闲置时按当前工作状态随机播一小段动作，保持桌宠有生气。"""
+    def _pet_facts(self):
+        """收集状态机输入：工作时段 / 摸鱼 / 提醒 / 聊天 / 拖拽 / 飞行 / 瞌睡 / 趴着。"""
+        dlg = getattr(self, "_chat_dialog", None)
+        motion = getattr(self, "_motion", None)
+        return pet_state.PetFacts(
+            work_state=getattr(self.app, "_last_state", "working"),
+            moyu=bool(getattr(self.app, "moyu_active", False)),
+            reminder=getattr(self.app, "_reminder_dialog", None) is not None,
+            chat=dlg is not None and not getattr(dlg, "_closed", True),
+            dragging=self._drag is not None,
+            flying=bool(getattr(motion, "_flying", False)),
+            asleep=bool(getattr(motion, "asleep", False)),
+            resting=bool(getattr(motion, "_resting", False)))
+
+    def _sync_pet_state(self):
+        """汇总状态输入并折叠桌宠状态；活动状态切换时触发进入动作 / 摸鱼台词。"""
         if self._closed:
             return
-        self._schedule(random.randint(*AMBIENT_INTERVAL_MS), self._ambient_action_loop)
+        facts = self._pet_facts()
+        activity = pet_state.activity_state(facts)
+        prev_activity = self._activity
+        if (activity == pet_state.MOYU_STATE and activity != prev_activity
+                and not facts.dragging and not facts.flying
+                and (facts.asleep or facts.resting)):
+            self._motion.wake()   # 摸鱼来了：打瞌睡 / 趴着也起来放风
+            facts = self._pet_facts()
+        state = pet_state.fold_state(facts)
+        self._pet_state, self._activity = state, activity
+        if activity != prev_activity and state == activity:
+            self._play_enter_activity(prev_activity, activity)
+
+    def _play_enter_activity(self, prev, state):
+        """活动状态切换：说一句对应台词，再按皮肤可用动作播一次进入动作。"""
+        group = pet_state.enter_quote_group(prev, state)
+        if group:
+            self._say(self._pick_quote(group, include_common=False))
+        if self._drag is not None or self._anim != "idle":
+            return
+        for name in pet_state.enter_actions(prev, state):
+            if self.skin.actions.get(name):
+                self._play_action(name, say_quote=group is None)
+                return
+
+    def _ambient_action_loop(self):
+        """闲置时按当前桌宠状态随机播一小段动作，保持桌宠有生气。"""
+        if self._closed:
+            return
+        self._schedule(random.randint(*pet_state.AMBIENT_INTERVAL_MS),
+                       self._ambient_action_loop)
         if self._anim != "idle" or self._drag is not None:
             return
         try:
@@ -3043,19 +3057,13 @@ class BigFishPet(tk.Toplevel):
                 return
         except tk.TclError:
             return
-        state = getattr(self.app, "_last_state", "working")
-        weights = STATE_ACTION_POOL.get(state, STATE_ACTION_POOL["working"])
-        # 当前状态偏好的动作按权重出现；其余动作各占 1 份，偶尔客串
-        pool = []
-        for name in ACTION_ORDER:
-            if not self.skin.actions.get(name):
-                continue
-            pool += [name] * weights.get(name, RARE_ACTION_WEIGHT)
+        pool = pet_state.ambient_pool(self._pet_state, self.skin.actions)
         if pool:
             name = random.choice(pool)
             # 按目标时长折算完整循环轮数，动作连续播放一段后自然回待机
             cycle_ms = self._action_cycle_ms(name)
-            repeat = max(1, round(random.randint(*AMBIENT_ACTION_MS) / cycle_ms))
+            repeat = max(1, round(random.randint(
+                *pet_state.AMBIENT_ACTION_MS) / cycle_ms))
             try:
                 # 陪伴开启时由 _mind_tick 统一冒话，动作不再抢气泡
                 speak = not self._mind_config()["enabled"]
@@ -3064,9 +3072,10 @@ class BigFishPet(tk.Toplevel):
             self._play_action(name, repeat=repeat, say_quote=speak)
 
     def _on_state_changed(self, old, new):
-        """工作状态切换时只播一次动作；不做持续状态动画。"""
+        """工作时段切换：更新心智并唤醒桌宠；进入动作由状态机在同一 tick 同步触发。"""
         if self._closed:
             return
+        self._motion.wake()
         try:
             now = datetime.now()
             self._mind = pet_mind.apply_state_change(
@@ -3079,15 +3088,10 @@ class BigFishPet(tk.Toplevel):
         self._schedule(
             2500,
             lambda: self._maybe_supplement_pool(datetime.now(), new))
-        if self._drag is not None or self._anim != "idle":
-            return
-        for name in STATE_ENTER_ACTION.get(new, ()):
-            if self.skin.actions.get(name):
-                self._play_action(name, say_quote=True)
-                return
 
     def _react_to_reminder(self, text):
         """健康提醒：说一句并挥手（无挥手帧时用沮丧/按压）。"""
+        self._motion.wake()
         self._note_mind_event("reminder")
         self._say(text, priority=3)
         if self._anim != "idle":
