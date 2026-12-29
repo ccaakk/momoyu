@@ -4,6 +4,7 @@
 import io
 import json
 import os
+import subprocess
 import tempfile
 import unittest
 from unittest import mock
@@ -216,6 +217,28 @@ class InstallTests(unittest.TestCase):
             self.assertEqual([i["id"] for i in listed], [name])
             petdex.uninstall(name, root=root)
             self.assertEqual(petdex.list_installed(root), [])
+
+    @unittest.skipUnless(os.name == "nt", "目录 junction 仅 Windows 可用")
+    def test_uninstall_under_junction_root(self):
+        """root 经过 junction 时 realpath 与 abspath 不同，卸载不应误判越界。"""
+        with tempfile.TemporaryDirectory() as parent:
+            real = os.path.join(parent, "real")
+            os.makedirs(real)
+            link = os.path.join(parent, "link")
+            proc = subprocess.run(["cmd", "/c", "mklink", "/J", link, real],
+                                  capture_output=True)
+            if proc.returncode != 0:
+                self.skipTest("无法创建目录 junction")
+            try:
+                data = self._sheet_bytes()
+                with mock.patch.object(petdex, "_http_get",
+                                       return_value=(data, "image/png")):
+                    name, _ = petdex.install(make_pet(), root=link)
+                self.assertTrue(os.path.isdir(os.path.join(link, name)))
+                petdex.uninstall(name, root=link)
+                self.assertEqual(petdex.list_installed(link), [])
+            finally:
+                os.rmdir(link)
 
     def test_failed_install_leaves_nothing(self):
         with tempfile.TemporaryDirectory() as root:

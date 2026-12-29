@@ -134,6 +134,18 @@ def skins_root(root: str | None = None) -> str:
     return os.path.abspath(base)
 
 
+def _inside(root: str, path: str) -> bool:
+    try:
+        root_real = os.path.realpath(root)
+        path_real = os.path.realpath(path)
+        if os.path.normcase(root_real) == os.path.normcase(path_real):
+            return False
+        return os.path.normcase(os.path.commonpath(
+            [root_real, path_real])) == os.path.normcase(root_real)
+    except ValueError:
+        return False
+
+
 def _check_url(url: str) -> str:
     """只允许 https 且 host 在白名单内，防重定向到任意站点。"""
     parsed = urllib.parse.urlsplit(url)
@@ -335,7 +347,7 @@ def uninstall(skin_id: str, root: str | None = None) -> None:
         raise PetdexError(f"非法的皮肤目录名：{skin_id}")
     base = skins_root(root)
     target = os.path.realpath(os.path.join(base, clean))
-    if os.path.commonpath([base, target]) != base:
+    if not _inside(base, target):
         raise PetdexError("皮肤目录越界，拒绝删除")
     if not os.path.isdir(target):
         return
@@ -618,18 +630,6 @@ def _pet_from_meta(meta: dict[str, Any], source: dict[str, Any],
 
 _UPGRADE_TRIED: set[str] = set()
 _UPGRADE_LOCK = threading.Lock()
-
-
-def _inside(root: str, path: str) -> bool:
-    try:
-        root_real = os.path.realpath(root)
-        path_real = os.path.realpath(path)
-        if os.path.normcase(root_real) == os.path.normcase(path_real):
-            return False
-        return os.path.normcase(os.path.commonpath(
-            [root_real, path_real])) == os.path.normcase(root_real)
-    except ValueError:
-        return False
 
 
 def _upgrade_installed(real_dir: str) -> bool:
