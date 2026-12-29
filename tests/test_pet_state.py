@@ -32,8 +32,16 @@ class NormalizeWorkStateTests(unittest.TestCase):
 class ActivityStateTests(unittest.TestCase):
     def test_constants(self):
         self.assertEqual(pet_state.ACTIVITY_STATES,
-                         pet_state.WORK_STATES + (pet_state.MOYU_STATE,))
+                         pet_state.WORK_STATES + (pet_state.MOYU_STATE,)
+                         + tuple(pet_state.AGENT_ACTIVITY.values()))
         self.assertNotIn(pet_state.MOYU_STATE, pet_state.WORK_STATES)
+        self.assertEqual(pet_state.AGENT_STATES, ("thinking", "working", "waiting", "done"))
+        self.assertEqual(tuple(pet_state.AGENT_ACTIVITY),
+                         pet_state.AGENT_STATES)
+        self.assertEqual(pet_state.WAKE_ACTIVITIES,
+                         ("moyu", "agent_waiting", "agent_done"))
+        self.assertTrue(set(pet_state.WAKE_ACTIVITIES)
+                        <= set(pet_state.ACTIVITY_STATES))
 
     def test_working_with_moyu_is_moyu(self):
         facts = pet_state.PetFacts(work_state="working", moyu=True)
@@ -52,6 +60,24 @@ class ActivityStateTests(unittest.TestCase):
         for state in pet_state.WORK_STATES:
             facts = pet_state.PetFacts(work_state=state)
             self.assertEqual(pet_state.activity_state(facts), state)
+
+    def test_agent_maps_to_agent_activity(self):
+        for agent, activity in pet_state.AGENT_ACTIVITY.items():
+            facts = pet_state.PetFacts(agent=agent)
+            self.assertEqual(pet_state.activity_state(facts), activity)
+
+    def test_agent_overrides_moyu_and_work_state(self):
+        facts = pet_state.PetFacts(work_state="working", moyu=True,
+                                   agent="working")
+        self.assertEqual(pet_state.activity_state(facts), "agent_working")
+        facts = pet_state.PetFacts(work_state="lunch", agent="waiting")
+        self.assertEqual(pet_state.activity_state(facts), "agent_waiting")
+
+    def test_invalid_agent_ignored(self):
+        for bad in (None, "", "agent_done", "bogus", 1, []):
+            facts = pet_state.PetFacts(work_state="after", agent=bad)
+            self.assertEqual(pet_state.activity_state(facts), "after")
+            self.assertEqual(pet_state.normalize_agent(bad), "")
 
 
 class FoldStateTests(unittest.TestCase):
@@ -81,6 +107,14 @@ class FoldStateTests(unittest.TestCase):
         facts = pet_state.PetFacts(work_state="working", moyu=True, resting=True)
         self.assertEqual(pet_state.fold_state(facts), "resting")
 
+    def test_overlay_still_wins_over_agent(self):
+        facts = pet_state.PetFacts(agent="waiting", reminder=True)
+        self.assertEqual(pet_state.fold_state(facts), "reminder")
+        facts = pet_state.PetFacts(agent="working", dragging=True)
+        self.assertEqual(pet_state.fold_state(facts), "dragging")
+        facts = pet_state.PetFacts(agent="working")
+        self.assertEqual(pet_state.fold_state(facts), "agent_working")
+
     def test_no_overlay_shows_activity(self):
         facts = pet_state.PetFacts(work_state="working", moyu=True)
         self.assertEqual(pet_state.fold_state(facts), "moyu")
@@ -107,6 +141,15 @@ class QuoteGroupTests(unittest.TestCase):
     def test_invalid_falls_back(self):
         self.assertEqual(pet_state.quote_group("???", False), "working")
         self.assertEqual(pet_state.quote_group(None, True), "moyu")
+
+    def test_agent_group_wins(self):
+        for agent, group in pet_state.AGENT_ACTIVITY.items():
+            self.assertEqual(
+                pet_state.quote_group("working", True, agent), group)
+            self.assertEqual(pet_state.quote_group("lunch", False, agent), group)
+        self.assertEqual(pet_state.quote_group("working", True, ""), "moyu")
+        self.assertEqual(pet_state.quote_group("working", False, "bogus"),
+                         "working")
 
 
 class AmbientPoolTests(unittest.TestCase):
@@ -158,6 +201,24 @@ class AmbientPoolTests(unittest.TestCase):
         for state, weights in LEGACY_POOLS.items():
             self.assertEqual(pet_state.AMBIENT_POOLS[state], weights)
 
+    def test_agent_pools(self):
+        expected = {
+            "agent_thinking": {"review": 5, "waiting": 3},
+            "agent_working": {"running": 6, "review": 3, "waiting": 2},
+            "agent_waiting": {"waving": 5, "jumping": 3},
+            "agent_done": {"jumping": 4, "waving": 4, "review": 2},
+        }
+        for state, weights in expected.items():
+            self.assertEqual(pet_state.AMBIENT_POOLS[state], weights)
+            pool = pet_state.ambient_pool(state, ALL_ACTIONS)
+            for name, weight in weights.items():
+                self.assertEqual(pool.count(name), weight)
+            # 权重表外的动作按稀有份进池
+            total = sum(weights.values())
+            rare = len(pet_state.ACTION_ORDER) - len(weights)
+            self.assertEqual(len(pool), total + rare)
+            self.assertNotIn(state, pet_state.NO_CHATTER_STATES)
+
 
 class EnterActionsTests(unittest.TestCase):
     def test_into_moyu_is_review(self):
@@ -186,6 +247,22 @@ class EnterActionsTests(unittest.TestCase):
         self.assertEqual(pet_state.enter_actions(None, None), ())
         self.assertEqual(pet_state.enter_actions("working", None), ())
 
+    def test_into_agent_states(self):
+        expected = {
+            "agent_thinking": ("review", "waiting"),
+            "agent_working": ("running", "review"),
+            "agent_waiting": ("waving", "jumping"),
+            "agent_done": ("jumping", "waving"),
+        }
+        for state, actions in expected.items():
+            self.assertEqual(pet_state.enter_actions("working", state), actions)
+            self.assertEqual(pet_state.enter_actions(state, state), ())
+        # 离开 agent 状态不额外播动作表（进 working 仍挥手）
+        self.assertEqual(pet_state.enter_actions("agent_working", "working"),
+                         ("waving",))
+        self.assertEqual(pet_state.enter_actions("agent_done", "lunch"),
+                         ("waiting",))
+
 
 class EnterQuoteGroupTests(unittest.TestCase):
     def test_moyu_enter_and_exit(self):
@@ -199,6 +276,19 @@ class EnterQuoteGroupTests(unittest.TestCase):
                  ("before", "moyu"), ("moyu", "lunch"))
         for pair in pairs:
             self.assertIsNone(pet_state.enter_quote_group(*pair))
+
+    def test_enter_agent_state_speaks(self):
+        for state in pet_state.AGENT_ACTIVITY_STATES:
+            for prev in ("", "working", "moyu", "lunch", "after", "rest"):
+                self.assertEqual(pet_state.enter_quote_group(prev, state), state)
+            # agent 状态之间切换不额外冒话
+            other = "agent_done" if state != "agent_done" else "agent_working"
+            self.assertIsNone(pet_state.enter_quote_group(other, state))
+
+    def test_leaving_agent_state_is_silent(self):
+        for prev in pet_state.AGENT_ACTIVITY_STATES:
+            for state in ("working", "lunch", "after", "rest", "moyu"):
+                self.assertIsNone(pet_state.enter_quote_group(prev, state))
 
 
 class AllowsChatterTests(unittest.TestCase):
@@ -223,6 +313,18 @@ class QuotesTests(unittest.TestCase):
             for moyu in (False, True):
                 group = pet_state.quote_group(work_state, moyu)
                 self.assertIn(group, pet_state.QUOTES)
+        for agent in pet_state.AGENT_STATES + ("bogus", ""):
+            group = pet_state.quote_group("working", False, agent)
+            self.assertIn(group, pet_state.QUOTES)
+
+    def test_agent_quote_groups(self):
+        for state in pet_state.AGENT_ACTIVITY_STATES:
+            pool = pet_state.QUOTES[state]
+            self.assertGreaterEqual(len(pool), 4)
+            self.assertEqual(len(set(pool)), len(pool))
+            self.assertFalse(set(pool) & set(pet_state.QUOTES["common"]))
+            for quote in pool:
+                self.assertIn(quote, pet_state.quote_list(state))
 
     def test_quote_list_merges_common(self):
         merged = pet_state.quote_list("moyu")

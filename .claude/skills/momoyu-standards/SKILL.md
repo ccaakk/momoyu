@@ -32,7 +32,7 @@ description: momoyu 仓库（WorkTimer 摸鱼计时 + AI 桌宠，Python/Tk 桌�
 
 | 文件 | 现状（2026-12-29） |
 | --- | --- |
-| `work_timer.py` | 6440 行 |
+| `work_timer.py` | 5337 行 |
 | `pet_ai.py` | 2228 行 |
 | `pet_mind.py` | 1101 行 |
 | `pet_skin.py` | 1045 行 |
@@ -55,8 +55,8 @@ work_timer.py / *_dialog.py / *_view.py   （UI / 编排）
 当前的纯逻辑模块：`pet_zoom.py`、`rig_model.py`、`stream_pacing.py`、`pet_mind.py`、
 `markdown_lite.py`、`chat_theme.py`、`code_highlight.py`、`pet_ai.py`、`app_update.py`、
 `fitting_room_client.py`、`fitting_room_meta.py`、`atlas_model.py`、`skin_switch.py`、
-`pet_open.py`、`pet_physics.py`、`pet_motion.py`、`pet_state.py`、`config_io.py`、`crash_log.py`、
-`single_instance.py`。
+`pet_open.py`、`pet_physics.py`、`pet_motion.py`、`pet_state.py`、`agent_state.py`、
+`agent_watch.py`、`settings_save.py`、`config_io.py`、`crash_log.py`、`single_instance.py`。
 
 - 新功能只要包含「能算出来、不依赖窗口」的部分，就先把这部分放进纯逻辑模块，再在 UI 层调用它。
 - 模块 docstring 要写明「不依赖 tkinter / Pillow，可离线单测」之类的边界声明。

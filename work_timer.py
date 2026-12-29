@@ -20,11 +20,11 @@ import urllib.request
 import webbrowser
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta
-from tkinter import messagebox, ttk
+from tkinter import messagebox
 
 petdex = None             # 桌宠库依赖 Pillow，延迟到首次打开桌宠库时再导入
 
-import app_update         # 应用内检查更新（纯标准库，仅点击时联网）
+import agent_watch        # AI Agent 状态观察 / 钩子安装（纯逻辑 + 本地文件 IO）
 import chat_theme         # 聊天界面双主题调色板（纯数据）
 import chat_view          # 聊天气泡视图（可选功能，纯 Tk）
 import config_io          # 配置读写：损坏备份 / 原子写（纯标准库）
@@ -37,10 +37,10 @@ import pet_motion         # 桌宠桌面物理：甩抛/弹弓/趴着/打瞌睡/
 import pet_state          # 桌宠状态机：时段/摸鱼/提醒/聊天/拖拽折叠 + 动作池与台词分组（纯逻辑）
 import pet_open           # 打开桌宠：同步 / 占位异步加载（不依赖 Tk）
 import pet_zoom           # 桌宠缩放纯函数 / 滚轮钩子（纯标准库）
+import settings_dialog    # 设置窗口：多页签左侧导航（Tk）
 import single_instance    # Windows 单实例互斥（纯标准库）
 import skin_switch        # 桌宠切皮肤：后台加载 + 原地换皮（不依赖 Tk）
 import stream_pacing      # 流式打字机节奏（纯数值，无 Tk）
-import version            # 应用版本号（唯一来源）
 import zoom_preview       # 桌宠缩放预览缓存（Pillow，不依赖 Tk）
 
 
@@ -113,6 +113,8 @@ DEFAULT_CONFIG = {
     "fitting_room": dict(fitting_room_client.DEFAULT_FITTING_CONFIG),
     # 桌宠心智：心情/好感/内心独白；大部分行为零 token
     "mind": dict(pet_mind.DEFAULT_MIND_CONFIG),
+    # AI Agent 状态联动（默认关；开启后才读取本机 Claude Code 会话文件）
+    "agent_watch": dict(agent_watch.DEFAULT_CONFIG),
 }
 
 # 健康提醒文案：每次随机挑一条
@@ -174,6 +176,7 @@ def load_config():
     cfg["fitting_room"] = fitting_room_client.clean_fitting_config(
         cfg.get("fitting_room"))
     cfg["mind"] = pet_mind.clean_mind_config(cfg.get("mind"))
+    cfg["agent_watch"] = agent_watch.clean_config(cfg.get("agent_watch"))
     cfg["chat_theme"] = chat_theme.normalize_theme_name(cfg.get("chat_theme"))
     cfg["dock_edge"] = validate_dock_edge(cfg.get("dock_edge"))
     cfg["pet_scale"] = pet_zoom.normalize_percent(cfg.get("pet_scale"))
@@ -533,6 +536,10 @@ class FloatingWindow:
         self._skin_warned = False       # 素材缺失提示只弹一次
         self._skin_switch = None        # 切皮肤会话（懒创建，见 apply_skin）
         self._pet_opener = None         # 打开桌宠会话（懒创建，见 toggle_pet）
+        self._agent_state = ""          # 最近一次轮询到的 AI Agent 状态（""=未检测）
+        self._settings_tab = "work"     # 设置窗口上次所在页签
+        self._agent_watch = agent_watch.AgentWatcher(
+            os.path.dirname(CONFIG_PATH), cfg=lambda: self.cfg.get("agent_watch"))
 
         # 健康提醒（运行时状态，不写入配置）
         self._reminder_dialog = None     # 当前提醒弹窗，保证同时只有一个
@@ -810,8 +817,9 @@ class FloatingWindow:
         return self._skin_switch.apply(name, on_done)
 
     def quote_group(self):
-        """按当前工作状态与摸鱼检测挑选语录分组；未知状态回退到 working。"""
-        return pet_state.quote_group(self._last_state, self.moyu_active)
+        """按工作状态、摸鱼检测与 AI Agent 联动状态挑选语录分组；未知状态回退到 working。"""
+        return pet_state.quote_group(self._last_state, self.moyu_active,
+                                     self._agent_state)
 
     def _month_commissions(self, month):
         """某月（YYYY-MM）提成合计。"""
@@ -1187,6 +1195,7 @@ class FloatingWindow:
         prev_state = self._last_state
         state, _ = self.calc.state(now_min, workday)
         self._last_state = state
+        self._agent_state = self._agent_watch.poll()   # 永不抛异常；未启用恒为 ""
         if state != prev_state and self.pet is not None \
                 and not getattr(self.pet, "_closed", True):
             try:
@@ -1312,7 +1321,17 @@ class FloatingWindow:
 
     # ---- 设置窗口 ----
     def _open_settings(self):
-        SettingsDialog(self)
+        """打开设置窗口；已打开时只唤起，避免多个入口重复开窗。"""
+        for win in self.root.winfo_children():
+            if isinstance(win, settings_dialog.SettingsDialog):
+                try:
+                    win.deiconify()
+                    win.lift()
+                    win.focus_force()
+                except tk.TclError:
+                    pass
+                return
+        settings_dialog.SettingsDialog(self)
 
     def _open_petdex(self):
         """打开桌宠库；已打开时只唤起，避免多个入口重复开窗。"""
@@ -1695,6 +1714,10 @@ class BigFishPet(tk.Toplevel):
             label="试衣间桌宠…",
             command=lambda: self.app.root.after(
                 20, self.app._open_fitting_room))
+        menu.add_command(
+            label="AI Agent 联动…",
+            command=lambda: self.app.root.after(
+                20, lambda: settings_dialog.SettingsDialog(self.app, tab="agent")))
         menu.add_cascade(label="动作", menu=self._build_action_menu(menu))
         ready = pet_ai.is_ai_ready(self.app.cfg.get("ai"))
         dlg = getattr(self, "_chat_dialog", None)
@@ -3002,7 +3025,7 @@ class BigFishPet(tk.Toplevel):
         return max(step_ms, len(keys) * step_ms)
 
     def _pet_facts(self):
-        """收集状态机输入：工作时段 / 摸鱼 / 提醒 / 聊天 / 拖拽 / 飞行 / 瞌睡 / 趴着。"""
+        """收集状态机输入：工作时段 / 摸鱼 / AI Agent / 提醒 / 聊天 / 拖拽 / 飞行 / 瞌睡 / 趴着。"""
         dlg = getattr(self, "_chat_dialog", None)
         motion = getattr(self, "_motion", None)
         return pet_state.PetFacts(
@@ -3013,7 +3036,8 @@ class BigFishPet(tk.Toplevel):
             dragging=self._drag is not None,
             flying=bool(getattr(motion, "_flying", False)),
             asleep=bool(getattr(motion, "asleep", False)),
-            resting=bool(getattr(motion, "_resting", False)))
+            resting=bool(getattr(motion, "_resting", False)),
+            agent=getattr(self.app, "_agent_state", ""))
 
     def _sync_pet_state(self):
         """汇总状态输入并折叠桌宠状态；活动状态切换时触发进入动作 / 摸鱼台词。"""
@@ -3022,10 +3046,10 @@ class BigFishPet(tk.Toplevel):
         facts = self._pet_facts()
         activity = pet_state.activity_state(facts)
         prev_activity = self._activity
-        if (activity == pet_state.MOYU_STATE and activity != prev_activity
+        if (activity in pet_state.WAKE_ACTIVITIES and activity != prev_activity
                 and not facts.dragging and not facts.flying
                 and (facts.asleep or facts.resting)):
-            self._motion.wake()   # 摸鱼来了：打瞌睡 / 趴着也起来放风
+            self._motion.wake()   # 摸鱼 / 等待确认 / 刚完成来了：打瞌睡也起来
             facts = self._pet_facts()
         state = pet_state.fold_state(facts)
         self._pet_state, self._activity = state, activity
@@ -4385,1133 +4409,6 @@ class PetChatDialog(tk.Toplevel):
             super().destroy()
         except tk.TclError:
             pass
-
-
-class SettingsDialog(tk.Toplevel):
-    def __init__(self, app: FloatingWindow):
-        super().__init__(app.root)
-        self.app = app
-        self._updating = False   # 防 trace 递归：写折算值时抑制回调
-        c = app.cfg
-
-        self.title("WorkTimer 设置")
-        self.configure(bg=BG, padx=16, pady=12)
-        self.resizable(False, False)
-        self.transient(app.root)
-        self.attributes("-topmost", True)
-        self.grab_set()
-
-        # 深色单选按钮样式（Radiobutton 无弹出层，不受 grab_set 影响）
-        rstyle = ttk.Style(self)
-        rstyle.theme_use("clam")
-        rstyle.configure("wt.TRadiobutton", background=BG, foreground=FG,
-                         focuscolor=BG, font=("Microsoft YaHei UI", 9))
-        rstyle.map("wt.TRadiobutton",
-                   background=[("active", BG)],
-                   foreground=[("active", ACCENT), ("selected", ACCENT)])
-
-        # 固定窗口大小；内容超出时用滚轮 / 滚动条查看
-        sc_w, sc_h = self.winfo_screenwidth(), self.winfo_screenheight()
-        self.geometry(f"{min(560, sc_w - 80)}x{min(720, sc_h - 120)}")
-        scroll_host = tk.Frame(self, bg=BG)
-        scroll_host.pack(fill="both", expand=True)
-        self._canvas = tk.Canvas(scroll_host, bg=BG, highlightthickness=0,
-                                 bd=0)
-        self._canvas.pack(side="left", fill="both", expand=True)
-        vbar = tk.Scrollbar(scroll_host, orient="vertical",
-                            command=self._canvas.yview)
-        vbar.pack(side="right", fill="y")
-        self._canvas.configure(yscrollcommand=vbar.set)
-        body = tk.Frame(self._canvas, bg=BG)
-        self._body_window = self._canvas.create_window(
-            (0, 0), window=body, anchor="nw")
-        body.bind("<Configure>", lambda _e: self._canvas.configure(
-            scrollregion=self._canvas.bbox("all")))
-        self._canvas.bind("<Configure>", lambda e: self._canvas.itemconfigure(
-            self._body_window, width=e.width))
-
-        def row(label):
-            f = tk.Frame(body, bg=BG)
-            f.pack(fill="x", pady=3)
-            tk.Label(f, text=label, fg=FG, bg=BG, width=14, anchor="w",
-                     font=("Microsoft YaHei UI", 9)).pack(side="left")
-            return f
-
-        def airow(label):
-            """AI 区行距更紧凑，避免设置窗口在小屏上被截断。"""
-            f = tk.Frame(body, bg=BG)
-            f.pack(fill="x", pady=1)
-            tk.Label(f, text=label, fg=FG, bg=BG, width=14, anchor="w",
-                     font=("Microsoft YaHei UI", 9)).pack(side="left")
-            return f
-
-        def radios(parent, var, values):
-            for text in values:
-                ttk.Radiobutton(parent, text=text, variable=var, value=text,
-                                style="wt.TRadiobutton").pack(side="left", padx=(0, 14))
-
-        def section(title, divider=True):
-            """统一的大分组标题；返回标题 Frame，便于在右侧追加控件。"""
-            if divider:
-                tk.Frame(body, bg="#3a4048",
-                         height=1).pack(fill="x", pady=(8, 6))
-            head = tk.Frame(body, bg=BG)
-            head.pack(fill="x")
-            tk.Label(head, text=title, fg=ACCENT, bg=BG,
-                     font=("Microsoft YaHei UI", 10, "bold")).pack(side="left")
-            return head
-
-        # ---- 工作时间 ----
-        section("工作时间", divider=False)
-
-        # 休息制度（单选按钮，替代无法与 grab 共存的 Combobox）
-        def weekend_text(cfg):
-            if cfg.get("weekend_mode") != "single":
-                return "双休"
-            return "单休（休周六）" if cfg.get("rest_day") == "sat" else "单休（休周日）"
-
-        f = row("休息制度")
-        self.weekend_var = tk.StringVar(value=weekend_text(c))
-        radios(f, self.weekend_var, ["双休", "单休（休周日）", "单休（休周六）"])
-
-        f = row("上班时间")
-        self.start_var = tk.StringVar(value=c["work_start"])
-        tk.Entry(f, textvariable=self.start_var, width=20, bg="#2a2f38", fg=FG,
-                 insertbackground=FG, relief="flat").pack(side="left")
-
-        f = row("下班时间")
-        self.end_var = tk.StringVar(value=c["work_end"])
-        tk.Entry(f, textvariable=self.end_var, width=20, bg="#2a2f38", fg=FG,
-                 insertbackground=FG, relief="flat").pack(side="left")
-
-        f = row("午休开始 ~ 结束")
-        lf = tk.Frame(f, bg=BG)
-        lf.pack(side="left")
-        self.lunch1_var = tk.StringVar(value=c["lunch_start"])
-        self.lunch2_var = tk.StringVar(value=c["lunch_end"])
-        tk.Entry(lf, textvariable=self.lunch1_var, width=8, bg="#2a2f38", fg=FG,
-                 insertbackground=FG, relief="flat").pack(side="left")
-        tk.Label(lf, text="  ~  ", fg=GRAY, bg=BG).pack(side="left")
-        tk.Entry(lf, textvariable=self.lunch2_var, width=8, bg="#2a2f38", fg=FG,
-                 insertbackground=FG, relief="flat").pack(side="left")
-
-        # ---- 薪资统计 ----
-        section("薪资统计")
-
-        # 薪资模式
-        f = row("薪资模式")
-        self.mode_var = tk.StringVar(value="月薪" if c["pay_mode"] == "monthly" else "时薪")
-        radios(f, self.mode_var, ["月薪", "时薪"])
-
-        f = row("月薪（元/月）")
-        self.monthly_var = tk.StringVar(value=str(c["monthly_salary"]))
-        self.monthly_entry = tk.Entry(f, textvariable=self.monthly_var, width=20,
-                                      bg="#2a2f38", fg=FG, insertbackground=FG,
-                                      readonlybackground="#2a2f38",
-                                      relief="flat")
-        self.monthly_entry.pack(side="left")
-
-        f = row("时薪（元/小时）")
-        self.hourly_var = tk.StringVar(value=str(c["hourly_salary"]))
-        self.hourly_entry = tk.Entry(f, textvariable=self.hourly_var, width=20,
-                                     bg="#2a2f38", fg=FG, insertbackground=FG,
-                                     readonlybackground="#2a2f38",
-                                     relief="flat")
-        self.hourly_entry.pack(side="left")
-
-        f = row("发薪日（每月）")
-        self.payday_var = tk.StringVar(value=str(c.get("payday", 15)))
-        tk.Spinbox(f, from_=1, to=31, textvariable=self.payday_var, width=5,
-                   bg="#2a2f38", fg=FG, buttonbackground="#3a4048",
-                   insertbackground=FG, relief="flat").pack(side="left")
-        tk.Label(f, text=" 日（小月自动取月末）", fg=GRAY, bg=BG,
-                 font=("Microsoft YaHei UI", 8)).pack(side="left")
-
-        self.api_var = tk.BooleanVar(value=bool(c["use_holiday_api"]))
-        tk.Checkbutton(body, text="启用节假日 API（自动判断工作日/调休/节假日）",
-                       variable=self.api_var, fg=FG, bg=BG, selectcolor="#2a2f38",
-                       activebackground=BG, activeforeground=FG,
-                       font=("Microsoft YaHei UI", 9)).pack(anchor="w", pady=(4, 2))
-
-        self.tip_lbl = tk.Label(body, fg=GRAY, bg=BG, font=("Microsoft YaHei UI", 8),
-                                justify="left", anchor="w", text="")
-        self.tip_lbl.pack(anchor="w", pady=(0, 2))
-        self._sync_mode_fields()
-        # 时间/制度/薪资字段变动时刷新提示里的有效时薪
-        for var in (self.start_var, self.end_var, self.lunch1_var, self.lunch2_var,
-                    self.weekend_var, self.monthly_var, self.hourly_var):
-            var.trace_add("write", lambda *_: self._update_tip())
-        self.mode_var.trace_add("write", lambda *_: self._sync_mode_fields())
-
-        # ---- 桌宠陪伴（本地为主，AI 只用于素材池与低频情绪反馈）----
-        section("桌宠陪伴（大部分行为不消耗 Token）")
-        mind_cfg = pet_mind.clean_mind_config(c.get("mind"))
-        self.mind_enabled_var = tk.BooleanVar(value=bool(mind_cfg["enabled"]))
-        tk.Checkbutton(body, text="启用陪伴（心情 / 好感 / 碎碎念）",
-                       variable=self.mind_enabled_var, fg=FG, bg=BG,
-                       selectcolor="#2a2f38", activebackground=BG,
-                       activeforeground=FG,
-                       font=("Microsoft YaHei UI", 9)).pack(
-                           anchor="w", pady=(2, 0))
-
-        f = row("碎碎念")
-        self.mind_thought_interval_var = tk.StringVar(
-            value=str(mind_cfg["thought_interval_s"]))
-        tk.Spinbox(f, from_=pet_mind.THOUGHT_INTERVAL_MIN_S,
-                   to=pet_mind.THOUGHT_INTERVAL_MAX_S,
-                   textvariable=self.mind_thought_interval_var,
-                   width=5, bg="#2a2f38", fg=FG, buttonbackground="#3a4048",
-                   insertbackground=FG, relief="flat").pack(side="left")
-        tk.Label(f, text=" 秒一次（10~3600）", fg=GRAY, bg=BG,
-                 font=("Microsoft YaHei UI", 8)).pack(side="left")
-
-        # 监控管理（健康提醒）
-        f = row("监控管理")
-        self.reminder_var = tk.BooleanVar(value=bool(c.get("reminder_enabled", True)))
-        tk.Checkbutton(f, text="健康提醒：每", variable=self.reminder_var, fg=FG, bg=BG,
-                       selectcolor="#2a2f38", activebackground=BG,
-                       activeforeground=FG,
-                       font=("Microsoft YaHei UI", 9)).pack(side="left")
-        self.reminder_interval_var = tk.StringVar(
-            value=str(c.get("reminder_interval_min", 60)))
-        tk.Spinbox(f, from_=5, to=240, textvariable=self.reminder_interval_var,
-                   width=5, bg="#2a2f38", fg=FG, buttonbackground="#3a4048",
-                   insertbackground=FG, relief="flat").pack(side="left")
-        tk.Label(f, text=" 分钟（仅上班时段）", fg=GRAY, bg=BG,
-                 font=("Microsoft YaHei UI", 8)).pack(side="left")
-
-        self.mind_heartbeat_var = tk.BooleanVar(
-            value=bool(mind_cfg["ai_heartbeat_enabled"]))
-        tk.Checkbutton(body, text="启用低频 AI 情绪反馈（仅长时间空闲，每次 ≤120 tokens）",
-                       variable=self.mind_heartbeat_var, fg=FG, bg=BG,
-                       selectcolor="#2a2f38", activebackground=BG,
-                       activeforeground=FG,
-                       font=("Microsoft YaHei UI", 9)).pack(anchor="w")
-
-        f = airow("情绪反馈")
-        self.mind_heartbeat_day_var = tk.StringVar(
-            value=str(mind_cfg["heartbeat_per_day"]))
-        tk.Spinbox(f, from_=0, to=10, textvariable=self.mind_heartbeat_day_var,
-                   width=3, bg="#2a2f38", fg=FG, buttonbackground="#3a4048",
-                   insertbackground=FG, relief="flat").pack(side="left")
-        tk.Label(f, text="次/天 · 空闲", fg=GRAY, bg=BG,
-                 font=("Microsoft YaHei UI", 8)).pack(side="left", padx=(4, 0))
-        self.mind_idle_var = tk.StringVar(
-            value=str(mind_cfg["heartbeat_idle_min"]))
-        tk.Spinbox(f, from_=1, to=60, textvariable=self.mind_idle_var,
-                   width=3, bg="#2a2f38", fg=FG, buttonbackground="#3a4048",
-                   insertbackground=FG, relief="flat").pack(side="left")
-        tk.Label(f, text="分钟后 · 安静时段", fg=GRAY, bg=BG,
-                 font=("Microsoft YaHei UI", 8)).pack(side="left", padx=(4, 0))
-        self.mind_quiet_start_var = tk.StringVar(
-            value=mind_cfg["quiet_start"])
-        tk.Entry(f, textvariable=self.mind_quiet_start_var, width=6,
-                 bg="#2a2f38", fg=FG, insertbackground=FG,
-                 relief="flat").pack(side="left")
-        tk.Label(f, text="-", fg=GRAY, bg=BG).pack(side="left", padx=2)
-        self.mind_quiet_end_var = tk.StringVar(value=mind_cfg["quiet_end"])
-        tk.Entry(f, textvariable=self.mind_quiet_end_var, width=6,
-                 bg="#2a2f38", fg=FG, insertbackground=FG,
-                 relief="flat").pack(side="left")
-
-        self.mind_supplement_var = tk.BooleanVar(
-            value=bool(mind_cfg["auto_pool_supplement"]))
-        tk.Checkbutton(
-            body, text="碎碎念不足时自动补充（每个时段独立冷却，用完后复用已用碎碎念）",
-            variable=self.mind_supplement_var, fg=FG, bg=BG,
-            selectcolor="#2a2f38", activebackground=BG,
-            activeforeground=FG,
-            font=("Microsoft YaHei UI", 9)).pack(anchor="w")
-        f = airow("补充冷却")
-        self.mind_pool_cooldown_var = tk.StringVar(
-            value=str(mind_cfg["pool_cooldown_min"]))
-        tk.Spinbox(f, from_=5, to=180,
-                   textvariable=self.mind_pool_cooldown_var,
-                   width=4, bg="#2a2f38", fg=FG, buttonbackground="#3a4048",
-                   insertbackground=FG, relief="flat").pack(side="left")
-        tk.Label(f, text="分钟/每个时段 · 每次约 1.2k tokens", fg=GRAY, bg=BG,
-                 font=("Microsoft YaHei UI", 8)).pack(side="left", padx=(4, 0))
-
-        f = tk.Frame(body, bg=BG)
-        f.pack(fill="x", pady=(4, 0))
-        pet_open = pet_window_open(self.app)
-        self.mind_pool_btn = tk.Button(
-            f, text="生成碎碎念…", width=14, relief="flat",
-            bg="#3a4048", fg=FG, command=self._generate_mind_pool)
-        self.mind_pool_btn.pack(side="left")
-        if not pet_open:
-            self.mind_pool_btn.config(state="disabled")
-        self.mind_reset_btn = tk.Button(
-            f, text="重置心情/好感", width=11, relief="flat",
-            bg="#3a4048", fg=FG, command=self._reset_mind_state)
-        self.mind_reset_btn.pack(side="left", padx=(6, 0))
-        self.mind_status_lbl = tk.Label(
-            f, text="", fg=GRAY, bg=BG, font=("Microsoft YaHei UI", 8))
-        self.mind_status_lbl.pack(side="left", padx=(8, 0))
-        if not pet_open:
-            self.mind_status_lbl.config(
-                text="桌宠未打开，打开桌宠后才能生成碎碎念")
-        self._mind_queue = queue.Queue()
-        self._mind_poll = None
-        self._mind_busy = False
-
-        tk.Label(body, text="碎碎念按角色存入未用池，说过的进入已用回收池；"
-                            "保留 30 天、各最多 400 条；未用碎碎念不足时只补充"
-                            "当前时段 + common（每次 10 条），每个时段独立冷却；"
-                            "用完后按最久未用顺序复用，最后使用内置台词。"
-                            "情绪反馈每次 ≤120 tokens；其余全部本地完成。",
-                 fg=GRAY, bg=BG, wraplength=430, justify="left",
-                 font=("Microsoft YaHei UI", 8)).pack(anchor="w", pady=(2, 6))
-
-        # ---- AI 接入（可选，OpenAI 兼容）----
-        head = section("AI 接入（可选）")
-        ai = pet_ai.clean_ai_config(c.get("ai"))
-        self.ai_enabled_var = tk.BooleanVar(value=bool(ai["enabled"]))
-        self.ai_enabled_chk = tk.Checkbutton(
-            head, text="启用 AI（总开关）", variable=self.ai_enabled_var,
-            command=self._refresh_ai_edit_state, fg=FG, bg=BG,
-            selectcolor="#2a2f38", activebackground=BG,
-            activeforeground=FG, font=("Microsoft YaHei UI", 9))
-        self.ai_enabled_chk.pack(side="right")
-
-        f = airow("服务预设")
-        self.ai_provider_var = tk.StringVar(value=ai["provider"])
-        self.ai_preset_btn = tk.Menubutton(
-            f, text="", width=18, bg="#2a2f38", fg=FG,
-            activebackground="#3a4048", activeforeground=FG, relief="flat",
-            font=("Microsoft YaHei UI", 9))
-        preset_menu = tk.Menu(self.ai_preset_btn, tearoff=0)
-        for preset in pet_ai.provider_presets():
-            preset_menu.add_command(
-                label=preset.name,
-                command=lambda p=preset: self._apply_ai_preset(p))
-        self.ai_preset_btn.config(menu=preset_menu)
-        self.ai_preset_btn.pack(side="left")
-        self.ai_doc_btn = tk.Button(
-            f, text="文档", width=5, relief="flat", bg="#3a4048", fg=FG,
-            command=self._open_ai_docs)
-        self.ai_doc_btn.pack(side="left", padx=(6, 0))
-
-        f = airow("接口地址")
-        self.ai_base_var = tk.StringVar(value=ai["base_url"])
-        self.ai_base_entry = tk.Entry(
-            f, textvariable=self.ai_base_var, width=42, bg="#2a2f38", fg=FG,
-            insertbackground=FG, relief="flat")
-        self.ai_base_entry.pack(side="left")
-
-        f = airow("模型")
-        self.ai_model_var = tk.StringVar(value=ai["model"])
-        self.ai_model_entry = tk.Entry(
-            f, textvariable=self.ai_model_var, width=28, bg="#2a2f38", fg=FG,
-            insertbackground=FG, relief="flat")
-        self.ai_model_entry.pack(side="left")
-        self.ai_model_hint = tk.Label(
-            f, text="", fg=GRAY, bg=BG, font=("Microsoft YaHei UI", 8))
-        self.ai_model_hint.pack(side="left", padx=(6, 0))
-
-        f = airow("API Key")
-        self.ai_key_var = tk.StringVar(value=ai["api_key"])
-        self.ai_key_entry = tk.Entry(
-            f, textvariable=self.ai_key_var, width=28, show="*", bg="#2a2f38",
-            fg=FG, insertbackground=FG, relief="flat")
-        self.ai_key_entry.pack(side="left")
-        self.ai_key_show_var = tk.BooleanVar(value=False)
-        self.ai_key_show_chk = tk.Checkbutton(
-            f, text="显示", variable=self.ai_key_show_var,
-            command=self._toggle_ai_key, fg=FG, bg=BG,
-            selectcolor="#2a2f38", activebackground=BG,
-            activeforeground=FG, font=("Microsoft YaHei UI", 8))
-        self.ai_key_show_chk.pack(side="left", padx=(6, 0))
-
-        f = airow("回复长度")
-        self.ai_reply_length_var = tk.StringVar(value=ai["chat_reply_length"])
-        self.ai_reply_btn = tk.Menubutton(
-            f, text="", width=8, bg="#2a2f38", fg=FG,
-            activebackground="#3a4048", activeforeground=FG, relief="flat",
-            font=("Microsoft YaHei UI", 9))
-        reply_menu = tk.Menu(self.ai_reply_btn, tearoff=0)
-        for key in pet_ai.CHAT_REPLY_LENGTHS:
-            reply_menu.add_command(
-                label=pet_ai.CHAT_REPLY_LENGTH_LABELS[key],
-                command=lambda k=key: self._set_ai_reply_length(k))
-        self.ai_reply_btn.config(menu=reply_menu)
-        self.ai_reply_btn.pack(side="left")
-        tk.Label(f, text="短 2~4 句 / 适中 150~400 字 / 详细 400~900 字",
-                 fg=GRAY, bg=BG,
-                 font=("Microsoft YaHei UI", 8)).pack(side="left", padx=(6, 0))
-        self._set_ai_reply_length(ai["chat_reply_length"])
-
-        f = tk.Frame(body, bg=BG)
-        f.pack(fill="x", pady=(4, 0))
-        tk.Label(f, text="超时", fg=FG, bg=BG,
-                 font=("Microsoft YaHei UI", 9)).pack(side="left")
-        self.ai_timeout_var = tk.StringVar(value=str(ai["timeout_s"]))
-        self.ai_timeout_spin = tk.Spinbox(
-            f, from_=5, to=60, textvariable=self.ai_timeout_var, width=4,
-            bg="#2a2f38", fg=FG, buttonbackground="#3a4048",
-            insertbackground=FG, relief="flat")
-        self.ai_timeout_spin.pack(side="left", padx=(4, 0))
-        tk.Label(f, text="秒", fg=GRAY, bg=BG,
-                 font=("Microsoft YaHei UI", 8)).pack(side="left", padx=(2, 8))
-        self.ai_test_btn = tk.Button(
-            f, text="测试连接", width=8, relief="flat", bg="#3a4048", fg=FG,
-            command=self._test_ai)
-        self.ai_test_btn.pack(side="left")
-        self.ai_test_lbl = tk.Label(
-            f, text="", fg=GRAY, bg=BG, font=("Microsoft YaHei UI", 8))
-        self.ai_test_lbl.pack(side="left", padx=(8, 0))
-
-        tk.Label(body, text="API Key 以明文保存在本机 worktimer_config.json；"
-                            "建议使用专用 Key，或用环境变量 WORKTIMER_AI_API_KEY 覆盖。",
-                 fg=GRAY, bg=BG, wraplength=430, justify="left",
-                 font=("Microsoft YaHei UI", 8)).pack(anchor="w", pady=(2, 6))
-
-        self._ai_queue = queue.Queue()
-        self._ai_test_poll = None
-        self._ai_testing = False
-        self._ai_edit_widgets = [
-            self.ai_preset_btn, self.ai_doc_btn,
-            self.ai_base_entry, self.ai_model_entry,
-            self.ai_key_entry, self.ai_key_show_chk,
-            self.ai_reply_btn, self.ai_timeout_spin, self.ai_test_btn,
-        ]
-        self._apply_ai_preset(
-            pet_ai.preset_by_id(ai["provider"]), reset_base=False,
-            set_model=False)
-        self._refresh_ai_edit_state()
-
-        # ---- 试衣间桌宠（可选）----
-        section("试衣间桌宠（可选）")
-        fit = fitting_room_client.clean_fitting_config(c.get("fitting_room"))
-        f = airow("服务器地址")
-        self.fitting_base_var = tk.StringVar(value=fit["base_url"])
-        self.fitting_base_entry = tk.Entry(
-            f, textvariable=self.fitting_base_var, width=42, bg="#2a2f38",
-            fg=FG, insertbackground=FG, relief="flat")
-        self.fitting_base_entry.pack(side="left")
-
-        f = airow("个人令牌")
-        self.fitting_token_var = tk.StringVar(value=fit["token"])
-        self.fitting_token_entry = tk.Entry(
-            f, textvariable=self.fitting_token_var, width=28, show="*",
-            bg="#2a2f38", fg=FG, insertbackground=FG, relief="flat")
-        self.fitting_token_entry.pack(side="left")
-        self.fitting_token_show_var = tk.BooleanVar(value=False)
-        tk.Checkbutton(
-            f, text="显示", variable=self.fitting_token_show_var,
-            command=self._toggle_fitting_token, fg=FG, bg=BG,
-            selectcolor="#2a2f38", activebackground=BG,
-            activeforeground=FG, font=("Microsoft YaHei UI", 8)).pack(
-                side="left", padx=(6, 0))
-
-        f = tk.Frame(body, bg=BG)
-        f.pack(fill="x", pady=(4, 0))
-        self.fitting_page_btn = tk.Button(
-            f, text="打开桌宠页", width=10, relief="flat", bg="#3a4048",
-            fg=FG, command=self._open_fitting_page)
-        self.fitting_page_btn.pack(side="left")
-        self.fitting_test_btn = tk.Button(
-            f, text="测试连接", width=8, relief="flat", bg="#3a4048",
-            fg=FG, command=self._test_fitting)
-        self.fitting_test_btn.pack(side="left", padx=(6, 0))
-        self.fitting_list_btn = tk.Button(
-            f, text="刷新皮肤列表", width=11, relief="flat", bg="#3a4048",
-            fg=FG, command=self._open_fitting_list)
-        self.fitting_list_btn.pack(side="left", padx=(6, 0))
-        self.fitting_test_lbl = tk.Label(
-            f, text="", fg=GRAY, bg=BG, font=("Microsoft YaHei UI", 8))
-        self.fitting_test_lbl.pack(side="left", padx=(8, 0))
-
-        tk.Label(body, text="在网页「桌宠」页生成个人令牌后粘贴到这里；"
-                            "令牌以明文保存在本机 worktimer_config.json，"
-                            "可用环境变量 WORKTIMER_FITTING_TOKEN 覆盖。"
-                            "只在测试连接、刷新列表、下载皮肤时访问试衣间。",
-                 fg=GRAY, bg=BG, wraplength=430, justify="left",
-                 font=("Microsoft YaHei UI", 8)).pack(anchor="w", pady=(2, 6))
-
-        self._fitting_queue = queue.Queue()
-        self._fitting_poll = None
-        self._fitting_testing = False
-
-        # ---- 版本与更新 ----
-        section("版本与更新")
-        f = row("当前版本")
-        tk.Label(f, text=f"v{version.APP_VERSION}", fg=FG, bg=BG,
-                 font=("Microsoft YaHei UI", 9)).pack(side="left")
-        self.update_btn = tk.Button(
-            f, text="检查更新", width=8, relief="flat", bg="#3a4048", fg=FG,
-            command=self._check_update)
-        self.update_btn.pack(side="left", padx=(8, 0))
-        self.update_lbl = tk.Label(
-            f, text="", fg=GRAY, bg=BG, font=("Microsoft YaHei UI", 8))
-        self.update_lbl.pack(side="left", padx=(8, 0))
-        self._update_queue = queue.Queue()
-        self._update_poll = None
-        self._update_checking = False
-        tk.Label(body, text="通过 npm 安装：更新请运行 momoyu update 或 "
-                            "npm install -g momoyu@latest；重新安装/修复：momoyu reinstall。",
-                 fg=GRAY, bg=BG, wraplength=430, justify="left",
-                 font=("Microsoft YaHei UI", 8)).pack(anchor="w", pady=(2, 6))
-
-        tk.Label(body, text="小提示：左键拖动移动窗口，双击临时隐身，右键打开本菜单。"
-                            "桌宠上按住 Ctrl 滚轮可缩放。",
-                 fg=GRAY, bg=BG, font=("Microsoft YaHei UI", 8)).pack(anchor="w", pady=(0, 8))
-
-        def _bind_wheel(widget):
-            widget.bind("<MouseWheel>", self._on_settings_wheel)
-            for child in widget.winfo_children():
-                _bind_wheel(child)
-
-        _bind_wheel(body)
-        self._canvas.bind("<MouseWheel>", self._on_settings_wheel)
-
-        btns = tk.Frame(self, bg=BG)
-        btns.pack(fill="x")
-        tk.Button(btns, text="保存", width=8, command=self._save,
-                  bg=ACCENT, fg="#111", relief="flat", font=("Microsoft YaHei UI", 9, "bold")
-                  ).pack(side="right")
-        tk.Button(btns, text="取消", width=8, command=self.destroy,
-                  bg="#3a4048", fg=FG, relief="flat").pack(side="right", padx=8)
-
-        self.update_idletasks()
-        x = app.root.winfo_x() + 40
-        y = app.root.winfo_y() + 40
-        self.geometry(f"+{x}+{y}")
-
-    def _sync_mode_fields(self):
-        """按模式切可编辑性：不生效的框只读显示折算值，指针提示不可编辑。"""
-        hourly_mode = self.mode_var.get() == "时薪"
-        ro_entry = self.monthly_entry if hourly_mode else self.hourly_entry
-        rw_entry = self.hourly_entry if hourly_mode else self.monthly_entry
-        rw_entry.config(state="normal", cursor="")
-        ro_entry.config(state="readonly")
-        for name in ("no", "X_cursor"):
-            try:
-                ro_entry.config(cursor=name)
-                break
-            except tk.TclError:
-                continue
-        self._update_tip()
-
-    def _update_tip(self):
-        if self._updating:
-            return
-        self._updating = True
-        try:
-            start = parse_hhmm(self.start_var.get(), -1)
-            end = parse_hhmm(self.end_var.get(), -1)
-            l1 = parse_hhmm(self.lunch1_var.get(), -1)
-            l2 = parse_hhmm(self.lunch2_var.get(), -1)
-            dpm = days_per_month("single" if "单休" in self.weekend_var.get() else "double")
-            if start < 0 or end < 0 or end <= start:
-                hours = 8.0  # 时间未填合法时按标准 8 小时折算，与 PayCalculator 一致
-                time_txt = f"月计薪 {dpm:.2f} 天；上下班时间可自由填写，支持非 8 小时制（格式 HH:MM）"
-            else:
-                lunch = max(0, min(end, l2) - max(start, l1)) if l1 >= 0 and l2 > l1 else 0
-                hours = (end - start - lunch) / 60
-                time_txt = f"月计薪 {dpm:.2f} 天，每日净工作 {hours:.2f} 小时"
-            if hours <= 0:
-                hours = 8.0
-            # 不生效的框实时填入折算值（保存时一并落盘，切模式后数字一致）
-            if self.mode_var.get() == "时薪":
-                eff = self._to_float(self.hourly_var.get(), 0)
-                self.monthly_var.set(f"{eff * dpm * hours:.2f}")
-                src = "时薪模式：直接采用输入值"
-            else:
-                monthly = self._to_float(self.monthly_var.get(), 0)
-                eff = monthly / dpm / hours
-                self.hourly_var.set(f"{eff:.2f}")
-                src = f"月薪模式：月薪 ÷ {dpm:.2f} ÷ {hours:.2f} 折算"
-            self.tip_lbl.config(text=f"{time_txt}\n{src}，当前有效时薪 ¥{eff:,.2f}/小时")
-        finally:
-            self._updating = False
-
-    def _on_settings_wheel(self, event):
-        """设置内容区滚轮：内容未超出时不动，避免无意义的抖动。"""
-        try:
-            bbox = self._canvas.bbox("all")
-            if not bbox or bbox[3] - bbox[1] <= self._canvas.winfo_height():
-                return
-            step = -1 if event.delta > 0 else 1
-            self._canvas.yview_scroll(step, "units")
-        except (tk.TclError, AttributeError):
-            return
-        return "break"
-
-    # ---- AI 接入 ----
-    def _apply_ai_preset(self, preset, reset_base=True, set_model=True):
-        self.ai_provider_var.set(preset.id)
-        self.ai_preset_btn.config(text=preset.name)
-        if reset_base and preset.base_url:
-            self.ai_base_var.set(preset.base_url)
-        if set_model and preset.suggested_model:
-            self.ai_model_var.set(preset.suggested_model)
-        self.ai_model_hint.config(text=preset.model_hint)
-        self.ai_doc_btn.config(state="normal" if preset.docs_url else "disabled")
-
-    def _refresh_ai_edit_state(self):
-        """总开关：勾选后可编辑 AI 配置，未勾选则整块置灰。"""
-        editable = bool(self.ai_enabled_var.get())
-        state = "normal" if editable else "disabled"
-        for widget in getattr(self, "_ai_edit_widgets", []):
-            try:
-                widget.config(state=state)
-            except tk.TclError:
-                pass
-        if editable:
-            preset = pet_ai.preset_by_id(self.ai_provider_var.get())
-            self.ai_doc_btn.config(
-                state="normal" if preset.docs_url else "disabled")
-        else:
-            try:
-                self.ai_test_lbl.config(text="")
-            except tk.TclError:
-                pass
-
-    def _open_ai_docs(self):
-        preset = pet_ai.preset_by_id(self.ai_provider_var.get())
-        if preset.docs_url:
-            webbrowser.open(preset.docs_url)
-
-    def _toggle_ai_key(self):
-        self.ai_key_entry.config(show="" if self.ai_key_show_var.get() else "*")
-
-    def _set_ai_reply_length(self, key):
-        key = pet_ai.normalize_chat_reply_length(key)
-        self.ai_reply_length_var.set(key)
-        self.ai_reply_btn.config(text=pet_ai.CHAT_REPLY_LENGTH_LABELS[key])
-
-    def _ai_cfg_from_fields(self, *, enabled=True):
-        return pet_ai.clean_ai_config({
-            "enabled": enabled,
-            "provider": self.ai_provider_var.get(),
-            "base_url": self.ai_base_var.get(),
-            "model": self.ai_model_var.get(),
-            "api_key": self.ai_key_var.get(),
-            "timeout_s": self.ai_timeout_var.get(),
-            "chat_reply_length": self.ai_reply_length_var.get(),
-        })
-
-    def _test_ai(self):
-        if self._ai_testing:
-            return
-        cfg = self._ai_cfg_from_fields(enabled=True)
-        try:
-            pet_ai.validate_base_url(cfg["base_url"])
-        except pet_ai.AIError as exc:
-            self.ai_test_lbl.config(text=str(exc), fg=P_ERROR)
-            return
-        if not pet_ai.is_ai_configured(cfg):
-            self.ai_test_lbl.config(
-                text="请填写模型名和 API Key（本地模型可留空 Key）", fg=P_ERROR)
-            return
-
-        self._ai_testing = True
-        self.ai_test_btn.config(state="disabled")
-        self.ai_test_lbl.config(text="正在连接…", fg=ACCENT)
-
-        def worker():
-            try:
-                reply = pet_ai.chat_completion(
-                    cfg, [{"role": "user", "content": "请只回复：连接成功"}],
-                    max_tokens=32)
-            except pet_ai.AIError as exc:
-                self._ai_queue.put(("err", str(exc)))
-            except Exception:
-                self._ai_queue.put(("err", "连接失败，请稍后再试。"))
-            else:
-                self._ai_queue.put(("ok", reply))
-
-        threading.Thread(target=worker, daemon=True).start()
-        self._ai_test_poll = self.after(100, self._poll_ai_test)
-
-    def _poll_ai_test(self):
-        try:
-            kind, message = self._ai_queue.get_nowait()
-        except queue.Empty:
-            self._ai_test_poll = self.after(100, self._poll_ai_test)
-            return
-        self._ai_testing = False
-        self._ai_test_poll = None
-        try:
-            self.ai_test_btn.config(state="normal")
-            if kind == "ok":
-                self.ai_test_lbl.config(
-                    text=f"连接成功：{pet_ai.short_reply(message, 20)}",
-                    fg=GREEN)
-            else:
-                self.ai_test_lbl.config(
-                    text=f"连接失败：{pet_ai.short_reply(message, 60)}",
-                    fg=P_ERROR)
-        except tk.TclError:
-            pass
-
-    # ---- 试衣间桌宠 ----
-    def _toggle_fitting_token(self):
-        self.fitting_token_entry.config(
-            show="" if self.fitting_token_show_var.get() else "*")
-
-    def _fitting_cfg_from_fields(self):
-        return fitting_room_client.clean_fitting_config({
-            "base_url": self.fitting_base_var.get(),
-            "token": self.fitting_token_var.get(),
-        })
-
-    def _open_fitting_page(self):
-        try:
-            url = fitting_room_client.pet_page_url(
-                fitting_room_client.effective_config(
-                    self._fitting_cfg_from_fields()))
-        except fitting_room_client.FittingRoomError as exc:
-            self.fitting_test_lbl.config(text=str(exc), fg=P_ERROR)
-            return
-        webbrowser.open(url)
-
-    def _test_fitting(self):
-        if self._fitting_testing:
-            return
-        cfg = fitting_room_client.effective_config(
-            self._fitting_cfg_from_fields())
-        try:
-            fitting_room_client.validate_base_url(cfg["base_url"])
-        except fitting_room_client.FittingRoomError as exc:
-            self.fitting_test_lbl.config(text=str(exc), fg=P_ERROR)
-            return
-        if not cfg["token"]:
-            self.fitting_test_lbl.config(
-                text="请先填写个人令牌（网页「桌宠」页 →「接入信息」生成）",
-                fg=P_ERROR)
-            return
-
-        self._fitting_testing = True
-        self.fitting_test_btn.config(state="disabled")
-        self.fitting_test_lbl.config(text="正在连接…", fg=ACCENT)
-
-        def worker():
-            try:
-                count = fitting_room_client.test_connection(cfg)
-            except fitting_room_client.FittingRoomError as exc:
-                self._fitting_queue.put(("err", str(exc)))
-            except Exception:
-                self._fitting_queue.put(("err", "连接失败，请稍后再试。"))
-            else:
-                self._fitting_queue.put(("ok", count))
-
-        threading.Thread(target=worker, daemon=True).start()
-        self._fitting_poll = self.after(100, self._poll_fitting_test)
-
-    def _poll_fitting_test(self):
-        try:
-            kind, payload = self._fitting_queue.get_nowait()
-        except queue.Empty:
-            self._fitting_poll = self.after(100, self._poll_fitting_test)
-            return
-        self._fitting_testing = False
-        self._fitting_poll = None
-        try:
-            self.fitting_test_btn.config(state="normal")
-            if kind == "ok":
-                self.fitting_test_lbl.config(
-                    text=f"连接成功：共 {payload} 个桌宠皮肤", fg=GREEN)
-            else:
-                self.fitting_test_lbl.config(
-                    text=f"连接失败：{payload}", fg=P_ERROR)
-        except tk.TclError:
-            pass
-
-    def _open_fitting_list(self):
-        cfg = fitting_room_client.effective_config(
-            self._fitting_cfg_from_fields())
-        try:
-            fitting_room_client.validate_base_url(cfg["base_url"])
-        except fitting_room_client.FittingRoomError as exc:
-            self.fitting_test_lbl.config(text=str(exc), fg=P_ERROR)
-            return
-        for win in self.app.root.winfo_children():
-            if isinstance(win, fitting_room_dialog.FittingRoomDialog):
-                try:
-                    win.deiconify()
-                    win.lift()
-                    win.focus_force()
-                except tk.TclError:
-                    pass
-                win.update_cfg(cfg)
-                return
-        fitting_room_dialog.FittingRoomDialog(self.app, cfg=cfg)
-
-    # ---- 版本与更新 ----
-    def _check_update(self):
-        if self._update_checking:
-            return
-        self._update_checking = True
-        self.update_btn.config(state="disabled")
-        self.update_lbl.config(text="正在检查…", fg=ACCENT)
-        current = version.APP_VERSION
-
-        def worker():
-            try:
-                latest = app_update.fetch_latest_version()
-                newer = app_update.is_newer(latest, current)
-            except app_update.UpdateError as exc:
-                self._update_queue.put(("err", str(exc)))
-            except Exception:
-                self._update_queue.put(("err", "检查更新失败，请稍后再试。"))
-            else:
-                self._update_queue.put(("ok", (latest, newer)))
-
-        threading.Thread(target=worker, daemon=True).start()
-        self._update_poll = self.after(100, self._poll_update)
-
-    def _poll_update(self):
-        try:
-            kind, payload = self._update_queue.get_nowait()
-        except queue.Empty:
-            self._update_poll = self.after(100, self._poll_update)
-            return
-        self._update_checking = False
-        self._update_poll = None
-        try:
-            self.update_btn.config(state="normal")
-            if kind != "ok":
-                self.update_lbl.config(text=payload, fg=P_ERROR)
-                return
-            latest, newer = payload
-            if newer:
-                self.update_lbl.config(
-                    text=f"发现新版本 v{latest}", fg=ACCENT)
-                messagebox.showinfo(
-                    "WorkTimer",
-                    f"发现新版本 v{latest}（当前 v{version.APP_VERSION}）。\n\n"
-                    "更新命令：\n  momoyu update\n或\n"
-                    "  npm install -g momoyu@latest\n\n"
-                    "更新后重新运行 momoyu 即可使用新版本。",
-                    parent=self)
-            else:
-                self.update_lbl.config(
-                    text=f"已是最新版本 v{latest}", fg=GREEN)
-        except tk.TclError:
-            pass
-
-    def _generate_mind_pool(self):
-        if getattr(self, "_mind_busy", False):
-            return
-        if not pet_window_open(self.app):
-            self.mind_status_lbl.config(
-                text="桌宠未打开：先打开桌宠再生成（已避免无谓的 Token 消耗）",
-                fg=P_ERROR)
-            return
-        if not self.mind_enabled_var.get():
-            self.mind_status_lbl.config(
-                text="请先启用陪伴，避免无谓的 Token 消耗", fg=P_ERROR)
-            return
-        cfg = self._ai_cfg_from_fields(enabled=True)
-        try:
-            pet_ai.validate_base_url(cfg["base_url"])
-        except pet_ai.AIError as exc:
-            self.mind_status_lbl.config(text=str(exc), fg=P_ERROR)
-            return
-        if not pet_ai.is_ai_configured(cfg):
-            self.mind_status_lbl.config(
-                text="请填写模型名和 API Key（本地模型可留空 Key）",
-                fg=P_ERROR)
-            return
-
-        now = datetime.now()
-        meta = self.app._pet_meta()
-        pet = self.app.pet
-        pet_alive = pet is not None and not getattr(pet, "_closed", True)
-        try:
-            mind = (dict(getattr(pet, "_mind", {}) or {})
-                    if pet_alive else pet_ai.load_mind_state(meta))
-        except Exception:
-            mind = pet_mind.empty_mind_state(now)
-        state = getattr(self.app, "_last_state", "working")
-        mind = pet_mind.note_pool_attempt(mind, state, now)
-        if pet_alive:
-            try:
-                pet._mind = mind
-                pet._mind_dirty = True
-                pet._save_mind_if_due(now, force=True)
-            except Exception:
-                pass
-        else:
-            try:
-                pet_ai.save_mind_state(meta, mind)
-            except Exception:
-                pass
-
-        self._mind_busy = True
-        self.mind_pool_btn.config(state="disabled")
-        state_name = pet_ai.STATE_CN.get(state, state)
-        self.mind_status_lbl.config(
-            text=f"正在生成「{state_name}」碎碎念…", fg=ACCENT)
-        self._mind_pending_meta = meta
-        self._mind_pending_mind = dict(mind)
-        self._mind_pending_model = str(cfg.get("model") or "")
-        try:
-            before = pet_ai.load_mind_pool_info(meta)
-            self._mind_pending_before = int(before.get("total") or 0)
-        except Exception:
-            self._mind_pending_before = 0
-        try:
-            avoid = pet._mind_pool_avoid() if pet_alive else []
-        except Exception:
-            avoid = []
-
-        def worker():
-            try:
-                addition = pet_ai.generate_mind_pool(
-                    cfg, meta, avoid=avoid, state=state)
-            except pet_ai.AIError as exc:
-                self._mind_queue.put(("err", str(exc)))
-            except Exception:
-                self._mind_queue.put(("err", "生成失败，请稍后再试。"))
-            else:
-                self._mind_queue.put(("ok", addition))
-
-        threading.Thread(target=worker, daemon=True).start()
-        self._mind_poll = self.after(100, self._poll_mind_pool)
-
-    def _poll_mind_pool(self):
-        self._mind_poll = None
-        try:
-            msg = self._mind_queue.get_nowait()
-        except queue.Empty:
-            self._mind_poll = self.after(100, self._poll_mind_pool)
-            return
-        self._mind_busy = False
-        try:
-            self.mind_pool_btn.config(
-                state="normal" if pet_window_open(self.app) else "disabled")
-        except tk.TclError:
-            return
-        if msg[0] == "ok":
-            addition = msg[1]
-            meta = getattr(self, "_mind_pending_meta", None)
-            mind = getattr(self, "_mind_pending_mind", None)
-            model = getattr(self, "_mind_pending_model", "")
-            before = getattr(self, "_mind_pending_before", 0)
-            merged: dict = {}
-            ok = False
-            try:
-                merged, ok = pet_ai.merge_and_save_cached_mind_pool(
-                    meta, addition, mind or pet_mind.empty_mind_state(),
-                    model=model, now=datetime.now())
-            except Exception:
-                pass
-            total = sum(
-                len(lines) for lines in (merged.get("thoughts") or {}).values())
-            added = max(0, total - before)
-            text = (f"已并入 {added} 条"
-                    f"（未用池 {total} 条 / {pet_mind.POOL_MAX_ENTRIES}）")
-            if not ok:
-                text += "（缓存写入失败）"
-            self.mind_status_lbl.config(text=text,
-                                        fg=GREEN if ok else P_ERROR)
-            pet = self.app.pet
-            if pet is not None and not getattr(pet, "_closed", True):
-                try:
-                    pet.reload_mind_pool()
-                except Exception:
-                    pass
-        else:
-            self.mind_status_lbl.config(
-                text="失败：" + pet_ai.short_reply(str(msg[1]), 60),
-                fg=P_ERROR)
-
-    def _reset_mind_state(self):
-        if not messagebox.askyesno(
-                "WorkTimer", "重置当前桌宠的心情、好感和碎碎念记录？",
-                parent=self):
-            return
-        meta = self.app._pet_meta()
-        try:
-            ok = pet_ai.save_mind_state(
-                meta, pet_mind.empty_mind_state())
-        except Exception:
-            ok = False
-        pet = self.app.pet
-        if pet is not None and not getattr(pet, "_closed", True):
-            try:
-                pet.reset_mind(say=True)
-            except Exception:
-                pass
-        else:
-            try:
-                pet_ai.reset_cached_mind_pool_usage(meta)
-            except Exception:
-                pass
-        try:
-            self.mind_status_lbl.config(
-                text="已重置" if ok else "重置失败",
-                fg=GREEN if ok else P_ERROR)
-        except tk.TclError:
-            pass
-
-    def destroy(self):
-        if self._ai_test_poll is not None:
-            try:
-                self.after_cancel(self._ai_test_poll)
-            except tk.TclError:
-                pass
-            self._ai_test_poll = None
-        if getattr(self, "_fitting_poll", None) is not None:
-            try:
-                self.after_cancel(self._fitting_poll)
-            except tk.TclError:
-                pass
-            self._fitting_poll = None
-        if getattr(self, "_mind_poll", None) is not None:
-            try:
-                self.after_cancel(self._mind_poll)
-            except tk.TclError:
-                pass
-            self._mind_poll = None
-        if getattr(self, "_update_poll", None) is not None:
-            try:
-                self.after_cancel(self._update_poll)
-            except tk.TclError:
-                pass
-            self._update_poll = None
-        super().destroy()
-
-    def _save(self):
-        # 当前生效模式的薪资必须可解析且大于 0；另一字段仅存档，保持回退逻辑
-        active_var = self.hourly_var if self.mode_var.get() == "时薪" else self.monthly_var
-        try:
-            active = float(active_var.get())
-        except ValueError:
-            messagebox.showwarning("WorkTimer", "生效中的薪资请输入合法数字", parent=self)
-            return
-        if active <= 0:
-            messagebox.showwarning("WorkTimer", "生效中的薪资必须大于 0", parent=self)
-            return
-        monthly = self._to_float(self.monthly_var.get(), 10000)
-        hourly = self._to_float(self.hourly_var.get(), 57.47)
-        try:
-            payday = int(self.payday_var.get().strip())
-            if not 1 <= payday <= 31:
-                raise ValueError
-        except ValueError:
-            messagebox.showwarning("WorkTimer", "发薪日请填 1~31 的整数", parent=self)
-            return
-        try:
-            reminder_min = int(self.reminder_interval_var.get().strip())
-            if not 5 <= reminder_min <= 240:
-                raise ValueError
-        except ValueError:
-            messagebox.showwarning(
-                "WorkTimer", "健康提醒间隔请填 5~240 的整数（分钟）", parent=self)
-            return
-        try:
-            ai_timeout = int(float(self.ai_timeout_var.get().strip()))
-        except ValueError:
-            messagebox.showwarning(
-                "WorkTimer", "AI 超时请填 5~60 的整数（秒）", parent=self)
-            return
-        ai_cfg = pet_ai.clean_ai_config({
-            "enabled": bool(self.ai_enabled_var.get()),
-            "provider": self.ai_provider_var.get(),
-            "base_url": self.ai_base_var.get(),
-            "model": self.ai_model_var.get(),
-            "api_key": self.ai_key_var.get(),
-            "timeout_s": ai_timeout,
-            "chat_reply_length": self.ai_reply_length_var.get(),
-        })
-        if ai_cfg["base_url"]:
-            try:
-                pet_ai.validate_base_url(ai_cfg["base_url"])
-            except pet_ai.AIError as exc:
-                messagebox.showwarning("WorkTimer", str(exc), parent=self)
-                return
-        if ai_cfg["enabled"] and not pet_ai.is_ai_configured(ai_cfg):
-            messagebox.showwarning(
-                "WorkTimer",
-                "启用 AI 后请填写模型名和 API Key（本地模型可留空 Key）",
-                parent=self)
-            return
-
-        quiet_start = self.mind_quiet_start_var.get().strip()
-        quiet_end = self.mind_quiet_end_var.get().strip()
-        if (parse_hhmm(quiet_start, -1) < 0
-                or parse_hhmm(quiet_end, -1) < 0):
-            messagebox.showwarning(
-                "WorkTimer",
-                "安静时段请使用 HH:MM，例如 23:00 - 07:00",
-                parent=self)
-            return
-        try:
-            thought_interval = int(
-                self.mind_thought_interval_var.get().strip())
-            if not (pet_mind.THOUGHT_INTERVAL_MIN_S
-                    <= thought_interval
-                    <= pet_mind.THOUGHT_INTERVAL_MAX_S):
-                raise ValueError
-        except ValueError:
-            messagebox.showwarning(
-                "WorkTimer", "碎碎念间隔请填 10~3600 的整数（秒）",
-                parent=self)
-            return
-        mind_cfg = pet_mind.clean_mind_config({
-            "enabled": bool(self.mind_enabled_var.get()),
-            "ai_heartbeat_enabled": bool(self.mind_heartbeat_var.get()),
-            "heartbeat_per_day": self.mind_heartbeat_day_var.get(),
-            "heartbeat_idle_min": self.mind_idle_var.get(),
-            "thought_interval_s": thought_interval,
-            "quiet_start": quiet_start,
-            "quiet_end": quiet_end,
-            "auto_pool_supplement": bool(self.mind_supplement_var.get()),
-            "pool_cooldown_min": self.mind_pool_cooldown_var.get(),
-        })
-
-        fitting_cfg = self._fitting_cfg_from_fields()
-        if fitting_cfg["base_url"]:
-            try:
-                fitting_cfg["base_url"] = fitting_room_client.validate_base_url(
-                    fitting_cfg["base_url"])
-            except fitting_room_client.FittingRoomError as exc:
-                messagebox.showwarning("WorkTimer", str(exc), parent=self)
-                return
-        elif fitting_cfg["token"]:
-            messagebox.showwarning(
-                "WorkTimer", "填写个人令牌时也需要填写试衣间服务器地址",
-                parent=self)
-            return
-
-        new_cfg = dict(self.app.cfg)
-        new_cfg.update({
-            "pay_mode": "monthly" if self.mode_var.get() == "月薪" else "hourly",
-            "monthly_salary": monthly,
-            "hourly_salary": hourly,
-            "work_start": self.start_var.get().strip() or "09:00",
-            "work_end": self.end_var.get().strip() or "18:00",
-            "lunch_start": self.lunch1_var.get().strip() or "12:00",
-            "lunch_end": self.lunch2_var.get().strip() or "13:00",
-            "weekend_mode": "single" if "单休" in self.weekend_var.get() else "double",
-            "rest_day": "sat" if "休周六" in self.weekend_var.get() else "sun",
-            "payday": payday,
-            "use_holiday_api": self.api_var.get(),
-            "reminder_enabled": bool(self.reminder_var.get()),
-            "reminder_interval_min": reminder_min,
-            "ai": ai_cfg,
-            "mind": mind_cfg,
-            "fitting_room": fitting_cfg,
-        })
-        # 校验时间格式
-        for key in ("work_start", "work_end", "lunch_start", "lunch_end"):
-            if parse_hhmm(new_cfg[key], -1) < 0:
-                messagebox.showwarning("WorkTimer", f"时间格式不正确：{new_cfg[key]}\n请使用 HH:MM，例如 09:30", parent=self)
-                return
-
-        self.app.apply_config(new_cfg)
-        self.destroy()
-
-    @staticmethod
-    def _to_float(text, fallback):
-        try:
-            return float(text)
-        except ValueError:
-            return fallback
 
 
 # ---------------------------------------------------------------- 健康提醒

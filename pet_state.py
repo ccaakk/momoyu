@@ -2,10 +2,10 @@
 """桌宠状态机：事实 → 活动状态 → 展示状态（优先级折叠）→ 动作池 / 进入动作 / 台词分组。
 
 设计目标：
-- 纯逻辑、确定性映射：同一组事实（工作时段 / 摸鱼 / 提醒 / 聊天 / 拖拽 / 飞行 /
-  瞌睡 / 趴着）永远得到同一个状态与同一套动作、台词规则，零 AI 开销。
+- 纯逻辑、确定性映射：同一组事实（工作时段 / 摸鱼 / Agent 联动 / 提醒 / 聊天 / 拖拽 /
+  飞行 / 瞌睡 / 趴着）永远得到同一个状态与同一套动作、台词规则，零 AI 开销。
 - 不依赖 tkinter / Pillow，也不 import work_timer，可离线单测。
-- 非法输入（未知工作时段、空动作表等）一律回退默认值，不抛异常。
+- 非法输入（未知工作时段、未知 Agent 状态、空动作表等）一律回退默认值，不抛异常。
 """
 
 from __future__ import annotations
@@ -15,7 +15,22 @@ from dataclasses import dataclass
 # 工作时段（由 PayCalculator.state 产出）与新增的「摸鱼」活动状态
 WORK_STATES = ("before", "working", "lunch", "after", "rest")
 MOYU_STATE = "moyu"
-ACTIVITY_STATES = WORK_STATES + (MOYU_STATE,)
+
+# AI Agent 联动状态（由 agent_state / agent_watch 产出）→ 活动状态名
+AGENT_STATES = ("thinking", "working", "waiting", "done")
+AGENT_ACTIVITY = {
+    "thinking": "agent_thinking",
+    "working": "agent_working",
+    "waiting": "agent_waiting",
+    "done": "agent_done",
+}
+AGENT_ACTIVITY_STATES = frozenset(AGENT_ACTIVITY.values())
+
+# 全部活动状态：工作时段 + 摸鱼 + 4 个 Agent 联动态
+ACTIVITY_STATES = WORK_STATES + (MOYU_STATE,) + tuple(AGENT_ACTIVITY.values())
+
+# 进入这些活动状态时，若桌宠在打瞌睡或趴着会先把它叫起来
+WAKE_ACTIVITIES = (MOYU_STATE, "agent_waiting", "agent_done")
 
 # 临时覆盖态：优先级从高到低（拖拽 > 飞行 > 提醒 > 聊天 > 瞌睡 > 趴着）
 OVERLAY_PRIORITY = ("dragging", "flying", "reminder", "chat", "asleep", "resting")
@@ -33,6 +48,10 @@ AMBIENT_POOLS = {
     "after": {"waving": 4, "jumping": 4, "review": 2},
     "rest": {"review": 4, "waving": 3, "jumping": 3},
     "moyu": {"review": 5, "running": 3, "waving": 3, "waiting": 2},
+    "agent_thinking": {"review": 5, "waiting": 3},
+    "agent_working": {"running": 6, "review": 3, "waiting": 2},
+    "agent_waiting": {"waving": 5, "jumping": 3},
+    "agent_done": {"jumping": 4, "waving": 4, "review": 2},
 }
 # 皮肤有、但不在当前状态权重表里的动作各占的稀有份数
 RARE_ACTION_WEIGHT = 1
@@ -45,6 +64,10 @@ ENTER_ACTIONS = {
     "moyu": ("review",),
     "lunch": ("waiting",),
     "after": ("jumping", "waving"),
+    "agent_thinking": ("review", "waiting"),
+    "agent_working": ("running", "review"),
+    "agent_waiting": ("waving", "jumping"),
+    "agent_done": ("jumping", "waving"),
 }
 # 活动状态切换时要说一句的台词分组
 ENTER_QUOTE_GROUPS = {
@@ -104,6 +127,30 @@ QUOTES = {
         "海风很好，班先不上",
         "休息也是生产力",
     ),
+    "agent_thinking": (
+        "让我想想…",
+        "琢磨一下～",
+        "思考中，勿扰",
+        "脑子转起来了",
+    ),
+    "agent_working": (
+        "埋头干活中…",
+        "敲呢敲呢～",
+        "别催，在跑啦",
+        "正忙，稍等～",
+    ),
+    "agent_waiting": (
+        "有个确认等你点一下～",
+        "卡住啦，需要你拍板",
+        "等你点头才敢动",
+        "喂喂，确认框在等你",
+    ),
+    "agent_done": (
+        "干完啦，去看看结果",
+        "搞定！收工看看",
+        "这一轮做完啦",
+        "交卷啦～",
+    ),
     "common": (
         "咕噜咕噜……",
         "要不要一起摸会儿鱼？",
@@ -117,7 +164,7 @@ QUOTES = {
 
 @dataclass(frozen=True)
 class PetFacts:
-    """状态机输入：当前工作时段、摸鱼检测与各类临时覆盖标记。"""
+    """状态机输入：当前工作时段、摸鱼检测、Agent 联动状态与各类临时覆盖标记。"""
 
     work_state: str = "working"
     moyu: bool = False
@@ -127,6 +174,7 @@ class PetFacts:
     flying: bool = False
     asleep: bool = False
     resting: bool = False
+    agent: str = ""
 
 
 def normalize_work_state(value: object) -> str:
@@ -136,8 +184,18 @@ def normalize_work_state(value: object) -> str:
     return "working"
 
 
+def normalize_agent(value: object) -> str:
+    """把任意 Agent 状态值归一化到 AGENT_STATES；非法 / 空值 / 未检测返回空串。"""
+    if isinstance(value, str) and value in AGENT_STATES:
+        return value
+    return ""
+
+
 def activity_state(facts: PetFacts) -> str:
-    """活动状态：working 时段且正在摸鱼 → moyu；其它时段摸鱼不生效。"""
+    """活动状态：Agent 联动状态优先（压过摸鱼与工作时段）；否则 working 时段摸鱼 → moyu。"""
+    agent = normalize_agent(getattr(facts, "agent", ""))
+    if agent:
+        return AGENT_ACTIVITY[agent]
     ws = normalize_work_state(facts.work_state)
     if ws == "working" and facts.moyu:
         return MOYU_STATE
@@ -152,8 +210,13 @@ def fold_state(facts: PetFacts) -> str:
     return activity_state(facts)
 
 
-def quote_group(work_state: object, moyu: object = False) -> str:
-    """台词分组：lunch / after / rest 原样；working 且摸鱼 → moyu；其余归 working。"""
+def quote_group(work_state: object, moyu: object = False,
+                agent: object = "") -> str:
+    """台词分组：Agent 状态优先 → 对应 agent_* 分组；否则 lunch / after / rest 原样；
+    working 且摸鱼 → moyu；其余归 working。"""
+    agent_state = normalize_agent(agent)
+    if agent_state:
+        return AGENT_ACTIVITY[agent_state]
     ws = normalize_work_state(work_state)
     if ws in ("lunch", "after", "rest"):
         return ws
@@ -187,8 +250,8 @@ def ambient_pool(state: str, actions: object) -> list[str]:
 def enter_actions(prev: str, state: str) -> tuple[str, ...]:
     """活动状态切换时播一次的候选动作。
 
-    进入 moyu / lunch / after 按 ENTER_ACTIONS 表；任何状态切进 working（开工 /
-    午休结束 / 新工作日 / 摸鱼回神）→ waving；同状态或进入 before / rest → 无动作。
+    进入 moyu / lunch / after / 4 个 agent_* 状态按 ENTER_ACTIONS 表；任何状态切进
+    working（开工 / 午休结束 / 新工作日 / 摸鱼回神）→ waving；同状态或进入 before / rest → 无动作。
     """
     if state == prev:
         return ()
@@ -200,7 +263,15 @@ def enter_actions(prev: str, state: str) -> tuple[str, ...]:
 
 
 def enter_quote_group(prev: str, state: str) -> str | None:
-    """活动状态切换时该说的台词分组：进入摸鱼 → moyu；摸鱼回神 → working；其余不冒话。"""
+    """活动状态切换时该说的台词分组。
+
+    从非 agent 状态进入 agent_* → 说对应 agent 分组一句；离开 agent 状态（agent_* → 非 agent）
+    不冒话；其余沿用 ENTER_QUOTE_GROUPS（进入摸鱼 → moyu；摸鱼回神 → working）。
+    """
+    if state in AGENT_ACTIVITY_STATES and prev not in AGENT_ACTIVITY_STATES:
+        return state
+    if prev in AGENT_ACTIVITY_STATES and state not in AGENT_ACTIVITY_STATES:
+        return None
     return ENTER_QUOTE_GROUPS.get((prev, state))
 
 
@@ -212,7 +283,11 @@ def allows_chatter(state: str) -> bool:
 __all__ = [
     "WORK_STATES",
     "MOYU_STATE",
+    "AGENT_STATES",
+    "AGENT_ACTIVITY",
+    "AGENT_ACTIVITY_STATES",
     "ACTIVITY_STATES",
+    "WAKE_ACTIVITIES",
     "OVERLAY_PRIORITY",
     "OVERLAY_STATES",
     "ACTION_ORDER",
@@ -226,6 +301,7 @@ __all__ = [
     "QUOTES",
     "PetFacts",
     "normalize_work_state",
+    "normalize_agent",
     "activity_state",
     "fold_state",
     "quote_group",
