@@ -9,8 +9,8 @@
 5. 不可用时挂起面板（当前请求 defer）并立即撤销心跳；
 6. 同步桌宠常驻状态气泡，并在需要用户操作（waiting）时触发抖动提醒。
 
-依赖 tkinter（经 agent_confirm_ui / agent_pet_ui），不 import work_timer；UI 异常只记录到
-ui_error，不影响状态推导与心跳逻辑。
+依赖 tkinter（经 agent_confirm_controller / agent_confirm_ui / agent_pet_ui），不 import
+work_timer；UI 异常只记录到 ui_error，不影响状态推导与心跳逻辑。
 """
 
 from __future__ import annotations
@@ -18,7 +18,7 @@ from __future__ import annotations
 import time
 
 import agent_alert  # 等待确认提醒节奏（纯逻辑）
-import agent_confirm_ui  # 权限确认面板（Tk）
+import agent_confirm_controller  # 权限确认面板控制器（Tk 定时器 + 队列）
 import agent_pet_ui  # 桌宠常驻气泡与抖动（Tk）
 import agent_sessions  # 气泡文案（单 / 多会话汇总）
 import agent_watch  # 观察器（多会话状态 + 确认协议）
@@ -141,18 +141,23 @@ class AgentBridge(agent_watch.AgentWatcher):
                 kept.append(req)
         return kept
 
+    def _style_getter(self) -> str:
+        """确认面板当前样式名（读取配置 agent_watch.style，非法回退 PowerShell 蓝）。"""
+        return clean_config(self._cfg()).get("style") or self.DEFAULT_CONFIG["style"]
+
     def _make_controller(self):
         """懒创建面板控制器（测试可注入 ui_factory）。"""
         if self._ui_factory is not None:
             return self._ui_factory(
                 root=self._app.root, pet_getter=self._pet,
                 pending_getter=self.pending_requests,
-                respond=self.respond_request)
+                respond=self.respond_request, style_getter=self._style_getter)
         root = getattr(self._app, "root", None)
         if root is None:
             return None
-        return agent_confirm_ui.ConfirmController(
-            root, self._pet, self.pending_requests, self.respond_request)
+        return agent_confirm_controller.ConfirmController(
+            root, self._pet, self.pending_requests, self.respond_request,
+            style_getter=self._style_getter)
 
     # ---- 桌宠气泡与提醒 ----
     def _panel_visible(self) -> bool:

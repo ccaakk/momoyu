@@ -75,6 +75,7 @@ class TkSettingsAgentTests(unittest.TestCase):
         dlg = self._make_dlg()
         self.assertTrue(dlg.agent_enabled_var.get())
         self.assertFalse(dlg.agent_confirm_var.get())
+        self.assertEqual(dlg.agent_style_var.get(), "powershell")
         for name in ("agent_state_lbl", "agent_source_lbl", "agent_age_lbl",
                      "agent_file_lbl", "agent_sessions_lbl",
                      "agent_session_list_lbl"):
@@ -89,6 +90,17 @@ class TkSettingsAgentTests(unittest.TestCase):
         dlg = self._make_dlg(cfg={})
         self.assertFalse(dlg.agent_enabled_var.get())
         self.assertFalse(dlg.agent_confirm_var.get())
+        self.assertEqual(dlg.agent_style_var.get(), "powershell")
+
+    def test_style_var_reads_cfg_and_collect_fields_includes_style(self):
+        dlg = self._make_dlg(cfg={"agent_watch": {
+            "enabled": True, "confirm": True, "style": "dark"}})
+        self.assertEqual(dlg.agent_style_var.get(), "dark")
+        dlg.agent_style_var.set("light")
+        self.assertEqual(dlg.agent_style_var.get(), "light")
+        # 非法配置值也回退 PowerShell 蓝
+        dlg2 = self._make_dlg(cfg={"agent_watch": {"style": "neon"}})
+        self.assertEqual(dlg2.agent_style_var.get(), "powershell")
 
     def test_refresh_hooks_installed_state(self):
         dlg = self._make_dlg()
@@ -156,6 +168,31 @@ class TkSettingsAgentTests(unittest.TestCase):
         dlg = self._make_dlg()
         self.frame.destroy()
         settings_agent.refresh_agent_hooks(dlg)
+
+    def test_collect_fields_includes_agent_style(self):
+        import settings_dialog
+
+        class _Var:
+            def __init__(self, value=""):
+                self._value = value
+
+            def get(self):
+                return self._value
+
+        class _CollectDlg:
+            def __init__(self):
+                self.weekend_var = _Var("双休")
+                self.mode_var = _Var("月薪")
+                self.agent_enabled_var = _Var(True)
+                self.agent_confirm_var = _Var(True)
+                self.agent_style_var = _Var("light")
+
+            def __getattr__(self, _name):
+                return _Var("")
+
+        fields = settings_dialog.collect_fields(_CollectDlg())
+        self.assertEqual(fields["agent_watch"],
+                         {"enabled": True, "confirm": True, "style": "light"})
 
 
 if __name__ == "__main__":

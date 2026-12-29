@@ -80,6 +80,7 @@ def collect_fields(dlg) -> dict:
         "agent_watch": {
             "enabled": bool(dlg.agent_enabled_var.get()),
             "confirm": bool(dlg.agent_confirm_var.get()),
+            "style": dlg.agent_style_var.get(),
         },
     }
 

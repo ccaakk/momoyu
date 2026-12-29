@@ -12,8 +12,10 @@ import time
 import tkinter as tk
 import unittest
 
+import agent_confirm_theme as ps
 import agent_confirm_ui as ui
 import agent_permission
+from agent_confirm_controller import ConfirmController
 
 
 class PanelPositionTests(unittest.TestCase):
@@ -124,17 +126,19 @@ class TkPanelSmokeTests(unittest.TestCase):
             summary="AskUserQuestion · 2 个问题", detail="2 个问题",
             questions=self._question_defs())
 
-    def _controller(self, respond=None):
-        def default_respond(req, decision, answers=None, always=False):
+    def _controller(self, respond=None, style_getter=None):
+        # always 与真实 AgentWatcher.respond_request 一致为 keyword-only：
+        # 控制器若按位置传 always 会在这里抛 TypeError，挡住回归
+        def default_respond(req, decision, answers=None, *, always=False):
             self.responded.append((req["id"], decision, answers))
             self.always_calls.append((req["id"], bool(always)))
             if not self.respond_ok:
                 return False
             return self.inbox.respond(req, decision, answers, always=always)
 
-        ctrl = ui.ConfirmController(
+        ctrl = ConfirmController(
             self.root, lambda: self.pet, self.inbox.pending,
-            respond or default_respond, tick_ms=60)
+            respond or default_respond, tick_ms=60, style_getter=style_getter)
         self.addCleanup(ctrl.destroy)
         return ctrl
 
@@ -165,7 +169,7 @@ class TkPanelSmokeTests(unittest.TestCase):
         self.assertIn("proj-a", panel._sub_lbl.cget("text"))
         self.assertIn("abcdefgh", panel._sub_lbl.cget("text"))
         self.assertIn("Bash", panel._tool_lbl.cget("text"))
-        self.assertIn("npm test", panel._summary_lbl.cget("text"))
+        self.assertIn("npm test", panel._summary_lbl.get("1.0", "end-1c"))
         self.assertEqual(panel._detail.get("1.0", "end-1c"), "npm test")
         panel._allow_btn.invoke()
         self.root.update()
@@ -386,6 +390,45 @@ class TkPanelSmokeTests(unittest.TestCase):
         self.root.update()
         self.assertEqual(self._response(req2["id"])["decision"], "defer")
 
+    def test_summary_renders_inline_markdown_but_detail_stays_raw(self):
+        ctrl = self._controller()
+        self._put_request(
+            "r_md00000-1",
+            summary="Bash · **npm test** 运行 `npm test`",
+            detail="run `npm test` **raw** # not heading")
+        ctrl.resume()
+        ctrl.refresh()
+        self.root.update()
+        panel = ctrl.panel
+        summary = panel._summary_lbl.get("1.0", "end-1c")
+        self.assertIn("npm test", summary)
+        self.assertNotIn("**", summary)
+        self.assertNotIn("`", summary)
+        ranges = panel._summary_lbl.tag_ranges("bold")
+        self.assertTrue(ranges)
+        self.assertTrue(panel._summary_lbl.tag_ranges("code"))
+        self.assertEqual(panel._detail.get("1.0", "end-1c"),
+                         "run `npm test` **raw** # not heading")
+
+    def test_plan_renders_markdown_without_markers(self):
+        ctrl = self._controller()
+        self._put_request(
+            "r_planmd-1", kind="plan", tool_name="ExitPlanMode",
+            summary="ExitPlanMode · plan.md", detail="计划原文",
+            plan="# 计划\n\n1. 改 A\n2. 改 B\n\n```python\nprint(1)\n```")
+        ctrl.resume()
+        ctrl.refresh()
+        self.root.update()
+        text = ctrl.panel._plan_body._text
+        content = text.get("1.0", "end-1c")
+        self.assertIn("计划", content)
+        self.assertIn("改 A", content)
+        self.assertNotIn("# ", content)
+        self.assertNotIn("```", content)
+        self.assertTrue(text.tag_ranges("h1"))
+        self.assertTrue(text.tag_ranges("list0"))
+        self.assertTrue(text.tag_ranges("codeblock"))
+
     def test_powershell_style_shell_and_buttons(self):
         ctrl = self._controller()
         self._put_request()
@@ -404,6 +447,44 @@ class TkPanelSmokeTests(unittest.TestCase):
         self.assertIs(panel._defer_btn.master, panel._btns2)
         self.assertEqual(set(panel._title_btns),
                          {"close", "minimize", "maximize"})
+
+    def test_panel_styles_dark_light_and_invalid_fallback(self):
+        for style, expected in (("dark", "dark"), ("light", "light"),
+                                ("bogus", "powershell"), (None, "powershell")):
+            panel = ui.PermissionConfirmPanel(
+                self.root, lambda *a: None, style=style)
+            self.addCleanup(self._destroy_widget, panel)
+            pal = ps.get_palette(expected)
+            self.assertEqual(panel._style, expected)
+            self.assertEqual(panel._pal, pal)
+            self.assertEqual(panel._prompt_lbl.cget("text"), pal.prompt_text)
+            self.assertEqual(str(panel._prompt_lbl.cget("bg")), pal.bg)
+            self.assertEqual(str(panel._error_lbl.cget("fg")), pal.error)
+            titles = [w.cget("text") for w in panel._titlebar.winfo_children()
+                      if hasattr(w, "cget")]
+            self.assertIn(pal.title_text, titles)
+
+    def test_controller_rebuilds_panel_when_style_changes(self):
+        style = ["powershell"]
+        ctrl = self._controller(style_getter=lambda: style[0])
+        req = self._put_request()
+        ctrl.resume()
+        ctrl.refresh()
+        self.root.update()
+        panel = ctrl.panel
+        self.assertEqual(panel._style, "powershell")
+        style[0] = "dark"
+        ctrl.refresh()
+        self.root.update()
+        self.assertIsNotNone(ctrl.panel)
+        self.assertIsNot(ctrl.panel, panel)
+        self.assertEqual(ctrl.panel._style, "dark")
+        self.assertFalse(panel.exists())
+        self.assertEqual(ctrl.current["id"], req["id"])
+        style[0] = "nope"
+        ctrl.refresh()
+        self.root.update()
+        self.assertEqual(ctrl.panel._style, "powershell")
 
     def test_default_size_matches_powershell_console(self):
         ctrl = self._controller()
@@ -541,9 +622,10 @@ class TkPanelSmokeTests(unittest.TestCase):
 
     def test_idle_tick_does_not_scan_pending(self):
         scans = []
-        ctrl = ui.ConfirmController(
+        ctrl = ConfirmController(
             self.root, lambda: self.pet,
-            lambda: scans.append(1) or [], lambda r, d, a=None, w=False: True, tick_ms=60)
+            lambda: scans.append(1) or [], lambda r, d, a=None, *, w=False: True,
+            tick_ms=60)
         self.addCleanup(ctrl.destroy)
         ctrl.resume()
         ctrl._tick()
@@ -560,9 +642,9 @@ class TkPanelSmokeTests(unittest.TestCase):
             return self.inbox.pending()
 
         self._put_request()
-        ctrl = ui.ConfirmController(
+        ctrl = ConfirmController(
             self.root, lambda: self.pet, pending_getter,
-            lambda r, d, a=None, w=False: self.inbox.respond(r, d, a, always=w),
+            lambda r, d, a=None, *, w=False: self.inbox.respond(r, d, a, always=w),
             clock=lambda: now[0], tick_ms=60, refresh_ms=1000)
         self.addCleanup(ctrl.destroy)
         ctrl.resume()

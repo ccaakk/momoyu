@@ -1,11 +1,12 @@
 # -*- coding: utf-8 -*-
-"""确认面板的 PowerShell 风格控件工厂（Tk UI 小工具）。
+"""确认面板的按钮 / 滚动条 / 标题条控件工厂（Tk UI 小工具，按调色板渲染）。
 
 设计目标：
 - 只依赖 tkinter 与 agent_confirm_theme；不 import settings_theme / work_timer，不做 IO。
-- ps_button：方括号风格按钮，主按钮为反选白底，禁用态不变色、悬停前先查 state。
-- ps_scrollbar：带 PS 配色的 tk.Scrollbar，不改全局 ttk 主题。
-- build_titlebar：白色标题条（Windows PowerShell + 最小化 — / 最大化 □ / 关闭 ×），
+- palette 参数缺省为 PowerShell 调色板，旧调用方不传也能用；传入其它调色板即切换样式。
+- ps_button：方括号风格按钮，主按钮为反选底色，禁用态不变色、悬停前先查 state。
+- ps_scrollbar：带调色板配色的 tk.Scrollbar，不改全局 ttk 主题。
+- build_titlebar：标题条（标题文字取 pal.title_text + 最小化 — / 最大化 □ / 关闭 ×），
   双击标题切换最大化；按钮悬停变色（关闭按钮红底白字）。
 """
 
@@ -13,15 +14,9 @@ from __future__ import annotations
 
 import tkinter as tk
 
-import agent_confirm_theme as ps  # PowerShell 蓝底配色与等宽字体
+import agent_confirm_theme as ps  # 三套调色板与样式名
 
-# 主 / 危险按钮配色（bg, fg, hover_bg, border）；其它 kind 用次级按钮样式
-_BUTTON_STYLES = {
-    "primary": (ps.PRIMARY_BG, ps.PRIMARY_FG, ps.PRIMARY_HOVER, ps.BORDER),
-    "danger": (ps.BTN_BG, ps.DANGER, ps.HOVER, ps.DANGER_BORDER),
-}
-_SECONDARY = (ps.BTN_BG, ps.FG, ps.HOVER, ps.BORDER)
-TITLE_TEXT = "Windows PowerShell"
+TITLE_TEXT = ps.POWERSHELL_THEME.title_text  # 旧常量（PowerShell 标题条文字）
 SCROLLBAR_WIDTH = 12
 GLYPH_MAXIMIZE = "□"
 GLYPH_RESTORE = "❐"
@@ -29,16 +24,32 @@ GLYPH_MINIMIZE = "—"
 GLYPH_CLOSE = "×"
 
 
-def ps_button(parent: tk.Misc, text: str, command, kind: str = "secondary") -> tk.Button:
-    """创建 PowerShell 方括号风格按钮：主按钮反选白底，禁用态不变色，不抢焦点。"""
-    bg, fg, hover, border = _BUTTON_STYLES.get(kind, _SECONDARY)
+def _palette(palette):
+    """取调色板：缺省时回退 PowerShell 蓝。"""
+    return palette if palette is not None else ps.POWERSHELL_THEME
+
+
+def _button_style(pal, kind: str) -> tuple:
+    """按按钮种类取 (bg, fg, hover_bg, border)；未知 kind 用次级按钮样式。"""
+    if kind == "primary":
+        return (pal.primary_bg, pal.primary_fg, pal.primary_hover, pal.border)
+    if kind == "danger":
+        return (pal.btn_bg, pal.danger, pal.hover, pal.danger_border)
+    return (pal.btn_bg, pal.fg, pal.hover, pal.border)
+
+
+def ps_button(parent: tk.Misc, text: str, command, kind: str = "secondary",
+              palette=None) -> tk.Button:
+    """创建方括号风格按钮：主按钮反选底色，禁用态不变色，不抢焦点。"""
+    pal = _palette(palette)
+    bg, fg, hover, border = _button_style(pal, kind)
     btn = tk.Button(
         parent, text=f"[ {text} ]", command=command, bg=bg, fg=fg,
         activebackground=hover, activeforeground=fg,
-        disabledforeground=ps.DISABLED, relief="flat", bd=0,
+        disabledforeground=pal.disabled, relief="flat", bd=0,
         highlightthickness=1, highlightbackground=border,
         highlightcolor=border, cursor="hand2",
-        font=ps.FONT_BTN_BOLD if kind == "primary" else ps.FONT_BTN,
+        font=pal.font_btn_bold if kind == "primary" else pal.font_btn,
         padx=10, pady=4, takefocus=0)
 
     def on_enter(_event) -> None:
@@ -60,22 +71,25 @@ def ps_button(parent: tk.Misc, text: str, command, kind: str = "secondary") -> t
     return btn
 
 
-def ps_scrollbar(parent: tk.Misc, command) -> tk.Scrollbar:
-    """创建带 PowerShell 配色（深蓝槽 / 亮蓝滑块）的竖向 tk.Scrollbar。"""
+def ps_scrollbar(parent: tk.Misc, command, palette=None) -> tk.Scrollbar:
+    """创建带调色板配色的竖向 tk.Scrollbar。"""
+    pal = _palette(palette)
     return tk.Scrollbar(
-        parent, orient="vertical", command=command, bg=ps.SCROLL_BG,
-        troughcolor=ps.SCROLL_TROUGH, activebackground=ps.SCROLL_ACTIVE,
+        parent, orient="vertical", command=command, bg=pal.scroll_bg,
+        troughcolor=pal.scroll_trough, activebackground=pal.scroll_active,
         highlightthickness=0, bd=0, relief="flat", width=SCROLLBAR_WIDTH,
         takefocus=0)
 
 
-def _title_button(bar: tk.Frame, text: str, callback, close: bool = False) -> tk.Label:
+def _title_button(bar: tk.Frame, text: str, callback, close: bool = False,
+                  palette=None) -> tk.Label:
     """标题栏控制按钮：悬停变色（关闭为红底白字），点击触发 callback。"""
-    lbl = tk.Label(bar, text=text, bg=ps.TITLE_BG, fg=ps.TITLE_FG,
-                   font=ps.FONT_TITLE, cursor="hand2", padx=9, pady=2)
+    pal = _palette(palette)
+    lbl = tk.Label(bar, text=text, bg=pal.title_bg, fg=pal.title_fg,
+                   font=pal.font_title, cursor="hand2", padx=9, pady=2)
     lbl.pack(side="right", padx=(0, 2), pady=(3, 3))
-    hover_bg = ps.TITLE_CLOSE_HOVER if close else ps.TITLE_HOVER
-    hover_fg = "#ffffff" if close else ps.TITLE_FG
+    hover_bg = pal.title_close_hover if close else pal.title_hover
+    hover_fg = "#ffffff" if close else pal.title_fg
 
     def on_enter(_event) -> None:
         try:
@@ -85,7 +99,7 @@ def _title_button(bar: tk.Frame, text: str, callback, close: bool = False) -> tk
 
     def on_leave(_event) -> None:
         try:
-            lbl.config(bg=ps.TITLE_BG, fg=ps.TITLE_FG)
+            lbl.config(bg=pal.title_bg, fg=pal.title_fg)
         except tk.TclError:
             pass
 
@@ -96,17 +110,21 @@ def _title_button(bar: tk.Frame, text: str, callback, close: bool = False) -> tk
 
 
 def build_titlebar(parent: tk.Misc, on_close, on_minimize=None,
-                   on_maximize=None, on_double=None) -> tuple[tk.Frame, dict]:
-    """白色标题条：标题 + 右侧 — / □ / × 按钮；返回 (标题条, {"close","minimize","maximize"})。"""
-    bar = tk.Frame(parent, bg=ps.TITLE_BG)
-    title_lbl = tk.Label(bar, text=TITLE_TEXT, bg=ps.TITLE_BG, fg=ps.TITLE_FG,
-                         font=ps.FONT_TITLE, anchor="w")
+                   on_maximize=None, on_double=None, palette=None) -> tuple[tk.Frame, dict]:
+    """标题条：标题（pal.title_text）+ 右侧 — / □ / × 按钮；返回 (标题条, {"close","minimize","maximize"})。"""
+    pal = _palette(palette)
+    bar = tk.Frame(parent, bg=pal.title_bg)
+    title_lbl = tk.Label(bar, text=pal.title_text, bg=pal.title_bg,
+                         fg=pal.title_fg, font=pal.font_title, anchor="w")
     title_lbl.pack(side="left", padx=(10, 0), pady=(5, 5))
-    buttons = {"close": _title_button(bar, GLYPH_CLOSE, on_close, close=True)}
+    buttons = {"close": _title_button(bar, GLYPH_CLOSE, on_close, close=True,
+                                      palette=pal)}
     if on_maximize is not None:
-        buttons["maximize"] = _title_button(bar, GLYPH_MAXIMIZE, on_maximize)
+        buttons["maximize"] = _title_button(bar, GLYPH_MAXIMIZE, on_maximize,
+                                            palette=pal)
     if on_minimize is not None:
-        buttons["minimize"] = _title_button(bar, GLYPH_MINIMIZE, on_minimize)
+        buttons["minimize"] = _title_button(bar, GLYPH_MINIMIZE, on_minimize,
+                                            palette=pal)
     if on_double is not None:
         for widget in (bar, title_lbl):
             widget.bind("<Double-Button-1>", lambda _e: on_double())

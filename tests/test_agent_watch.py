@@ -53,21 +53,33 @@ def _hook_event(offset: float = 0.0, event: str = "Notification",
 class CleanConfigTests(unittest.TestCase):
     def test_defaults_and_valid(self):
         self.assertEqual(agent_watch.DEFAULT_CONFIG,
-                         {"enabled": False, "confirm": False})
+                         {"enabled": False, "confirm": False,
+                          "style": "powershell"})
         self.assertEqual(agent_watch.clean_config(
             {"enabled": True, "confirm": True}),
-            {"enabled": True, "confirm": True})
+            {"enabled": True, "confirm": True, "style": "powershell"})
         self.assertEqual(agent_watch.clean_config({"enabled": True}),
-                         {"enabled": True, "confirm": False})
+                         {"enabled": True, "confirm": False,
+                          "style": "powershell"})
         self.assertEqual(agent_watch.clean_config(
             {"enabled": False, "confirm": True, "extra": 1}),
-            {"enabled": False, "confirm": True})
+            {"enabled": False, "confirm": True, "style": "powershell"})
+        for style in ("powershell", "dark", "light", " Dark "):
+            expected = style.strip().lower()
+            self.assertEqual(
+                agent_watch.clean_config({"style": style})["style"],
+                expected, style)
 
     def test_invalid_values(self):
         for bad in (None, "x", [], {}, {"enabled": "yes", "confirm": 1},
                     {"enabled": 1, "confirm": "true"}):
             self.assertEqual(agent_watch.clean_config(bad),
-                             {"enabled": False, "confirm": False}, bad)
+                             {"enabled": False, "confirm": False,
+                              "style": "powershell"}, bad)
+        for bad_style in (None, "", 1, [], "neon"):
+            self.assertEqual(
+                agent_watch.clean_config({"style": bad_style})["style"],
+                "powershell", bad_style)
 
 
 class PathTests(unittest.TestCase):

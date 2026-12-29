@@ -12,6 +12,7 @@ import os
 import tkinter as tk
 from tkinter import messagebox, ttk
 
+import agent_confirm_theme  # 确认面板样式名与设置页展示文案（纯数据）
 import agent_watch  # 观察器 / 钩子安装（纯逻辑 + 本地文件 IO）
 import settings_theme as theme  # 设置窗口配色与控件工厂
 
@@ -35,22 +36,18 @@ def _render_hooks(dlg) -> None:
     partial = ((not installed) and (not legacy)
                and agent_watch.partial_hooks_present(settings))
     if installed:
-        text = ("已安装：UserPromptSubmit / Notification / Stop / SessionEnd / "
-                "PermissionRequest / PreToolUse 六个事件")
+        text = "已安装：六个事件（含 PreToolUse）"
         fg = theme.GREEN
     elif legacy:
-        text = ("检测到旧版 3 事件钩子（未完整安装）：点「安装 Claude Code 钩子」"
-                "升级到 6 个事件，不会重复添加，.bak 备份不会被覆盖")
+        text = "旧版 3 事件钩子（未完整）：点「安装 Claude Code 钩子」升级到 6 个事件"
         fg = theme.ORANGE
     elif partial:
-        text = ("检测到旧版 5 事件钩子（未完整安装）：点「安装 Claude Code 钩子」"
-                "升级到 6 个事件（新增 PreToolUse：计划批准 / 提问选择），"
-                "不会重复添加，.bak 备份不会被覆盖")
+        text = ("旧版 5 事件钩子（未完整）：点「安装 Claude Code 钩子」升级到 6 个事件"
+                "（新增 PreToolUse）")
         fg = theme.ORANGE
     else:
-        text = ("未安装（可选）：只靠会话文件也能检测思考 / 忙碌 / 完成，"
-                "装钩子后可即时感知「等你确认」，并支持在桌宠旁确认权限、"
-                "批准计划与回答提问")
+        text = ("未安装（可选）：不装也能检测思考 / 忙碌 / 完成；"
+                "装后即时感知「等你确认」，并支持桌宠旁确认")
         fg = theme.MUTED
     dlg.agent_hook_lbl.config(text=text, fg=fg)
     try:
@@ -100,9 +97,8 @@ def _build_hook_card(dlg, parent) -> None:
     """「Claude Code 钩子（可选）」卡片：Node 检测、settings.json 路径、状态与安装 / 卸载按钮。"""
     body = theme.card(
         parent, "Claude Code 钩子（可选）",
-        "钩子让桌宠即时感知提交提示词 / 需要确认 / 回答结束 / 会话结束，并在打开「桌宠旁确认」"
-        "时等待你点击允许或拒绝、批准计划或回答提问（最长约 9 分钟，超时 / 关桌宠 / 关开关自动交回 "
-        "Claude Code 原生确认框）；只写本地文件，不联网、不读消息正文。")
+        "让桌宠即时感知等待确认 / 回答结束 / 会话结束，配合「桌宠旁确认」等待你操作；"
+        "只写本地文件，不联网、不读消息正文。")
     host = theme.field_row(body, "Node.js", 9)
     dlg.agent_node_lbl = tk.Label(
         host, text="检测中…", bg=theme.PANEL, fg=theme.MUTED,
@@ -129,11 +125,8 @@ def _build_hook_card(dlg, parent) -> None:
     dlg.agent_uninstall_btn.pack(side="left", padx=(10, 0))
     theme.hint(
         body,
-        "安装时会修改 ~/.claude/settings.json：首次修改前备份为 settings.json.momoyu.bak；"
-        "只追加 UserPromptSubmit / Notification / Stop / SessionEnd / PermissionRequest / "
-        "PreToolUse（仅 AskUserQuestion / ExitPlanMode）六个事件，其它设置与钩子原样保留；"
-        "「卸载钩子」按当前文件只删除 momoyu 写入的条目，不会回滚你后来改的其它设置。"
-        "新开的 Claude Code 会话自动生效，已在运行的会话重启后生效。")
+        "安装会修改 ~/.claude/settings.json（首次备份为 .momoyu.bak），只追加 6 个事件，"
+        "其它设置与钩子原样保留；卸载只删 momoyu 写入的条目。新会话自动生效，已运行的会话需重启。")
 
 
 def build_agent_page(dlg, parent) -> None:
@@ -141,27 +134,28 @@ def build_agent_page(dlg, parent) -> None:
     agent_cfg = agent_watch.clean_config(dlg.app.cfg.get("agent_watch"))
     body = theme.card(
         parent, "联动开关",
-        "默认关闭。开启后桌宠会随 Claude Code 的状态改变动作与台词；只读本机 "
-        "~/.claude/projects 下的会话文件与本地钩子事件，不读消息正文、不联网、不消耗 Token。"
-        "多会话时按「等待确认 > 忙碌 > 思考 > 刚完成」汇总，状态持续跟随 Claude Code。"
-        "实时状态见桌宠头顶气泡。")
+        "开启后桌宠随 Claude Code 状态改变动作与台词，多会话按「等待确认 > 忙碌 > 思考 > 刚完成」汇总。"
+        "只读本地会话文件与钩子事件，不联网、不读消息正文。实时状态见桌宠头顶气泡。")
     dlg.agent_enabled_var = tk.BooleanVar(value=bool(agent_cfg["enabled"]))
-    ttk.Checkbutton(body, text="启用 AI Agent 状态联动（首版仅支持 Claude Code）",
+    ttk.Checkbutton(body, text="启用 AI Agent 状态联动（支持 Claude Code）",
                     variable=dlg.agent_enabled_var,
                     style="wt.TCheckbutton").pack(anchor="w")
     dlg.agent_confirm_var = tk.BooleanVar(value=bool(agent_cfg["confirm"]))
     ttk.Checkbutton(body, text="在桌宠旁弹出权限确认框（默认关闭）",
                     variable=dlg.agent_confirm_var,
                     style="wt.TCheckbutton").pack(anchor="w", pady=(4, 0))
+    host = theme.field_row(body, "确认框样式", 9)
+    dlg.agent_style_var = tk.StringVar(value=agent_cfg["style"])
+    for key, label in agent_confirm_theme.STYLE_LABELS.items():
+        ttk.Radiobutton(host, text=label, variable=dlg.agent_style_var,
+                        value=key, style="wt.TRadiobutton").pack(
+                            side="left", padx=(0, 12))
     theme.hint(
         body,
-        "开启确认框后：Claude Code 发出权限请求时，桌宠旁会弹出 PowerShell 蓝底确认面板"
-        "（标题条可最小化 / 最大化 / 关闭），提供"
-        "「允许一次 / 总是允许（仅当 Claude Code 给出可记住的规则时显示）/ 拒绝 / 交给 CC 原生确认框」；"
-        "计划批准（ExitPlanMode）可点「批准并执行 / 拒绝，继续规划」，"
-        "提问（AskUserQuestion，含单选与复选框多选）在面板里选好提交后 Claude Code 直接采用。"
-        "只有你亲手操作才会生效，超时、关闭桌宠或关闭开关都会交回 Claude Code 原生确认框；"
-        "需要重新安装新版钩子（6 个事件，含 PreToolUse）。")
+        "开启后权限请求在桌宠旁弹出确认面板（样式见上，保存后下一个面板生效）："
+        "允许一次 / 总是允许（有可记住规则时显示）/ 拒绝 / 交给原生确认框；"
+        "计划（ExitPlanMode）与提问（AskUserQuestion）也可在面板中批准或选择。"
+        "超时、关闭桌宠或关闭开关即交回原生确认框。")
     _build_hook_card(dlg, parent)
     refresh_agent_hooks(dlg)
 

@@ -1,15 +1,16 @@
 # -*- coding: utf-8 -*-
-"""确认面板交互内容体（Tk UI，PowerShell 蓝底风格）：计划正文与单选 / 多选问题。
+"""确认面板交互内容体（Tk UI，按调色板配色）：计划正文与单选 / 多选问题。
 
 设计目标：
 - 只依赖 tkinter、agent_confirm_theme 与 agent_confirm_chrome；不 import settings_theme /
-  work_timer，不做 IO / 网络请求；配色与等宽字体统一取自 PowerShell 经典蓝底调色板。
-- PlanBody：只读滚动文本框展示计划正文，answers() 恒为 None（决定由面板按钮给出）。
+  work_timer，不做 IO / 网络请求；配色与字体取自传入的调色板（缺省 PowerShell 蓝）。
+- PlanBody：只读滚动文本框按块级 Markdown 渲染计划正文（MarkupText），
+  answers() 恒为 None（决定由面板按钮给出）。
 - QuestionBody：每题一块（header 小字 + 问题正文 + 选项），单选用 Radiobutton、
-  多选（multi_select=True）用 Checkbutton（复选框），选项下方显示淡色说明；内容放在
-  限高可滚动画布内，避免 4×4 选项超出屏幕。
-  answers() 仅在全部问题都已选择时返回 {问题原文: 选项 label 或按选项顺序用 ", "
-  连接的多个 label}，否则返回 None。
+  多选（multi_select=True）用 Checkbutton（复选框），选项文字与下方淡色说明按行内
+  Markdown 渲染（点选项文字等同点控件）；内容放在限高可滚动画布内，避免 4×4 选项
+  超出屏幕。answers() 仍返回原始问题 / 选项文本：全部问题都已选择时返回
+  {问题原文: 选项 label 或按选项顺序用 ", " 连接的多个 label}，否则返回 None。
 - 只构建控件与读值；Tk 异常由上层面板捕获处理。
 """
 
@@ -17,38 +18,40 @@ from __future__ import annotations
 
 import tkinter as tk
 
-import agent_confirm_chrome as chrome  # PowerShell 风格滚动条
-import agent_confirm_theme as ps  # PowerShell 蓝底配色与等宽字体
+import agent_confirm_chrome as chrome  # 调色板风格滚动条
+import agent_confirm_markup as markup  # Markdown 富文本 Text
+import agent_confirm_theme as ps  # 三套调色板
 
-# 尺寸常量（像素 / 字符）：按 Consolas 10pt 在 640px PowerShell 面板内不溢出取值
+# 尺寸常量（像素 / 字符）：按默认字体在 640px 面板内不溢出取值
 PLAN_ROWS = 14
 PLAN_WIDTH = 72
 QUESTION_AREA_MAX_H = 340
 QUESTION_AREA_MIN_H = 60
 QUESTION_AREA_WIDTH = 586
-QUESTION_WRAP = 574
-DESC_WRAP = 548
 ANSWER_JOIN = ", "
 
 
-class PlanBody:
-    """计划正文体：深蓝只读滚动文本框。"""
+def _palette(palette):
+    """取调色板：缺省时回退 PowerShell 蓝。"""
+    return palette if palette is not None else ps.POWERSHELL_THEME
 
-    def __init__(self, parent: tk.Misc, plan: str):
-        self.frame = tk.Frame(parent, bg=ps.BG)
-        self._text = tk.Text(
-            self.frame, height=PLAN_ROWS, width=PLAN_WIDTH, bg=ps.INPUT_BG,
-            fg=ps.FG, relief="flat", highlightthickness=1,
-            highlightbackground=ps.BORDER, font=ps.FONT_BODY,
-            wrap="word", padx=10, pady=8, takefocus=0,
-            insertbackground=ps.ACCENT, selectbackground=ps.SELECT_BG,
-            selectforeground=ps.FG)
-        self._bar = chrome.ps_scrollbar(self.frame, self._text.yview)
+
+class PlanBody:
+    """计划正文体：按块级 Markdown 渲染的只读滚动文本框（按调色板配色）。"""
+
+    def __init__(self, parent: tk.Misc, plan: str, palette=None):
+        pal = _palette(palette)
+        self._pal = pal
+        self.frame = tk.Frame(parent, bg=pal.bg)
+        self._text = markup.MarkupText(
+            self.frame, pal, blocks=True, height=PLAN_ROWS,
+            width=PLAN_WIDTH, bg=pal.input_bg, wrap="word",
+            padx=10, pady=8, border=pal.border)
+        self._bar = chrome.ps_scrollbar(self.frame, self._text.yview, palette=pal)
         self._text.configure(yscrollcommand=self._bar.set)
         self._text.pack(side="left", fill="both", expand=True)
         self._bar.pack(side="right", fill="y")
-        self._text.insert("1.0", str(plan or ""))
-        self._text.configure(state="disabled")
+        self._text.render_blocks(str(plan or ""))
 
     def answers(self) -> None:
         """计划体不产生 answers（批准 / 拒绝由面板按钮决定）。"""
@@ -62,19 +65,22 @@ class PlanBody:
 class QuestionBody:
     """提问选择体：单选 / 多选（复选框）问题列表，限高可滚动。"""
 
-    def __init__(self, parent: tk.Misc, questions: list[dict]):
+    def __init__(self, parent: tk.Misc, questions: list[dict], palette=None):
+        pal = _palette(palette)
+        self._pal = pal
         self._callbacks: list = []
         self._states: list[dict] = []
         self.questions = list(questions or [])
-        self.frame = tk.Frame(parent, bg=ps.BG)
+        self.frame = tk.Frame(parent, bg=pal.bg)
         self._canvas = tk.Canvas(
-            self.frame, bg=ps.BG, highlightthickness=0, bd=0,
+            self.frame, bg=pal.bg, highlightthickness=0, bd=0,
             width=QUESTION_AREA_WIDTH, height=QUESTION_AREA_MAX_H)
-        self._bar = chrome.ps_scrollbar(self.frame, lambda *args: self._canvas.yview(*args))
+        self._bar = chrome.ps_scrollbar(
+            self.frame, lambda *args: self._canvas.yview(*args), palette=pal)
         self._canvas.configure(yscrollcommand=self._bar.set)
         self._bar.pack(side="right", fill="y")
         self._canvas.pack(side="left", fill="both", expand=True)
-        self._inner = tk.Frame(self._canvas, bg=ps.BG)
+        self._inner = tk.Frame(self._canvas, bg=pal.bg)
         self._window = self._canvas.create_window(
             (0, 0), window=self._inner, anchor="nw")
         self._on_wheel = self._bind_wheel_handler()
@@ -93,22 +99,26 @@ class QuestionBody:
         self._on_inner_configure()
 
     # ---- 构建 ----
-    def _option_widget(self, multi: bool, label: str, var) -> tk.Widget:
-        """单个选项控件：多选 Checkbutton / 单选 Radiobutton（PowerShell 配色）。"""
+    def _option_widget(self, multi: bool, label: str, var,
+                       parent=None) -> tk.Widget:
+        """单个选项控件：多选 Checkbutton / 单选 Radiobutton（文字由其旁 MarkupText 渲染）。"""
+        pal = self._pal
+        parent = parent if parent is not None else self._inner
         common = dict(
-            text=label, bg=ps.BG, fg=ps.FG,
-            activebackground=ps.BG, activeforeground=ps.ACCENT,
-            selectcolor=ps.SELECT_BG, disabledforeground=ps.DISABLED,
+            text="", bg=pal.bg, fg=pal.fg,
+            activebackground=pal.bg, activeforeground=pal.accent,
+            selectcolor=pal.select_bg, disabledforeground=pal.disabled,
             highlightthickness=0, bd=0, anchor="w", justify="left",
-            wraplength=DESC_WRAP, font=ps.FONT_BODY, takefocus=0)
+            font=pal.font_body, takefocus=0)
         if multi:
-            return tk.Checkbutton(self._inner, variable=var,
+            return tk.Checkbutton(parent, variable=var,
                                   command=self._notify, **common)
-        return tk.Radiobutton(self._inner, variable=var, value=label,
+        return tk.Radiobutton(parent, variable=var, value=label,
                               command=self._notify, **common)
 
     def _build_questions(self) -> None:
-        """为每个问题构建标题、题干与选项控件，并记录读值所需变量。"""
+        """为每个问题构建标题、题干与选项行，并记录读值所需变量。"""
+        pal = self._pal
         for q in self.questions:
             if not isinstance(q, dict):
                 continue
@@ -116,13 +126,10 @@ class QuestionBody:
             text = str(q.get("question") or "")
             options = q.get("options") if isinstance(q.get("options"), list) else []
             if header:
-                tk.Label(self._inner, text=header, bg=ps.BG, fg=ps.ACCENT,
-                         font=ps.FONT_HEADER, anchor="w").pack(
+                tk.Label(self._inner, text=markup.plain_inline(header), bg=pal.bg,
+                         fg=pal.accent, font=pal.font_header, anchor="w").pack(
                              fill="x", padx=4, pady=(6, 0))
-            tk.Label(self._inner, text=text, bg=ps.BG, fg=ps.FG,
-                     font=ps.FONT_BODY, anchor="w", justify="left",
-                     wraplength=QUESTION_WRAP).pack(
-                         fill="x", padx=4, pady=(2, 4))
+            self._pack_markup(text, padx=4, pady=(2, 4))
             multi = q.get("multi_select") is True
             state = {"question": text, "multi": multi, "labels": [],
                      "items": [], "var": None}
@@ -136,21 +143,51 @@ class QuestionBody:
                 if not label:
                     continue
                 var = tk.BooleanVar(value=False) if multi else state["var"]
-                widget = self._option_widget(multi, label, var)
-                widget.pack(fill="x", padx=4, pady=(2, 0))
-                self._bind_wheel(widget)
+                row = tk.Frame(self._inner, bg=pal.bg)
+                row.pack(fill="x", padx=4, pady=(2, 0))
+                widget = self._option_widget(multi, label, var, row)
+                widget.pack(side="left", anchor="n")
+                label_text = markup.MarkupText(
+                    row, pal, auto_height=True, bg=pal.bg, cursor="hand2")
+                label_text.pack(side="left", fill="x", expand=True)
+                label_text.render_inline(label)
+                self._bind_invoke(label_text, widget)
+                for part in (row, widget, label_text):
+                    self._bind_wheel(part)
                 state["labels"].append(label)
                 if multi:
                     state["items"].append((label, var))
                 if desc:
-                    desc_lbl = tk.Label(
-                        self._inner, text=desc, bg=ps.BG, fg=ps.MUTED,
-                        font=ps.FONT_SMALL, anchor="w", justify="left",
-                        wraplength=DESC_WRAP)
-                    desc_lbl.pack(fill="x", padx=(26, 4), pady=(0, 2))
-                    self._bind_wheel(desc_lbl)
-            tk.Frame(self._inner, bg=ps.BG, height=4).pack(fill="x")
+                    desc_text = self._pack_markup(
+                        desc, fg=pal.muted, font=pal.font_small,
+                        padx=(26, 4), pady=(0, 2))
+                    self._bind_wheel(desc_text)
+            tk.Frame(self._inner, bg=pal.bg, height=4).pack(fill="x")
             self._states.append(state)
+
+    def _pack_markup(self, text: str, *, fg=None, font=None,
+                     padx=4, pady=(2, 4)) -> markup.MarkupText:
+        """在限高画布里放一段自动高度的行内 Markdown 文本并绑定滚轮。"""
+        widget = markup.MarkupText(
+            self._inner, self._pal, auto_height=True, bg=self._pal.bg,
+            fg=fg, font=font)
+        widget.pack(fill="x", padx=padx, pady=pady)
+        widget.render_inline(text)
+        self._bind_wheel(widget)
+        return widget
+
+    def _bind_invoke(self, target: tk.Widget, ctrl: tk.Widget) -> None:
+        """点富文本文字等同点单 / 复选框，并阻止 Text 自己的选区处理。"""
+        def on_click(_event):
+            try:
+                ctrl.invoke()
+            except tk.TclError:
+                pass
+            return "break"
+        try:
+            target.bind("<Button-1>", on_click)
+        except tk.TclError:
+            pass
 
     def _bind_wheel(self, widget: tk.Widget) -> None:
         """给子控件也绑定滚轮，指针停在选项上时也能滚动。"""
@@ -200,12 +237,18 @@ class QuestionBody:
                     self._canvas.yview_scroll(step, "units")
             except tk.TclError:
                 pass
+            return "break"
         return on_wheel
 
     def _on_inner_configure(self, _event=None) -> None:
+        """内容高度变化时更新滚动区域，并把画布高度贴合内容（限高内）。"""
         try:
             self._canvas.configure(scrollregion=self._canvas.bbox("all"))
-        except tk.TclError:
+            height = int(self._inner.winfo_reqheight())
+            wanted = max(QUESTION_AREA_MIN_H, min(QUESTION_AREA_MAX_H, height))
+            if int(self._canvas.cget("height")) != wanted:
+                self._canvas.configure(height=wanted)
+        except (tk.TclError, ValueError):
             pass
 
     def _on_canvas_configure(self, event=None) -> None:

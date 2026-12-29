@@ -1,6 +1,6 @@
 {
   "name": "momoyu",
-  "version": "0.1.11",
+  "version": "0.1.13",
   "description": "WorkTimer 摸鱼计时 + AI 桌宠（Windows 桌面应用）",
   "bin": {
     "momoyu": "bin/momoyu.js"

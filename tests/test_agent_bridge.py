@@ -181,7 +181,9 @@ class BridgeAttachTests(_BridgeBase):
         self.assertEqual(len(self.controllers), 1)
         self.assertEqual(ctrl.resumes, 2)
         self.assertEqual(set(self.factory_kwargs),
-                         {"root", "pet_getter", "pending_getter", "respond"})
+                         {"root", "pet_getter", "pending_getter", "respond",
+                          "style_getter"})
+        self.assertEqual(self.factory_kwargs["style_getter"](), "powershell")
         self.assertIs(self.factory_kwargs["pet_getter"](), self.pet)
 
     def test_pet_closed_suspends_and_removes_heartbeat(self):
@@ -423,7 +425,8 @@ class BridgeErrorTests(_BridgeBase):
         self.assertEqual(agent_bridge.DEFAULT_CONFIG,
                          agent_watch.DEFAULT_CONFIG)
         self.assertEqual(agent_bridge.clean_config({"enabled": True}),
-                         {"enabled": True, "confirm": False})
+                         {"enabled": True, "confirm": False,
+                          "style": "powershell"})
 
 
 if __name__ == "__main__":

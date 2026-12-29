@@ -18,13 +18,19 @@ import os
 import tempfile
 import time
 
+import agent_confirm_theme  # 确认面板样式名规范化（纯数据）
 import agent_hooks  # Claude Code 钩子安装 / 卸载与脚本内容
 import agent_permission  # 权限确认协议：心跳、请求 / 响应与清理
 import agent_sessions  # 多会话状态存储与聚合
 import agent_state  # Agent 状态解析（会话行 / 钩子事件）
 
-# 配置：默认关闭；confirm 为「在桌宠旁弹出权限确认框」，默认也关闭
-DEFAULT_CONFIG = {"enabled": False, "confirm": False}
+# 配置：默认关闭；confirm 为「在桌宠旁弹出权限确认框」，默认也关闭；
+# style 为确认面板样式（powershell=PowerShell 蓝 / dark=深色 / light=浅色）
+DEFAULT_CONFIG = {
+    "enabled": False,
+    "confirm": False,
+    "style": agent_confirm_theme.DEFAULT_STYLE,
+}
 
 # 钩子事件文件（位于 momoyu 数据目录）
 EVENTS_FILE_NAME = agent_hooks.EVENTS_FILE_NAME
@@ -57,11 +63,12 @@ uninstall_hooks = agent_hooks.uninstall_hooks
 
 
 def clean_config(raw: object) -> dict:
-    """归一化 agent_watch 配置：只保留 enabled / confirm 布尔，非法 / 缺省为关闭。"""
+    """归一化 agent_watch 配置：enabled / confirm 布尔为真才开启；style 非法 / 缺省回退 PowerShell 蓝。"""
     data = raw if isinstance(raw, dict) else {}
     return {
         "enabled": data.get("enabled") is True,
         "confirm": data.get("confirm") is True,
+        "style": agent_confirm_theme.normalize_style_name(data.get("style")),
     }
 
 
