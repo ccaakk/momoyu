@@ -31,7 +31,7 @@ from typing import Any, Callable
 
 import fitting_room_meta  # 皮肤安装元数据（纯标准库）
 
-DEFAULT_BASE_URL = "https://111.229.212.231"
+DEFAULT_BASE_URL = ""
 ENV_BASE_URL = "WORKTIMER_FITTING_BASE_URL"
 ENV_TOKEN = "WORKTIMER_FITTING_TOKEN"
 UA = "WorkTimer/1.0 (fitting-room pet client)"
