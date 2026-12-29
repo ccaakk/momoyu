@@ -22,19 +22,19 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta
 from tkinter import messagebox, ttk
 
-try:                      # 桌宠库依赖 Pillow；缺失时主程序仍可正常使用
-    import petdex
-except Exception:         # noqa: BLE001 - 任何导入失败都降级为“库不可用”
-    petdex = None
+petdex = None             # 桌宠库依赖 Pillow，延迟到首次打开桌宠库时再导入
 
 import app_update         # 应用内检查更新（纯标准库，仅点击时联网）
 import chat_theme         # 聊天界面双主题调色板（纯数据）
 import chat_view          # 聊天气泡视图（可选功能，纯 Tk）
+import config_io          # 配置读写：损坏备份 / 原子写（纯标准库）
+import crash_log          # 未捕获异常写本地日志（纯标准库）
 import fitting_room_client  # 试衣间桌宠客户端（纯标准库，仅用户操作时联网）
 import fitting_room_dialog  # 试衣间桌宠窗口（Tk）
 import pet_ai             # 可选 AI 接入；纯标准库，无网络副作用
 import pet_mind           # 桌宠心智：心情/好感/内心台词调度（纯逻辑）
 import pet_zoom           # 桌宠缩放纯函数 / 滚轮钩子（纯标准库）
+import single_instance    # Windows 单实例互斥（纯标准库）
 import skin_switch        # 桌宠切皮肤：后台加载 + 原地换皮（不依赖 Tk）
 import stream_pacing      # 流式打字机节奏（纯数值，无 Tk）
 import version            # 应用版本号（唯一来源）
@@ -147,20 +147,15 @@ def _clean_commissions(raw):
 def load_config():
     cfg = dict(DEFAULT_CONFIG)
     cfg["commissions"] = []   # 不共享 DEFAULT_CONFIG 里的可变默认值
-    try:
-        with open(CONFIG_PATH, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        if isinstance(data, dict):
-            cfg.update({k: v for k, v in data.items()
-                        if k not in ("holiday_cache", "commissions")})
-            cache = data.get("holiday_cache")
-            if isinstance(cache, dict):
-                cfg["holiday_cache"] = cache
-            raw_bonus = data.get("commissions")
-            if isinstance(raw_bonus, list):
-                cfg["commissions"] = _clean_commissions(raw_bonus)
-    except (OSError, ValueError):
-        pass
+    data, _status = config_io.read_config_file(CONFIG_PATH)  # 损坏会备份并记提示
+    cfg.update({k: v for k, v in data.items()
+                if k not in ("holiday_cache", "commissions")})
+    cache = data.get("holiday_cache")
+    if isinstance(cache, dict):
+        cfg["holiday_cache"] = cache
+    raw_bonus = data.get("commissions")
+    if isinstance(raw_bonus, list):
+        cfg["commissions"] = _clean_commissions(raw_bonus)
     # 容忍旧配置/手改配置里的非法提醒参数
     cfg["reminder_enabled"] = bool(cfg.get("reminder_enabled", True))
     try:
@@ -180,14 +175,7 @@ def load_config():
 
 
 def save_config(cfg) -> bool:
-    tmp = CONFIG_PATH + ".tmp"
-    try:
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(cfg, f, ensure_ascii=False, indent=2)
-        os.replace(tmp, CONFIG_PATH)
-        return True
-    except OSError:
-        return False
+    return config_io.write_config_file(CONFIG_PATH, cfg)
 
 
 def parse_hhmm(text, fallback_min):
@@ -514,6 +502,10 @@ class FloatingWindow:
     def __init__(self, root):
         self.root = root
         self.cfg = load_config()
+        notice = config_io.take_notice()   # 配置损坏恢复提示（只弹一次）
+        if notice:
+            self.root.after(300, lambda: messagebox.showwarning(
+                "WorkTimer", notice, parent=self.root))
         self.checker = WorkDayChecker(self.cfg)
         self.calc = PayCalculator(self.cfg)
         self.hidden = False
@@ -717,15 +709,11 @@ class FloatingWindow:
             return None
 
     def _pet_meta(self):
-        """当前角色的描述；桌宠未打开时也能从磁盘皮肤推导。"""
+        """当前角色的描述；桌宠未打开时直接读 pet.json，不整包加载皮肤。"""
         try:
             if self.pet is not None and not getattr(self.pet, "_closed", True):
                 return dict(getattr(self.pet, "_ai_meta", pet_ai.DEFAULT_META))
-            from pet_skin import load_or_fallback
-            path = self._selected_skin_dir()
-            skin = load_or_fallback(path)
-            name = str(skin.manifest.get("display_name") or "")
-            return pet_ai.character_meta(path, display_name=name)
+            return pet_ai.character_meta(self._selected_skin_dir())
         except Exception:
             return dict(pet_ai.DEFAULT_META)
 
@@ -750,13 +738,14 @@ class FloatingWindow:
         """20px 桌宠图标：优先当前皮肤头部裁剪，失败回退迷你鲸鱼。"""
         try:
             from PIL import ImageTk
-            from pet_skin import load_or_fallback, render_mini_icon
+            from pet_skin import render_mini_icon
             # 桌宠开着时以它实际加载的皮肤为准，避免切换后图标滞后
-            skin = (getattr(self.pet, "skin", None) or self.pet_skin
-                    or load_or_fallback(self._selected_skin_dir()))
-            if self.pet is None:
-                self.pet_skin = skin
-            img = render_mini_icon(skin, 20, bg=CARD)
+            skin = getattr(self.pet, "skin", None) or self.pet_skin
+            if skin is None:   # 未加载皮肤：只读 manifest + 小图，不整包加载
+                from pet_icon import render_icon
+                img = render_icon(self._selected_skin_dir(), 20, bg=CARD)
+            else:
+                img = render_mini_icon(skin, 20, bg=CARD)
             if img is None:
                 return self._mini_whale_photo(color)
             self._icon_photo = ImageTk.PhotoImage(img, master=self.root)
@@ -1342,6 +1331,12 @@ class FloatingWindow:
 
     def _open_petdex(self):
         """打开桌宠库；已打开时只唤起，避免多个入口重复开窗。"""
+        global petdex
+        if petdex is None:
+            try:
+                import petdex  # 延迟导入：首次打开桌宠库才加载 Pillow
+            except Exception:
+                petdex = None
         for win in self.root.winfo_children():
             if isinstance(win, PetdexDialog):
                 try:
@@ -6452,7 +6447,12 @@ class PetdexDialog(tk.Toplevel):
 # ---------------------------------------------------------------- 入口
 
 def main():
+    if not single_instance.ensure_single():
+        return
+    log_dir = os.path.dirname(CONFIG_PATH)
+    crash_log.install(log_dir)
     root = tk.Tk()
+    crash_log.hook_tk(root, log_dir)
     FloatingWindow(root)
     root.mainloop()
 

@@ -5,7 +5,7 @@
     「刷新」拉取当前账号在试衣间生成的桌宠皮肤列表（只发一次 GET /api/pet/skins）
     「下载并换装」下载 bundle.zip -> 校验 -> 原子安装 -> 切换桌宠
     「使用」「删除」本地已安装的试衣间皮肤（只删 source.provider=fitting-room）
-不做后台定时轮询：只有打开窗口、点刷新、点下载时才联网。
+不做后台定时轮询：打开窗口只读本地已安装列表，点刷新、点下载时才联网。
 """
 
 from __future__ import annotations
@@ -122,7 +122,8 @@ class FittingRoomDialog(tk.Toplevel):
                   relief="flat",
                   font=("Microsoft YaHei UI", 8)).pack(side="right")
 
-        tk.Label(self, text="只在你点刷新/下载时访问试衣间；皮肤保存在 assets/pets/ 下。",
+        tk.Label(self, text="打开窗口只显示本地皮肤；点刷新/下载才访问试衣间，"
+                            "皮肤保存在 assets/pets/ 下。",
                  bg=BG, fg=GRAY, font=("Microsoft YaHei UI", 7)).pack(
                      anchor="w", pady=(6, 0))
 
@@ -133,7 +134,9 @@ class FittingRoomDialog(tk.Toplevel):
         self.geometry(f"620x500+{x}+{y}")
 
         self._poll_id = self.after(80, self._poll)
-        self.refresh()
+        self._local = self._read_local()
+        self._render()
+        self._status("点「刷新」获取服务器上的皮肤列表", GRAY)
 
     # ---- 小部件 ----
     @staticmethod
@@ -264,7 +267,7 @@ class FittingRoomDialog(tk.Toplevel):
             self._installing_id = None
             self._install_text = ""
             self._local = self._read_local()
-            self._render()
+            self._render(keep_scroll=True)
             self._switch_to(name, display, f"已下载并切换到 {display}",
                             "安装完成，但切换皮肤失败")
         elif kind == "install_err":
@@ -274,16 +277,17 @@ class FittingRoomDialog(tk.Toplevel):
             self._busy = False
             self._installing_id = None
             self._install_text = ""
-            self._render()
+            self._render(keep_scroll=True)
             self._status(f"下载失败：{err}", P_ERROR)
 
     # ---- 行渲染 ----
-    def _render(self):
+    def _render(self, keep_scroll=False):
+        """重画皮肤行；keep_scroll=True 时保持当前滚动位置（安装/更新后不跳顶）。"""
+        top = self.canvas.yview()[0] if keep_scroll else 0.0
         for widget in self.rows.winfo_children():
             widget.destroy()
         self._row_buttons = {}
         self._row_labels = {}
-        self.canvas.yview_moveto(0)
         server_ids = {s.id for s in self._skins}
         for skin in self._skins:
             self._build_server_row(skin)
@@ -297,10 +301,19 @@ class FittingRoomDialog(tk.Toplevel):
                 text = ("还没有桌宠皮肤：先到网页「桌宠」页生成，"
                         "再回来点「刷新」。")
             else:
-                text = "正在刷新…"
+                text = ("正在刷新…" if self._gen
+                        else "点「刷新」获取服务器列表。")
             tk.Label(self.rows, text=text, bg=CARD, fg=GRAY, justify="left",
                      wraplength=540,
                      font=("Microsoft YaHei UI", 9)).pack(padx=12, pady=28)
+        if top > 0:
+            try:
+                self.canvas.update_idletasks()
+                self.canvas.yview_moveto(top)
+            except tk.TclError:
+                pass
+        else:
+            self.canvas.yview_moveto(0)
 
     def _server_info(self, info, skin, has_update):
         """服务器行左侧信息区：名称 + 状态摘要 + 更新/错误/生成中提示。"""
@@ -485,7 +498,7 @@ class FittingRoomDialog(tk.Toplevel):
             return
         self._switching = True
         self._status(f"正在切换到 {display}…", ACCENT)
-        self._render()
+        self._render(keep_scroll=True)
 
         def done(ok, err):
             self._switching = False
@@ -493,7 +506,7 @@ class FittingRoomDialog(tk.Toplevel):
                 return
             try:
                 self._local = self._read_local()
-                self._render()
+                self._render(keep_scroll=True)
                 if ok:
                     self._status(done_text or f"已切换为 {display}", GREEN)
                     pet = getattr(self.app, "pet", None)

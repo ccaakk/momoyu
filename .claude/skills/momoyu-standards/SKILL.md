@@ -54,12 +54,13 @@ work_timer.py / *_dialog.py / *_view.py   （UI / 编排）
 
 当前的纯逻辑模块：`pet_zoom.py`、`rig_model.py`、`stream_pacing.py`、`pet_mind.py`、
 `markdown_lite.py`、`chat_theme.py`、`code_highlight.py`、`pet_ai.py`、`app_update.py`、
-`fitting_room_client.py`、`fitting_room_meta.py`、`atlas_model.py`、`skin_switch.py`。
+`fitting_room_client.py`、`fitting_room_meta.py`、`atlas_model.py`、`skin_switch.py`、
+`config_io.py`、`crash_log.py`、`single_instance.py`。
 
 - 新功能只要包含「能算出来、不依赖窗口」的部分，就先把这部分放进纯逻辑模块，再在 UI 层调用它。
 - 模块 docstring 要写明「不依赖 tkinter / Pillow，可离线单测」之类的边界声明。
 - Pillow / Pygments 只在渲染、高亮、图像相关模块里使用（`rig_render.py`、`rig_pet.py`、
-  `fish_art.py`、`code_highlight.py`、`pet_skin.py` 等）；可选依赖缺失必须降级而不是崩溃
+  `pet_icon.py`、`fish_art.py`、`code_highlight.py`、`pet_skin.py` 等）；可选依赖缺失必须降级而不是崩溃
   （缺 Pygments 回退纯文本、坏 rig 数据回退大肥鱼）。
 - 联网模块（`app_update.py`、`fitting_room_client.py`、`pet_ai.py`）只在用户操作时发请求，
   import 时不得有 IO / 网络副作用。
