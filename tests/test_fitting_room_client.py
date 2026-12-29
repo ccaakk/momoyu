@@ -228,8 +228,8 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(got["token"], "cfgtok")
 
     def test_validate_base_url(self):
-        self.assertEqual(frc.validate_base_url("https://111.229.212.231/"),
-                         "https://111.229.212.231")
+        self.assertEqual(frc.validate_base_url("https://fit.example.com/"),
+                         "https://fit.example.com")
         self.assertEqual(frc.validate_base_url("http://127.0.0.1:8080/"),
                          "http://127.0.0.1:8080")
         self.assertEqual(frc.validate_base_url("http://localhost:1234"),
