@@ -634,11 +634,12 @@ def _load_mini(manifest: dict[str, Any], skin_dir: str,
 
 
 def load_skin(skin_dir: str, size: tuple[int, int] | None = None, *,
-              zoom: float = 1.0) -> Skin:
+              zoom: float = 1.0, _manifest: dict | None = None,
+              _fp: tuple | None = None) -> Skin:
     """加载并归一化皮肤；失败抛 SkinError。zoom 为缩放倍率（0.5~4.0）。"""
     if not os.path.isdir(skin_dir):
         raise SkinError(f"皮肤目录不存在: {skin_dir}")
-    base_manifest = _read_manifest(skin_dir)
+    base_manifest = _manifest or _read_manifest(skin_dir)
     base_win = (int(base_manifest["window"]["w"]),
                 int(base_manifest["window"]["h"]))
     if size is not None:
@@ -656,7 +657,7 @@ def load_skin(skin_dir: str, size: tuple[int, int] | None = None, *,
     if isinstance(render, dict) and render.get("kind") in ("rig", "atlas"):
         import pet_render
         skin = pet_render.load_render_skin(render, skin_dir, base_manifest,
-                                           win, zoom=zoom)
+                                           win, zoom=zoom, fingerprint=_fp)
         if skin is not None:
             return skin
 
@@ -769,7 +770,7 @@ def load_skin(skin_dir: str, size: tuple[int, int] | None = None, *,
         fx_count=tuple(fx.get("count", [2, 4])),  # type: ignore[arg-type]
         has_blink=has_blink,
         mini_rgba=_load_mini(manifest, skin_dir, aligned),
-        cache_key=_fingerprint(skin_dir, manifest),
+        cache_key=_fp or _fingerprint(skin_dir, manifest),
         warning="; ".join(warnings),
         idle_keys=tuple(k for k in cycle if k in frames),
         idle_step_ms=max(80, min(1000, int(manifest.get("motion", {})
@@ -817,7 +818,7 @@ def load_skin_cached(skin_dir: str, *, zoom: float = 1.0) -> Skin:
     skin = _cache_get(_SKIN_CACHE, key)
     if skin is not None:
         return skin
-    skin = load_skin(skin_dir, zoom=percent_to_zoom(pct))
+    skin = load_skin(skin_dir, zoom=percent_to_zoom(pct), _manifest=manifest, _fp=fp)
     _cache_put(_SKIN_CACHE, key, skin, _SKIN_CACHE_MAX)
     return skin
 

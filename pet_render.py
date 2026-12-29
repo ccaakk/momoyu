@@ -16,8 +16,11 @@ from typing import Any
 
 def load_render_skin(render: dict[str, Any], skin_dir: str,
                      base_manifest: dict[str, Any], win: tuple[int, int], *,
-                     zoom: float = 1.0):
-    """按 render.kind 加载渲染皮肤；返回 None 表示交给帧图路径处理。"""
+                     zoom: float = 1.0, fingerprint: tuple | None = None):
+    """按 render.kind 加载渲染皮肤；返回 None 表示交给帧图路径处理。
+
+    fingerprint 为调用方已算好的素材指纹，传下去避免重复扫盘。
+    """
     import pet_skin
     kind = render.get("kind")
     if kind == "atlas" and base_manifest.get("frames"):
@@ -26,10 +29,10 @@ def load_render_skin(render: dict[str, Any], skin_dir: str,
         if kind == "rig":
             import rig_pet
             return rig_pet.load_rig_skin(skin_dir, base_manifest, win,
-                                         zoom=zoom)
+                                         zoom=zoom, fingerprint=fingerprint)
         import atlas_pet
         return atlas_pet.load_atlas_skin(skin_dir, base_manifest, win,
-                                         zoom=zoom)
+                                         zoom=zoom, fingerprint=fingerprint)
     except pet_skin.SkinError:
         raise
     except Exception as exc:  # noqa: BLE001 - 统一转成 SkinError

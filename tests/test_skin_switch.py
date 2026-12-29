@@ -161,12 +161,14 @@ class _FakeApp:
         self.btn_updated = 0
         self.upgraded = []
         self.toggled = 0
+        self.preloaded = None
 
     def _upgrade_skin_if_needed(self, path):
         self.upgraded.append(path)
 
-    def toggle_pet(self):
+    def toggle_pet(self, preloaded=None):
         self.toggled += 1
+        self.preloaded = preloaded
 
     def _update_pet_btn(self):
         self.btn_updated += 1
@@ -423,6 +425,7 @@ class SkinSwitchSessionTests(unittest.TestCase):
         self.assertEqual(done, [(True, "")])
         self.assertEqual(app.toggled, 1)
         self.assertIsNotNone(app.pet_skin)
+        self.assertIs(app.preloaded, app.pet_skin)  # 同步路径复用刚加载的皮肤
         self.assertEqual(app.cfg["pet_skin"], "")
         self.assertEqual(len(self.saves), 1)
         self.assertEqual(self.warns, [])

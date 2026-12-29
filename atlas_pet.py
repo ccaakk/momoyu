@@ -155,7 +155,8 @@ def _build_skin(skin_dir: str, base_manifest: dict[str, Any],
                 manifest: dict[str, Any], win: tuple[int, int], zoom: float,
                 tracks: list[atlas_model.AtlasTrack], warnings: list[str],
                 frames: dict[str, Image.Image],
-                aligned: dict[str, Image.Image]):
+                aligned: dict[str, Image.Image],
+                fingerprint: tuple | None = None):
     """组装 pet_skin.Skin：idle 轨进 idle_keys，其余轨进 actions。"""
     import pet_skin
     idle_track = next(t for t in tracks if t.key == "idle")
@@ -193,7 +194,7 @@ def _build_skin(skin_dir: str, base_manifest: dict[str, Any],
         fx_count=tuple(fx.get("count", [2, 4])),
         has_blink=False,
         mini_rgba=mini,
-        cache_key=pet_skin._fingerprint(skin_dir, manifest),
+        cache_key=fingerprint or pet_skin._fingerprint(skin_dir, manifest),
         warning="; ".join(warnings),
         idle_keys=idle_keys,
         idle_step_ms=max(80, min(1000, int(idle_track.step_ms))),
@@ -215,7 +216,8 @@ def validate_atlas(skin_dir: str, manifest: dict[str, Any]) -> None:
 
 
 def load_atlas_skin(skin_dir: str, base_manifest: dict[str, Any],
-                    win: tuple[int, int], *, zoom: float = 1.0):
+                    win: tuple[int, int], *, zoom: float = 1.0,
+                    fingerprint: tuple | None = None):
     """加载动作图集皮肤并返回 pet_skin.Skin；任何结构/素材问题抛 SkinError。"""
     import pet_skin
     manifest = pet_skin.scale_manifest(base_manifest, zoom, win=win)
@@ -226,7 +228,7 @@ def load_atlas_skin(skin_dir: str, base_manifest: dict[str, Any],
     aligned = _normalize_frames(canvases, manifest, win)
     frames = _flatten_frames(aligned, manifest)
     return _build_skin(skin_dir, base_manifest, manifest, win, zoom,
-                       tracks, warnings, frames, aligned)
+                       tracks, warnings, frames, aligned, fingerprint)
 
 
 __all__ = ["validate_atlas", "load_atlas_skin"]

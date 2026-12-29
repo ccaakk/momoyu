@@ -12,7 +12,9 @@ import html
 import re
 import unicodedata
 import urllib.parse
-from dataclasses import dataclass
+from collections.abc import Sequence
+from dataclasses import dataclass, field
+from functools import lru_cache
 
 
 @dataclass(frozen=True)
@@ -36,10 +38,12 @@ class Block:
     marker: str = ""                 # 列表符号："•" 或 "1."
     lang: str = ""                   # 代码块语言
     text: str = ""                   # code / table 原文
+    line: int = field(default=0, compare=False, repr=False)  # 起始行号
 
 
 # ---------------------------------------------------------------- 表格布局
 
+@lru_cache(maxsize=2048)
 def display_width(text: str) -> int:
     """文本的显示宽度：ASCII 记 1，全角/CJK 记 2，Tab 记 4。"""
     width = 0
@@ -320,8 +324,8 @@ def _starts_block(lines: list[str], i: int) -> bool:
                 or _is_table_start(lines, i))
 
 
-def _parse_fence(lines: list[str], i: int,
-                 fence: tuple[str, str]) -> tuple[int, Block]:
+def _parse_fence(lines: list[str], i: int, fence: tuple[str, str],
+                 line: int = 0) -> tuple[int, Block]:
     marker, lang = fence
     body: list[str] = []
     i += 1
@@ -333,13 +337,16 @@ def _parse_fence(lines: list[str], i: int,
             break
         body.append(lines[i])
         i += 1
-    return i, Block("code", text="\n".join(body), lang=lang)
+    return i, Block("code", text="\n".join(body), lang=lang, line=line)
 
 
-def parse(markdown: str) -> list[Block]:
-    """解析 Markdown；对任意（流式）前缀都安全。"""
-    text = str(markdown or "").replace("\r\n", "\n").replace("\r", "\n")
-    lines = text.split("\n")
+def _normalize(markdown: str) -> str:
+    """统一换行符为 \\n。"""
+    return str(markdown or "").replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _parse_lines(lines: list[str], first_line: int) -> list[Block]:
+    """解析已归一化的行列表；每个块记录起始行号 first_line + 下标。"""
     blocks: list[Block] = []
     i = 0
     while i < len(lines):
@@ -347,9 +354,10 @@ def parse(markdown: str) -> list[Block]:
         if not line.strip():
             i += 1
             continue
+        start = first_line + i
         fence = _match_fence(line)
         if fence is not None:
-            i, block = _parse_fence(lines, i, fence)
+            i, block = _parse_fence(lines, i, fence, start)
             blocks.append(block)
             continue
         heading = _HEADING_RE.match(line)
@@ -357,11 +365,11 @@ def parse(markdown: str) -> list[Block]:
             level = len(heading.group(1))
             content = re.sub(r"\s+#+\s*$", "", heading.group(2)).strip()
             blocks.append(Block("heading", spans=inline_spans(content),
-                                level=level))
+                                level=level, line=start))
             i += 1
             continue
         if _RULE_RE.match(line):
-            blocks.append(Block("rule"))
+            blocks.append(Block("rule", line=start))
             i += 1
             continue
         if _QUOTE_RE.match(line):
@@ -371,7 +379,8 @@ def parse(markdown: str) -> list[Block]:
                     re.sub(r"^\s{0,3}>\s?", "", lines[i]))
                 i += 1
             blocks.append(Block("quote",
-                                spans=inline_spans("\n".join(quote_lines))))
+                                spans=inline_spans("\n".join(quote_lines)),
+                                line=start))
             continue
         if _is_table_start(lines, i):
             table_lines = [lines[i], lines[i + 1]]
@@ -380,13 +389,13 @@ def parse(markdown: str) -> list[Block]:
                 table_lines.append(lines[i])
                 i += 1
             body = [table_lines[0]] + table_lines[2:]
-            blocks.append(Block("table", text="\n".join(body)))
+            blocks.append(Block("table", text="\n".join(body), line=start))
             continue
         item = _match_list(line)
         if item is not None:
             level, marker, content = item
             blocks.append(Block("list_item", spans=inline_spans(content),
-                                level=level, marker=marker))
+                                level=level, marker=marker, line=start))
             i += 1
             continue
         para = [line]
@@ -396,5 +405,28 @@ def parse(markdown: str) -> list[Block]:
             para.append(lines[i])
             i += 1
         blocks.append(Block("paragraph",
-                            spans=inline_spans("\n".join(para))))
+                            spans=inline_spans("\n".join(para)),
+                            line=start))
     return blocks
+
+
+def parse(markdown: str) -> list[Block]:
+    """解析 Markdown；对任意（流式）前缀都安全。"""
+    return _parse_lines(_normalize(markdown).split("\n"), 0)
+
+
+def parse_stream(markdown: str, prev_raw: str = "",
+                 prev_blocks: Sequence[Block] = ()) -> list[Block]:
+    """流式增量解析：新文本以上一轮为前缀时只重解析最后一个块及之后。
+
+    追加文本只会影响最后一个块（段落续行、表格分隔行回看、未闭合围栏
+    延续都落在最后块内），前面的块直接复用；不满足前提时回退全量 parse。
+    """
+    text = str(markdown or "")
+    if not prev_blocks or not prev_raw or not text.startswith(prev_raw):
+        return parse(text)
+    lines = _normalize(text).split("\n")
+    start = int(getattr(prev_blocks[-1], "line", 0))
+    start = max(0, min(start, len(lines) - 1))
+    tail = _parse_lines(lines[start:], start)
+    return [*prev_blocks[:-1], *tail]

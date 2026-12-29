@@ -33,11 +33,13 @@ import fitting_room_client  # 试衣间桌宠客户端（纯标准库，仅用�
 import fitting_room_dialog  # 试衣间桌宠窗口（Tk）
 import pet_ai             # 可选 AI 接入；纯标准库，无网络副作用
 import pet_mind           # 桌宠心智：心情/好感/内心台词调度（纯逻辑）
+import pet_open           # 打开桌宠：同步 / 占位异步加载（不依赖 Tk）
 import pet_zoom           # 桌宠缩放纯函数 / 滚轮钩子（纯标准库）
 import single_instance    # Windows 单实例互斥（纯标准库）
 import skin_switch        # 桌宠切皮肤：后台加载 + 原地换皮（不依赖 Tk）
 import stream_pacing      # 流式打字机节奏（纯数值，无 Tk）
 import version            # 应用版本号（唯一来源）
+import zoom_preview       # 桌宠缩放预览缓存（Pillow，不依赖 Tk）
 
 
 def rr_points(x1, y1, x2, y2, r):
@@ -526,6 +528,7 @@ class FloatingWindow:
         self.pet_skin = None            # 当前桌宠皮肤（图片女孩或鱼兜底）
         self._skin_warned = False       # 素材缺失提示只弹一次
         self._skin_switch = None        # 切皮肤会话（懒创建，见 apply_skin）
+        self._pet_opener = None         # 打开桌宠会话（懒创建，见 toggle_pet）
 
         # 健康提醒（运行时状态，不写入配置）
         self._reminder_dialog = None     # 当前提醒弹窗，保证同时只有一个
@@ -779,46 +782,19 @@ class FloatingWindow:
         bg = "#33414f" if hover else "#28313d"
         self.cv.itemconfig(self.it_btn_bg, fill=bg)
 
-    def toggle_pet(self):
+    def toggle_pet(self, preloaded=None):
         """桌宠按钮：开/关桌宠（当前选中皮肤，素材缺失时回退大肥鱼）。"""
         if self.pet is not None:
             self.pet._exit()  # 关闭并触发 _on_pet_exit 恢复状态
             return
-        try:
-            from pet_skin import load_or_fallback
-            path = self._selected_skin_dir()
-            self._upgrade_skin_if_needed(path)
-            pct = pet_zoom.normalize_percent(self.cfg.get("pet_scale"))
-            skin = load_or_fallback(path, zoom=pet_zoom.percent_to_zoom(pct))
-            self.pet_skin = skin
-            self.pet = BigFishPet(self, skin=skin)
-        except Exception as exc:
-            self.pet = None
-            try:
-                self._update_pet_btn()
-                self._refresh()
-            except tk.TclError:
-                pass
-            messagebox.showerror(
-                "WorkTimer",
-                "桌宠需要 Pillow 才能渲染。\n"
-                "请运行：py -3.11 -m pip install -r requirements.txt\n"
-                f"详情：{exc}",
-                parent=self.root,
-            )
-            return
-        self._update_pet_btn()
-        self._refresh()
-        if skin.degraded and not self._skin_warned:
-            self._skin_warned = True
-            reason = skin.warning or "未找到 assets/girl 素材"
-            self.root.after(150, lambda: messagebox.showwarning(
-                "WorkTimer",
-                "未找到可用的桌宠素材，已临时使用大肥鱼。\n"
-                f"原因：{reason}\n"
-                "把图片放到程序目录 assets/girl/ 后重新打开桌宠即可切换。",
-                parent=self.root,
-            ))
+        if self._pet_opener is None:
+            self._pet_opener = pet_open.PetOpener(
+                self, make_pet=lambda skin: BigFishPet(self, skin=skin),
+                warn=lambda text: messagebox.showwarning(
+                    "WorkTimer", text, parent=self.root),
+                error=lambda text: messagebox.showerror(
+                    "WorkTimer", text, parent=self.root))
+        self._pet_opener.open(preloaded)
 
     def apply_skin(self, name, on_done=None):
         """切换到指定桌宠目录；校验失败保留原皮肤。桌宠开着时异步原地换皮。"""
@@ -1551,6 +1527,7 @@ class BigFishPet(tk.Toplevel):
         self._zoom_final_pct = self._zoom_pct
         self._zoom_preview_pct = self._zoom_pct
         self._zoom_base_skin = skin
+        self._zoom_preview_cache = zoom_preview.PreviewCache()
         self._zoom_token = 0
         self._zoom_busy = False
         self._zoom_dirty = False
@@ -2014,9 +1991,7 @@ class BigFishPet(tk.Toplevel):
         if target == self._zoom_preview_pct:
             return
         try:
-            import pet_skin
-            preview = pet_skin.scale_skin_for_preview(
-                self._zoom_base_skin, pet_zoom.percent_to_zoom(target))
+            preview = self._zoom_preview_cache.get(self._zoom_base_skin, target)
         except Exception:
             return
         self._apply_display_skin(preview)

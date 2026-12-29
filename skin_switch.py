@@ -247,7 +247,7 @@ class SkinSwitchSession:
         self.app._icon_kind = None
         self.app._icon_photo = None
         try:
-            self.app.toggle_pet()
+            self.app.toggle_pet(preloaded=skin)
         except Exception as exc:
             self._finish(on_done, False, str(exc))
             return False

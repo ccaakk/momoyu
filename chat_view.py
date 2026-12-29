@@ -288,7 +288,7 @@ class MarkdownText(tk.Text):
                final: bool = True, header: str = "",
                force_full: bool = False) -> None:
         raw = str(text or "")
-        blocks = markdown_lite.parse(raw) if markdown else []
+        blocks = markdown_lite.parse_stream(raw, self._raw, self._blocks) if markdown else []
         start = 0
         if not force_full:
             start = render_start_index(

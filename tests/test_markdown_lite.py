@@ -182,5 +182,79 @@ class TableFunctionTests(unittest.TestCase):
         self.assertIs(chat_view._display_width, markdown_lite.display_width)
 
 
+_STREAM_SAMPLES = [
+    "# 标题\n\n第一段\n第二行继续\n\n- 列表一\n- 列表二\n  1. 嵌套\n\n"
+    "> 引用一\n> 引用二\n\n---\n\n尾段",
+    "| 名称 | 值 |\n| --- | --- |\n| a | 1 |\n| b | 2 |\n\n| 单独 |\n不是表格\n",
+    "前文\n\n```python\nprint('hi')\nx = 1\n```\n\n后文 **粗体** 和 "
+    "[链接](https://example.com)",
+    "```\n未闭合围栏\n| a | b |\n|---|---|\n",
+    "| a | b |\n| --- | --- |\n",
+    "段落一\n| x | y |\n| --- | --- |\n| 1 | 2 |\n",
+    "~~~\n代码\n~~~\n\n# 标题\n\n1. 一\n2. 二\n\n> 引用\n普通",
+    "**粗体** 和 *斜体* 与 `code`\n\n| a |\n| - |\n| 1 |",
+    "line1\r\nline2\r\n\r\n| a |\r\n| - |\r\n| 1 |\r\n",
+]
+
+
+class ParseStreamTests(unittest.TestCase):
+    def test_every_prefix_matches_full_parse(self):
+        for sample in _STREAM_SAMPLES:
+            for end in range(1, len(sample) + 1):
+                prefix = sample[:end]
+                prev = sample[:end - 1]
+                got = markdown_lite.parse_stream(
+                    prefix, prev, markdown_lite.parse(prev))
+                full = markdown_lite.parse(prefix)
+                self.assertEqual(got, full, (sample, end))
+                self.assertEqual([b.line for b in got],
+                                 [b.line for b in full], (sample, end))
+
+    def test_streaming_progression_matches_full_parse(self):
+        for sample in _STREAM_SAMPLES:
+            blocks = []
+            prev = ""
+            for end in range(1, len(sample) + 1):
+                cur = sample[:end]
+                blocks = markdown_lite.parse_stream(cur, prev, blocks)
+                full = markdown_lite.parse(cur)
+                self.assertEqual(blocks, full, (sample, end))
+                self.assertEqual([b.line for b in blocks],
+                                 [b.line for b in full], (sample, end))
+                prev = cur
+
+    def test_non_prefix_change_falls_back_to_full_parse(self):
+        prev_raw = "# 标题\n\n旧内容"
+        got = markdown_lite.parse_stream(
+            "# 标题\n\n新内容", prev_raw, markdown_lite.parse(prev_raw))
+        self.assertEqual(got, markdown_lite.parse("# 标题\n\n新内容"))
+
+    def test_empty_previous_state_does_full_parse(self):
+        text = "# 标题\n正文"
+        self.assertEqual(markdown_lite.parse_stream(text, "", []),
+                         markdown_lite.parse(text))
+        self.assertEqual(markdown_lite.parse_stream(text, "x", []),
+                         markdown_lite.parse(text))
+
+    def test_block_line_numbers(self):
+        blocks = markdown_lite.parse(
+            "# 标题\n\n第一段\n续行\n\n- 项\n\n```\ncode\n```")
+        self.assertEqual([b.line for b in blocks], [0, 2, 5, 7])
+
+    def test_block_equality_ignores_line(self):
+        self.assertEqual(markdown_lite.Block("rule", line=0),
+                         markdown_lite.Block("rule", line=5))
+
+    def test_display_width_is_cached(self):
+        markdown_lite.display_width.cache_clear()
+        value = markdown_lite.display_width("缓存测试abc")
+        hits = markdown_lite.display_width.cache_info().hits
+        again = markdown_lite.display_width("缓存测试abc")
+        self.assertEqual(value, again)
+        self.assertEqual(value, 11)
+        self.assertEqual(markdown_lite.display_width.cache_info().hits,
+                         hits + 1)
+
+
 if __name__ == "__main__":
     unittest.main()

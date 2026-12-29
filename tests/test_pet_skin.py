@@ -148,6 +148,65 @@ class AtlasRenderValidationTests(unittest.TestCase):
                                 for p in fp2))
 
 
+class LoadSkinReadCountTests(unittest.TestCase):
+    """load_skin_cached 一次未命中加载只读一次清单、只算一次指纹。"""
+
+    def setUp(self):
+        self._saved_cache = pet_skin._SKIN_CACHE.copy()
+        pet_skin._SKIN_CACHE.clear()
+        self.addCleanup(self._restore_cache)
+
+    def _restore_cache(self):
+        pet_skin._SKIN_CACHE.clear()
+        pet_skin._SKIN_CACHE.update(self._saved_cache)
+
+    def _count_load(self, skin_dir):
+        real_read = pet_skin._read_manifest
+        real_fp = pet_skin._fingerprint
+        with mock.patch.object(pet_skin, "_read_manifest",
+                               wraps=real_read) as read_mock, \
+                mock.patch.object(pet_skin, "_fingerprint",
+                                  wraps=real_fp) as fp_mock:
+            skin = pet_skin.load_skin_cached(skin_dir)
+        return skin, read_mock.call_count, fp_mock.call_count
+
+    def test_plain_skin_load_reads_manifest_and_fingerprint_once(self):
+        import test_petdex as t
+        with tempfile.TemporaryDirectory() as tmp:
+            petdex.convert_sheet(t.make_sheet(rows=9), t.make_pet(), tmp)
+            skin, reads, fps = self._count_load(tmp)
+            expected = pet_skin._fingerprint(
+                tmp, pet_skin._read_manifest(tmp))
+        self.assertEqual(skin.warning, "")
+        self.assertEqual(reads, 1)
+        self.assertEqual(fps, 1)
+        self.assertEqual(skin.cache_key, expected)
+
+    def test_rig_skin_load_reads_manifest_and_fingerprint_once(self):
+        import test_rig_pet as tr
+        with tempfile.TemporaryDirectory() as tmp:
+            tr.write_rig_skin(tmp)
+            skin, reads, fps = self._count_load(tmp)
+            expected = pet_skin._fingerprint(
+                tmp, pet_skin._read_manifest(tmp))
+        self.assertEqual(skin.warning, "")
+        self.assertEqual(reads, 1)
+        self.assertEqual(fps, 1)
+        self.assertEqual(skin.cache_key, expected)
+
+    def test_atlas_skin_load_reads_manifest_and_fingerprint_once(self):
+        import test_atlas_pet as ta
+        with tempfile.TemporaryDirectory() as tmp:
+            ta.write_atlas_skin(tmp)
+            skin, reads, fps = self._count_load(tmp)
+            expected = pet_skin._fingerprint(
+                tmp, pet_skin._read_manifest(tmp))
+        self.assertEqual(skin.warning, "")
+        self.assertEqual(reads, 1)
+        self.assertEqual(fps, 1)
+        self.assertEqual(skin.cache_key, expected)
+
+
 class ConversionIntegrationTests(unittest.TestCase):
     def test_generated_skin_loads_with_cycle(self):
         # 复用 petdex 的合成 spritesheet，验证 load_skin 完整链路

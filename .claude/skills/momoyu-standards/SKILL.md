@@ -32,10 +32,10 @@ description: momoyu 仓库（WorkTimer 摸鱼计时 + AI 桌宠，Python/Tk 桌�
 
 | 文件 | 现状（2026-12-29） |
 | --- | --- |
-| `work_timer.py` | 6468 行 |
+| `work_timer.py` | 6436 行 |
 | `pet_ai.py` | 2228 行 |
 | `pet_mind.py` | 1101 行 |
-| `pet_skin.py` | 1047 行 |
+| `pet_skin.py` | 1045 行 |
 | `chat_view.py` | 980 行 |
 | `petdex.py` | 817 行 |
 
@@ -55,12 +55,13 @@ work_timer.py / *_dialog.py / *_view.py   （UI / 编排）
 当前的纯逻辑模块：`pet_zoom.py`、`rig_model.py`、`stream_pacing.py`、`pet_mind.py`、
 `markdown_lite.py`、`chat_theme.py`、`code_highlight.py`、`pet_ai.py`、`app_update.py`、
 `fitting_room_client.py`、`fitting_room_meta.py`、`atlas_model.py`、`skin_switch.py`、
-`config_io.py`、`crash_log.py`、`single_instance.py`。
+`pet_open.py`、`config_io.py`、`crash_log.py`、`single_instance.py`。
 
 - 新功能只要包含「能算出来、不依赖窗口」的部分，就先把这部分放进纯逻辑模块，再在 UI 层调用它。
 - 模块 docstring 要写明「不依赖 tkinter / Pillow，可离线单测」之类的边界声明。
 - Pillow / Pygments 只在渲染、高亮、图像相关模块里使用（`rig_render.py`、`rig_pet.py`、
-  `pet_icon.py`、`fish_art.py`、`code_highlight.py`、`pet_skin.py` 等）；可选依赖缺失必须降级而不是崩溃
+  `rig_cache.py`、`zoom_preview.py`、`pet_icon.py`、`fish_art.py`、`code_highlight.py`、
+  `pet_skin.py` 等）；可选依赖缺失必须降级而不是崩溃
   （缺 Pygments 回退纯文本、坏 rig 数据回退大肥鱼）。
 - 联网模块（`app_update.py`、`fitting_room_client.py`、`pet_ai.py`）只在用户操作时发请求，
   import 时不得有 IO / 网络副作用。
@@ -119,7 +120,7 @@ work_timer.py / *_dialog.py / *_view.py   （UI / 编排）
    只看用户指定的文件时，把 `.` 换成那些路径。脚本报告：超过 800 行的非冻结文件、
    冻结文件相对基线的增长、超过 80 行的函数、纯逻辑模块里的 `tkinter` / `work_timer` 导入。
    整仓运行会报出下列**存量**问题（2026-12-29 记录，非本次改动引入）：`tests/test_pet_ai.py`
-   超 800 行，`rig_model.py:249 validate_rig`、`rig_pet.py:42 load_rig_skin` 超过 80 行。
+   超 800 行，`rig_model.py:249 validate_rig` 超过 80 行。
    审查时只把与本次改动相关的项算作问题，存量项标注“存量”。
 2. **再按条款人工检查** 用户指定的文件（或本次改动），重点看脚本查不出来的部分：
    文件头结构、docstring、命名、配置归一化、异常处理、测试覆盖、README/版本同步。

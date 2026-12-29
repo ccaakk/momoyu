@@ -42,6 +42,7 @@ PURE_LOGIC_MODULES = {
     "fitting_room_meta.py",
     "atlas_model.py",
     "skin_switch.py",
+    "pet_open.py",
     "config_io.py",
     "crash_log.py",
     "single_instance.py",

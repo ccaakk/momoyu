@@ -13,6 +13,7 @@ from PIL import Image, ImageChops, ImageDraw
 
 import pet_mind
 import pet_skin
+import rig_cache
 import rig_model
 import rig_pet
 import rig_render
@@ -418,6 +419,104 @@ class RigBakeTests(unittest.TestCase):
             pet_skin._validate_render(bad["render"])
         # 动作表皮肤不带 render 仍然合法
         pet_skin._validate_render(None)
+
+
+class RigDiskCacheTests(unittest.TestCase):
+    """烘焙帧写入 .rig-cache/：二次加载不构造渲染器，表情帧写穿缓存。"""
+
+    def _cache_dir(self, root):
+        return os.path.join(root, rig_cache.CACHE_DIR_NAME)
+
+    def test_second_load_uses_disk_cache_without_renderer(self):
+        with tempfile.TemporaryDirectory() as root:
+            write_rig_skin(root)
+            first = pet_skin.load_skin(root)
+            self.assertTrue(os.path.isdir(self._cache_dir(root)))
+            with mock.patch.object(
+                    rig_pet, "_make_renderer",
+                    side_effect=AssertionError("不应重建渲染器")):
+                second = pet_skin.load_skin(root)
+            self.assertEqual(list(second.frames), list(first.frames))
+            for key in first.frames:
+                self.assertIsNone(ImageChops.difference(
+                    first.frames[key], second.frames[key]).getbbox())
+            self.assertEqual(second.idle_keys, first.idle_keys)
+            self.assertEqual(second.actions, first.actions)
+            self.assertEqual(second.cache_key, first.cache_key)
+            self.assertEqual(second.size, first.size)
+
+    def test_expression_frame_cached_on_disk(self):
+        with tempfile.TemporaryDirectory() as root:
+            write_rig_skin(root)
+            skin = pet_skin.load_skin(root)
+            base = skin.idle_keys[0]
+            expr_key = skin.expression_resolver(base, "smile")
+            self.assertEqual(expr_key, f"e_smile_{base}")
+            baked = skin.frames[expr_key]
+            with mock.patch.object(
+                    rig_pet, "_make_renderer",
+                    side_effect=AssertionError("不应重建渲染器")):
+                again = pet_skin.load_skin(root)
+                self.assertNotIn(expr_key, again.frames)
+                got = again.expression_resolver(base, "smile")
+            self.assertEqual(got, expr_key)
+            self.assertIn(expr_key, again.frames)
+            self.assertIsNone(ImageChops.difference(
+                baked, again.frames[expr_key]).getbbox())
+
+    def test_cache_invalidated_when_fingerprint_changes(self):
+        with tempfile.TemporaryDirectory() as root:
+            write_rig_skin(root)
+            pet_skin.load_skin(root)
+            before = os.listdir(self._cache_dir(root))
+            self.assertEqual(len(before), 1)
+            os.utime(os.path.join(root, "body.png"), (1000, 1000))
+            real = rig_pet._make_renderer
+            with mock.patch.object(rig_pet, "_make_renderer",
+                                   wraps=real) as mk:
+                skin = pet_skin.load_skin(root)
+            self.assertEqual(mk.call_count, 1)
+            after = os.listdir(self._cache_dir(root))
+            self.assertEqual(len(after), 2)
+            self.assertNotEqual(set(before), set(after))
+            self.assertTrue(skin.idle_keys)
+
+    def test_zoom_variants_cache_separately(self):
+        with tempfile.TemporaryDirectory() as root:
+            write_rig_skin(root)
+            pet_skin.load_skin(root)
+            pet_skin.load_skin(root, zoom=0.5)
+            self.assertEqual(len(os.listdir(self._cache_dir(root))), 2)
+            with mock.patch.object(
+                    rig_pet, "_make_renderer",
+                    side_effect=AssertionError("不应重建渲染器")):
+                half = pet_skin.load_skin(root, zoom=0.5)
+            self.assertEqual(half.size, (120, 160))
+
+    def test_cache_write_failure_still_loads(self):
+        with tempfile.TemporaryDirectory() as root:
+            write_rig_skin(root)
+            with mock.patch.object(rig_cache, "save_frames",
+                                   return_value=False):
+                skin = pet_skin.load_skin(root)
+            self.assertTrue(skin.idle_keys)
+            self.assertEqual(skin.frames["rig_idle_0"].size, (240, 320))
+            self.assertFalse(os.path.isdir(self._cache_dir(root)))
+
+    def test_cache_ready_reports_state(self):
+        with tempfile.TemporaryDirectory() as root:
+            manifest = write_rig_skin(root)
+            self.assertFalse(rig_pet.cache_ready(root, manifest, 1.0))
+            pet_skin.load_skin(root)
+            self.assertTrue(rig_pet.cache_ready(root, manifest, 1.0))
+            self.assertFalse(rig_pet.cache_ready(root, manifest, 0.5))
+            self.assertFalse(rig_pet.cache_ready(
+                root, {"schema": 1, "frames": {}}, 1.0))
+            folder = rig_cache.entry_dir(
+                root, rig_cache.cache_key(
+                    pet_skin._fingerprint(root, manifest), 100))
+            os.remove(os.path.join(folder, "f000.png"))
+            self.assertFalse(rig_pet.cache_ready(root, manifest, 1.0))
 
 
 class WorkTimerExpressionHookTests(unittest.TestCase):
