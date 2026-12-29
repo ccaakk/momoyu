@@ -35,6 +35,7 @@ import fitting_room_dialog  # 试衣间桌宠窗口（Tk）
 import pet_ai             # 可选 AI 接入；纯标准库，无网络副作用
 import pet_mind           # 桌宠心智：心情/好感/内心台词调度（纯逻辑）
 import pet_zoom           # 桌宠缩放纯函数 / 滚轮钩子（纯标准库）
+import skin_switch        # 桌宠切皮肤：后台加载 + 原地换皮（不依赖 Tk）
 import stream_pacing      # 流式打字机节奏（纯数值，无 Tk）
 import version            # 应用版本号（唯一来源）
 
@@ -532,6 +533,7 @@ class FloatingWindow:
         self._last_state = "working"    # 最近一次状态，用于挑选摸鱼语录
         self.pet_skin = None            # 当前桌宠皮肤（图片女孩或鱼兜底）
         self._skin_warned = False       # 素材缺失提示只弹一次
+        self._skin_switch = None        # 切皮肤会话（懒创建，见 apply_skin）
 
         # 健康提醒（运行时状态，不写入配置）
         self._reminder_dialog = None     # 当前提醒弹窗，保证同时只有一个
@@ -829,36 +831,14 @@ class FloatingWindow:
                 parent=self.root,
             ))
 
-    def apply_skin(self, name):
-        """切换到指定桌宠目录并立即打开；校验失败保留原皮肤。"""
-        from pet_skin import find_skin_dir, load_skin_cached, resolve_skin_dir
-        path = resolve_skin_dir(name) if name else find_skin_dir()
-        if not path:
-            messagebox.showwarning(
-                "WorkTimer", f"未找到桌宠素材：{name or 'assets/girl'}",
-                parent=self.root)
-            return False
-        self._upgrade_skin_if_needed(path)
-        pct = pet_zoom.normalize_percent(self.cfg.get("pet_scale"))
-        try:
-            skin = load_skin_cached(path, zoom=pet_zoom.percent_to_zoom(pct))
-        except Exception as exc:
-            messagebox.showwarning(
-                "WorkTimer", f"桌宠素材无法使用：\n{exc}", parent=self.root)
-            return False
-        if self.pet is not None:
-            self.pet._exit()          # 先关旧桌宠，避免 Windows 文件锁
-        self.cfg["pet_skin"] = name or ""
-        saved = save_config(self.cfg)
-        self.pet_skin = skin
-        self._icon_kind = None        # 强制状态栏图标重画
-        self._icon_photo = None
-        self.toggle_pet()             # 立即使用
-        if not saved:
-            messagebox.showwarning(
-                "WorkTimer", "配置写入失败，本次切换仅在本次运行有效。",
-                parent=self.root)
-        return True
+    def apply_skin(self, name, on_done=None):
+        """切换到指定桌宠目录；校验失败保留原皮肤。桌宠开着时异步原地换皮。"""
+        if self._skin_switch is None:
+            self._skin_switch = skin_switch.SkinSwitchSession(
+                self, save_config=save_config,
+                warn=lambda text: messagebox.showwarning(
+                    "WorkTimer", text, parent=self.root))
+        return self._skin_switch.apply(name, on_done)
 
     def quote_group(self):
         """按当前工作状态挑选语录分组；未知状态回退到 working。"""
@@ -5997,6 +5977,26 @@ class PetdexDialog(tk.Toplevel):
         except tk.TclError:
             pass
 
+    def _after_switch(self, ok, err, display, done_text=None):
+        """切皮肤完成回调：桌宠开着时由后台加载完成后触发。"""
+        if self._closed:
+            return
+        try:
+            if ok:
+                self._status(done_text or f"已切换为 {display}", GREEN)
+                pet = getattr(self.app, "pet", None)
+                if pet is not None:
+                    try:
+                        pet._say("你好呀！", priority=2)
+                    except Exception:
+                        pass
+            else:
+                self._status(f"切换失败，已保留原桌宠：{err}" if err
+                             else "切换失败，已保留原桌宠", P_ERROR)
+            self._rerender_current()
+        except tk.TclError:
+            pass
+
     # ---- 数据刷新 ----
     def _refresh_installed(self):
         try:
@@ -6106,18 +6106,11 @@ class PetdexDialog(tk.Toplevel):
             self._install_text = ""
             self._refresh_installed()
             self._refresh_install_buttons()
-            switched = self.app.apply_skin(name)
             self._rerender_current()
-            if switched:
-                self._status(f"已安装并切换到 {display}", GREEN)
-                pet = getattr(self.app, "pet", None)
-                if pet is not None:
-                    try:
-                        pet._say("你好呀！", priority=2)
-                    except Exception:
-                        pass
-            else:
-                self._status("安装完成，但切换皮肤失败", P_ERROR)
+            self._status(f"正在切换到 {display}…", ACCENT)
+            self.app.apply_skin(
+                name, on_done=lambda ok, err, d=display: self._after_switch(
+                    ok, err, d, f"已安装并切换到 {d}"))
         elif kind == "install_err":
             _, _gen, slug, _display, err = msg
             if slug != self._installing_slug:
@@ -6394,10 +6387,10 @@ class PetdexDialog(tk.Toplevel):
     def _use(self, skin_id, display):
         if self._busy:
             return
-        if self.app.apply_skin(skin_id):
-            self._status(f"已切换为 {display}", GREEN)
-        else:
-            self._status("切换失败，已保留原桌宠", P_ERROR)
+        self._status(f"正在切换到 {display}…", ACCENT)
+        self.app.apply_skin(
+            skin_id, on_done=lambda ok, err, d=display:
+            self._after_switch(ok, err, d))
         self._rerender_current()
 
     def _delete(self, skin_id, display):

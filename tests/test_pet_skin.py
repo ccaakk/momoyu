@@ -119,6 +119,15 @@ class AtlasRenderValidationTests(unittest.TestCase):
             with self.assertRaises(pet_skin.SkinError, msg=render):
                 pet_skin._validate_render(render)
 
+    def test_load_skin_dispatches_atlas_without_frames(self):
+        import test_atlas_pet as ta
+        with tempfile.TemporaryDirectory() as root:
+            ta.write_atlas_skin(root)
+            skin = pet_skin.load_skin(root)
+            self.assertEqual(skin.idle_keys[0], "idle_0")
+            self.assertEqual(len(skin.idle_keys), 8)
+            self.assertIn("waving", skin.actions)
+
     def test_fingerprint_includes_atlas_files(self):
         with tempfile.TemporaryDirectory() as root:
             manifest = {

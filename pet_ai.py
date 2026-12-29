@@ -1708,8 +1708,8 @@ def reset_cached_mind_pool_usage(
 
 
 def load_mind_pool_info(meta: Mapping[str, Any] | None = None, *,
-                        root: str | None = None) -> dict[str, Any]:
-    pool, used = load_mind_pool_pair(meta, root=root)
+                        root: str | None = None, now=None) -> dict[str, Any]:
+    pool, used = load_mind_pool_pair(meta, root=root, now=now)
     total = sum(len(lines) for lines in pool["thoughts"].values())
     return {
         "model": _clean_text(pool.get("model"), 200),

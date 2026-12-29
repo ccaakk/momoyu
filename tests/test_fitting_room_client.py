@@ -4,6 +4,7 @@
 不访问真实试衣间服务器：HTTP 用本机 127.0.0.1 临时服务，皮肤包用合成帧。
 """
 
+import hashlib
 import io
 import json
 import os
@@ -371,14 +372,14 @@ class _SkinDirCase(unittest.TestCase):
 class InstallTests(_SkinDirCase):
     def test_install_list_and_uninstall(self):
         progress = []
-        name, display = frc.install_skin(make_bundle(),
-                                         progress=progress.append)
+        bundle = make_bundle()
+        name, display = frc.install_skin(bundle, progress=progress.append)
         self.assertEqual(name, f"fitting-{SKIN_ID}")
         self.assertEqual(display, "测试皮肤")
         path = os.path.join(self.root, name)
         self.assertEqual(
             sorted(os.listdir(path)),
-            sorted(["pet.json", "mini.png"]
+            sorted(["pet.json", "mini.png", ".fitting-meta.json"]
                    + [f"{k}.png" for k in FRAME_KEYS]))
         self.assertEqual(progress, ["解包皮肤…", "校验皮肤…"])
         self.assertEqual(
@@ -392,6 +393,10 @@ class InstallTests(_SkinDirCase):
         self.assertEqual(listed[0]["id"], name)
         self.assertEqual(listed[0]["slug"], SKIN_ID)
         self.assertEqual(listed[0]["display_name"], "测试皮肤")
+        self.assertTrue(listed[0]["installed_at"])
+        self.assertEqual(listed[0]["source_updated_at"], "")
+        self.assertEqual(listed[0]["bundle_sha256"],
+                         hashlib.sha256(bundle).hexdigest())
 
         frc.uninstall(name)
         self.assertFalse(os.path.isdir(path))
@@ -621,21 +626,21 @@ class AtlasSkinInstallTests(_SkinDirCase):
         }
         return manifest
 
-    def _bundle(self, manifest=None, *, drop=()):
+    def _atlas_extra(self):
+        import test_atlas_pet as ta
+        atlas = ta.atlas_json(id=SKIN_ID, displayName="图集测试皮肤")
+        return {"atlas.json": atlas, "spritesheet.webp": ta.atlas_bytes()}
+
+    def _bundle(self, manifest=None, *, drop=(), extra_override=None):
         manifest = manifest if manifest is not None else self._manifest()
         entries = {"pet.json": manifest}
         frame = frame_png()
         for fname in manifest["frames"].values():
             entries[fname] = frame
-        entries["mini.png"] = mini_png()
-        extra = {
-            "atlas.json": {
-                "id": SKIN_ID,
-                "spritesheetPath": "spritesheet.webp",
-                "tracks": {},
-            },
-            "spritesheet.webp": b"fake-webp-bytes",
-        }
+        if manifest.get("mini"):
+            entries[manifest["mini"]] = mini_png()
+        extra = extra_override if extra_override is not None \
+            else self._atlas_extra()
         for name, data in extra.items():
             if name not in drop:
                 entries[name] = data
@@ -650,6 +655,34 @@ class AtlasSkinInstallTests(_SkinDirCase):
         self.assertIn("atlas.json", os.listdir(target))
         self.assertIn("spritesheet.webp", os.listdir(target))
         self.assertEqual(skin.warning, "")
+
+    def test_install_atlas_only_without_frames(self):
+        import test_atlas_pet as ta
+        manifest = ta.atlas_pet_json(
+            id=SKIN_ID, display_name="图集测试皮肤",
+            source={"provider": "fitting-room", "slug": SKIN_ID,
+                    "kind": "pet-action-sheet"})
+        bundle = make_zip({
+            "pet.json": manifest,
+            "atlas.json": ta.atlas_json(id=SKIN_ID),
+            "spritesheet.webp": ta.atlas_bytes(),
+            "mini.png": mini_png(),
+        })
+        name, display = frc.install_skin(bundle, root=self.root)
+        self.assertEqual(display, "图集测试皮肤")
+        skin = pet_skin.load_skin(os.path.join(self.root, name))
+        self.assertEqual(skin.idle_keys,
+                         tuple(f"idle_{i}" for i in range(8)))
+        self.assertIn("waving", skin.actions)
+
+    def test_install_atlas_rejects_corrupt_sheet(self):
+        extra = self._atlas_extra()
+        extra["spritesheet.webp"] = b"not a webp"
+        with self.assertRaises(frc.FittingRoomFormatError) as ctx:
+            frc.install_skin(self._bundle(extra_override=extra),
+                             root=self.root)
+        self.assertIn("皮肤未通过校验", str(ctx.exception))
+        self.assertEqual(os.listdir(self.root), [])
 
     def test_install_atlas_rejects_missing_atlas_file(self):
         with self.assertRaises(frc.FittingRoomFormatError) as ctx:

@@ -18,6 +18,7 @@ from datetime import datetime
 from tkinter import messagebox
 
 import fitting_room_client
+import fitting_room_meta  # 皮肤安装元数据（纯标准库）
 
 CARD = "#191e26"
 BG = "#20242c"
@@ -69,11 +70,13 @@ class FittingRoomDialog(tk.Toplevel):
         self._queue = queue.Queue()
         self._poll_id = None
         self._busy = False
+        self._switching = False
         self._installing_id = None
         self._install_text = ""
         self._skins = []       # 服务器返回的 SkinSummary
         self._local = []       # 本地已安装的试衣间皮肤
-        self._row_buttons = {}  # skin id -> 下载按钮
+        self._row_buttons = {}  # skin id -> 下载/更新按钮
+        self._row_labels = {}   # skin id -> 按钮默认文案
         self._loaded = False
 
         self.title("WorkTimer 试衣间桌宠")
@@ -261,18 +264,9 @@ class FittingRoomDialog(tk.Toplevel):
             self._installing_id = None
             self._install_text = ""
             self._local = self._read_local()
-            switched = self.app.apply_skin(name)
             self._render()
-            if switched:
-                self._status(f"已下载并切换到 {display}", GREEN)
-                pet = getattr(self.app, "pet", None)
-                if pet is not None:
-                    try:
-                        pet._say("你好呀！", priority=2)
-                    except Exception:
-                        pass
-            else:
-                self._status("安装完成，但切换皮肤失败", P_ERROR)
+            self._switch_to(name, display, f"已下载并切换到 {display}",
+                            "安装完成，但切换皮肤失败")
         elif kind == "install_err":
             _, _gen, skin_id, _display, err = msg
             if self._closed or skin_id != self._installing_id:
@@ -288,6 +282,7 @@ class FittingRoomDialog(tk.Toplevel):
         for widget in self.rows.winfo_children():
             widget.destroy()
         self._row_buttons = {}
+        self._row_labels = {}
         self.canvas.yview_moveto(0)
         server_ids = {s.id for s in self._skins}
         for skin in self._skins:
@@ -307,21 +302,8 @@ class FittingRoomDialog(tk.Toplevel):
                      wraplength=540,
                      font=("Microsoft YaHei UI", 9)).pack(padx=12, pady=28)
 
-    def _build_server_row(self, skin):
-        try:
-            dir_name = fitting_room_client.skin_dir_name(skin.id)
-        except Exception:
-            dir_name = None
-        installed = next((e for e in self._local
-                          if e.get("slug") == skin.id), None)
-        if installed is not None:
-            dir_name = installed["id"]
-        current = bool(dir_name and self.app.cfg.get("pet_skin") == dir_name)
-
-        row = tk.Frame(self.rows, bg=CARD)
-        row.pack(fill="x", padx=6, pady=3)
-        info = tk.Frame(row, bg=CARD)
-        info.pack(side="left", fill="x", expand=True, padx=(8, 4), pady=4)
+    def _server_info(self, info, skin, has_update):
+        """服务器行左侧信息区：名称 + 状态摘要 + 更新/错误/生成中提示。"""
         tk.Label(info, text=skin.display_name, bg=CARD, fg=FG, anchor="w",
                  font=("Microsoft YaHei UI", 10, "bold")).pack(anchor="w")
         status = STATUS_LABELS.get(skin.status, skin.status or "未知状态")
@@ -345,6 +327,10 @@ class FittingRoomDialog(tk.Toplevel):
         tk.Label(info, text=" · ".join(parts), bg=CARD, fg=color, anchor="w",
                  justify="left", wraplength=380,
                  font=("Microsoft YaHei UI", 8)).pack(anchor="w")
+        if has_update:
+            tk.Label(info, text="有更新：本地是旧版本，可点「更新」重新下载",
+                     bg=CARD, fg=ACCENT, anchor="w",
+                     font=("Microsoft YaHei UI", 8)).pack(anchor="w")
         if skin.status == "failed" and skin.error:
             tk.Label(info, text=f"原因：{skin.error[:160]}", bg=CARD, fg=P_ERROR,
                      anchor="w", justify="left", wraplength=380,
@@ -354,8 +340,9 @@ class FittingRoomDialog(tk.Toplevel):
                      anchor="w",
                      font=("Microsoft YaHei UI", 8)).pack(anchor="w")
 
-        btns = tk.Frame(row, bg=CARD)
-        btns.pack(side="right", padx=(4, 6), pady=4)
+    def _server_buttons(self, btns, skin, installed, dir_name, current,
+                        has_update):
+        """服务器行右侧按钮区：使用 / 更新 / 删除 / 下载并换装。"""
         if installed is not None:
             if current:
                 tk.Button(btns, text="使用中", state="disabled", bg="#2f353f",
@@ -366,6 +353,14 @@ class FittingRoomDialog(tk.Toplevel):
                     btns, "使用",
                     lambda i=dir_name, d=skin.display_name: self._use(i, d),
                     accent=True).pack(fill="x")
+            if has_update and skin.status == "succeeded" and dir_name:
+                btn = self._button(
+                    btns, "更新", lambda s=skin: self._install(s), accent=True)
+                btn.config(disabledforeground="#111")
+                btn.pack(fill="x", pady=(4, 0))
+                self._row_buttons[skin.id] = btn
+                self._row_labels[skin.id] = "更新"
+                self._set_row_state(skin.id)
             self._button(
                 btns, "删除",
                 lambda i=dir_name, d=skin.display_name: self._delete(i, d)
@@ -376,11 +371,36 @@ class FittingRoomDialog(tk.Toplevel):
             btn.config(disabledforeground="#111")
             btn.pack(fill="x")
             self._row_buttons[skin.id] = btn
+            self._row_labels[skin.id] = "下载并换装"
             self._set_row_state(skin.id)
         else:
             tk.Button(btns, text="—", state="disabled", bg="#2f353f",
                       fg=GRAY, disabledforeground=GRAY, relief="flat",
                       font=("Microsoft YaHei UI", 8)).pack(fill="x")
+
+    def _build_server_row(self, skin):
+        try:
+            dir_name = fitting_room_client.skin_dir_name(skin.id)
+        except Exception:
+            dir_name = None
+        installed = next((e for e in self._local
+                          if e.get("slug") == skin.id), None)
+        if installed is not None:
+            dir_name = installed["id"]
+        current = bool(dir_name and self.app.cfg.get("pet_skin") == dir_name)
+        has_update = bool(installed is not None and
+                          fitting_room_meta.update_available(
+                              installed, skin.updated_at, skin.bundle_sha256))
+
+        row = tk.Frame(self.rows, bg=CARD)
+        row.pack(fill="x", padx=6, pady=3)
+        info = tk.Frame(row, bg=CARD)
+        info.pack(side="left", fill="x", expand=True, padx=(8, 4), pady=4)
+        self._server_info(info, skin, has_update)
+        btns = tk.Frame(row, bg=CARD)
+        btns.pack(side="right", padx=(4, 6), pady=4)
+        self._server_buttons(btns, skin, installed, dir_name, current,
+                             has_update)
         self._bind_wheel(row)
 
     def _build_local_row(self, entry):
@@ -415,12 +435,11 @@ class FittingRoomDialog(tk.Toplevel):
         btn = self._row_buttons.get(skin_id)
         if btn is None:
             return
+        label = self._row_labels.get(skin_id, "下载并换装")
         if skin_id == self._installing_id:
             text, enabled = (self._install_text or "准备中…"), False
-        elif self._busy:
-            text, enabled = "下载并换装", False
         else:
-            text, enabled = "下载并换装", True
+            text, enabled = label, not self._busy
         try:
             btn.config(text=text, state="normal" if enabled else "disabled")
         except tk.TclError:
@@ -428,7 +447,7 @@ class FittingRoomDialog(tk.Toplevel):
 
     # ---- 操作 ----
     def _install(self, skin):
-        if self._busy or self._closed:
+        if self._busy or self._switching or self._closed:
             return
         self._busy = True
         self._installing_id = skin.id
@@ -447,7 +466,10 @@ class FittingRoomDialog(tk.Toplevel):
                 name, display = fitting_room_client.install_skin(
                     data,
                     progress=lambda msg: self._queue.put(
-                        ("install_progress", gen, skin.id, msg)))
+                        ("install_progress", gen, skin.id, msg)),
+                    expected_sha256=skin.bundle_sha256 or None,
+                    expected_bytes=skin.bundle_bytes or None,
+                    source_updated_at=skin.updated_at or "")
             except Exception as exc:
                 self._queue.put(
                     ("install_err", gen, skin.id, skin.display_name,
@@ -457,17 +479,50 @@ class FittingRoomDialog(tk.Toplevel):
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _use(self, dir_name, display):
-        if self._busy:
+    def _switch_to(self, dir_name, display, done_text=None, fail_text=None):
+        """切换皮肤（桌宠开着时异步）；完成后更新状态栏并刷新列表。"""
+        if self._closed or self._busy or self._switching:
             return
-        if self.app.apply_skin(dir_name):
-            self._status(f"已切换为 {display}", GREEN)
-        else:
-            self._status("切换失败，已保留原桌宠", P_ERROR)
+        self._switching = True
+        self._status(f"正在切换到 {display}…", ACCENT)
         self._render()
 
+        def done(ok, err):
+            self._switching = False
+            if self._closed:
+                return
+            try:
+                self._local = self._read_local()
+                self._render()
+                if ok:
+                    self._status(done_text or f"已切换为 {display}", GREEN)
+                    pet = getattr(self.app, "pet", None)
+                    if pet is not None:
+                        try:
+                            pet._say("你好呀！", priority=2)
+                        except Exception:
+                            pass
+                elif err:
+                    self._status(f"{fail_text or '切换失败'}：{err}", P_ERROR)
+                else:
+                    self._status(fail_text or "切换失败，已保留原桌宠",
+                                 P_ERROR)
+            except tk.TclError:
+                pass
+
+        try:
+            self.app.apply_skin(dir_name, on_done=done)
+        except Exception as exc:
+            self._switching = False
+            self._status(f"切换失败：{exc}", P_ERROR)
+
+    def _use(self, dir_name, display):
+        if self._busy or self._switching:
+            return
+        self._switch_to(dir_name, display)
+
     def _delete(self, dir_name, display):
-        if self._busy:
+        if self._busy or self._switching:
             return
         if not messagebox.askyesno(
                 "WorkTimer",

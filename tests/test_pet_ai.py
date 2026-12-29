@@ -1806,7 +1806,8 @@ class MindCacheTests(unittest.TestCase):
         self.assertEqual(loaded["thoughts"]["working"], ["一句", "两句"])
         self.assertTrue(loaded["added"])
         self.assertEqual(loaded.get("used") or {}, {})
-        info = pet_ai.load_mind_pool_info(self.meta, root=self.root)
+        info = pet_ai.load_mind_pool_info(self.meta, root=self.root,
+                                          now=self.NOW)
         self.assertEqual(info["model"], "test-model")
         self.assertEqual(info["total"], 2)
         self.assertEqual(info["used"], 0)
@@ -1823,7 +1824,8 @@ class MindCacheTests(unittest.TestCase):
         reloaded = pet_ai.load_cached_mind_pool(
             self.meta, root=self.root, now=self.NOW)
         self.assertEqual(reloaded["thoughts"]["working"], ["两句"])
-        info = pet_ai.load_mind_pool_info(self.meta, root=self.root)
+        info = pet_ai.load_mind_pool_info(self.meta, root=self.root,
+                                          now=self.NOW)
         self.assertEqual((info["total"], info["used"], info["unused"]),
                          (1, 1, 1))
 

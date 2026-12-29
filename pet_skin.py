@@ -653,15 +653,12 @@ def load_skin(skin_dir: str, size: tuple[int, int] | None = None, *,
     manifest = scale_manifest(base_manifest, zoom, win=win)
 
     render = manifest.get("render")
-    if isinstance(render, dict) and render.get("kind") == "rig":
-        import rig_pet
-        try:
-            return rig_pet.load_rig_skin(skin_dir, base_manifest, win,
-                                         zoom=zoom)
-        except SkinError:
-            raise
-        except Exception as exc:  # noqa: BLE001 - 统一转成 SkinError
-            raise SkinError(f"2.5D 皮肤加载失败：{exc}") from exc
+    if isinstance(render, dict) and render.get("kind") in ("rig", "atlas"):
+        import pet_render
+        skin = pet_render.load_render_skin(render, skin_dir, base_manifest,
+                                           win, zoom=zoom)
+        if skin is not None:
+            return skin
 
     cw, ch = int(manifest["canvas"]["w"]), int(manifest["canvas"]["h"])
     warnings: list[str] = []

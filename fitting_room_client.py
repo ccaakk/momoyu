@@ -29,6 +29,8 @@ import zipfile
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
+import fitting_room_meta  # 皮肤安装元数据（纯标准库）
+
 DEFAULT_BASE_URL = "https://111.229.212.231"
 ENV_BASE_URL = "WORKTIMER_FITTING_BASE_URL"
 ENV_TOKEN = "WORKTIMER_FITTING_TOKEN"
@@ -37,9 +39,11 @@ TIMEOUT = 300.0
 MAX_JSON_BYTES = 2 * 1024 * 1024
 MAX_BUNDLE_BYTES = 32 * 1024 * 1024
 MAX_MEMBER_BYTES = 32 * 1024 * 1024
+MAX_TOTAL_UNCOMPRESSED_BYTES = 64 * 1024 * 1024   # 解压后总大小上限
 DIR_PREFIX = "fitting-"
 _LOCAL_HTTP_HOSTS = {"127.0.0.1", "localhost", "::1"}
 _SKIN_ID_RE = re.compile(r"^pet-[a-z0-9-]{1,40}$")
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _ACTION_LABELS = {
     "idle": "待机",
     "waving": "挥手",
@@ -268,6 +272,7 @@ class SkinSummary:
     actions: dict[str, tuple[str, ...]] = field(default_factory=dict)
     action_steps_ms: dict[str, int] = field(default_factory=dict)
     bundle_bytes: int = 0
+    bundle_sha256: str = ""
     error: str = ""
     bundle_path: str = ""
     source_path: str = ""
@@ -327,6 +332,10 @@ def _parse_skin(item: Any) -> SkinSummary | None:
         bundle_bytes = int(item.get("bundleBytes") or 0)
     except (TypeError, ValueError):
         bundle_bytes = 0
+    sha_raw = item.get("bundleSha256")
+    bundle_sha256 = sha_raw.strip().lower() if isinstance(sha_raw, str) else ""
+    if not _SHA256_RE.match(bundle_sha256):
+        bundle_sha256 = ""
     render = item.get("render")
     render_kind = ""
     render_actions: tuple[str, ...] = ()
@@ -350,6 +359,7 @@ def _parse_skin(item: Any) -> SkinSummary | None:
         actions=actions,
         action_steps_ms=steps,
         bundle_bytes=max(0, bundle_bytes),
+        bundle_sha256=bundle_sha256,
         error=str(item.get("error") or ""),
         bundle_path=str(item.get("bundleUrl") or ""),
         source_path=str(item.get("sourceUrl") or ""),
@@ -472,9 +482,179 @@ def _replace_dir(tmp: str, target: str) -> None:
         shutil.rmtree(backup, ignore_errors=True)
 
 
+def _now_iso() -> str:
+    """UTC ISO 时间戳（安装元数据用）。"""
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def _verify_bundle_digest(bundle: bytes, expected_sha256: Any,
+                          expected_bytes: Any) -> str:
+    """校验下载包大小与 sha256（均可选）；返回实际 sha256。"""
+    if expected_bytes is not None:
+        try:
+            want = int(expected_bytes)
+        except (TypeError, ValueError):
+            want = 0
+        if want > 0 and len(bundle) != want:
+            raise FittingRoomFormatError(
+                f"皮肤包大小与服务器记录不一致（{len(bundle)} != {want}）。")
+    digest = hashlib.sha256(bundle).hexdigest()
+    if expected_sha256 is not None:
+        want_sha = (expected_sha256.strip().lower()
+                    if isinstance(expected_sha256, str) else "")
+        if not _SHA256_RE.match(want_sha):
+            raise FittingRoomFormatError("皮肤包校验和格式非法。")
+        if digest != want_sha:
+            raise FittingRoomFormatError("皮肤包校验和不匹配，请重新下载。")
+    return digest
+
+
+def _collect_members(archive: zipfile.ZipFile) -> dict[str, zipfile.ZipInfo]:
+    """收集 zip 成员：只允许扁平文件名，拒绝非法路径与重复文件。"""
+    members: dict[str, zipfile.ZipInfo] = {}
+    for info in archive.infolist():
+        safe = _safe_member_name(info.filename)
+        if safe is None:
+            raise FittingRoomFormatError(
+                f"皮肤包包含非法路径：{str(info.filename)[:80]}")
+        if safe in members:
+            raise FittingRoomFormatError(f"皮肤包包含重复文件：{safe[:80]}")
+        members[safe] = info
+    return members
+
+
+def _read_bundle_manifest(archive: zipfile.ZipFile,
+                          members: dict[str, zipfile.ZipInfo]
+                          ) -> dict[str, Any]:
+    """读取并解析皮肤包里的 pet.json。"""
+    if "pet.json" not in members:
+        raise FittingRoomFormatError("皮肤包缺少 pet.json。")
+    try:
+        manifest = json.loads(
+            archive.read(members["pet.json"]).decode("utf-8"))
+    except (ValueError, KeyError, UnicodeDecodeError, RuntimeError,
+            zipfile.BadZipFile) as exc:
+        raise FittingRoomFormatError("皮肤包里的 pet.json 无法解析。") from exc
+    if not isinstance(manifest, dict):
+        raise FittingRoomFormatError("皮肤包里的 pet.json 格式异常。")
+    return manifest
+
+
+def _check_bundle_source(manifest: dict[str, Any]) -> str:
+    """确认皮肤包来自试衣间并返回合法皮肤 id。"""
+    source = manifest.get("source")
+    if not isinstance(source, dict) or source.get("provider") != "fitting-room":
+        raise FittingRoomFormatError("皮肤包不是试衣间生成的桌宠皮肤。")
+    skin_id = str(manifest.get("id") or "").strip()
+    if not _SKIN_ID_RE.match(skin_id):
+        raise FittingRoomFormatError("皮肤包里的皮肤 id 非法。")
+    return skin_id
+
+
+def _expected_members(manifest: dict[str, Any]) -> tuple[set[str], str]:
+    """由 pet.json 推导皮肤包应有的全部文件与渲染类型（rig / atlas / 空）。"""
+    render = manifest.get("render")
+    kind = render.get("kind") if isinstance(render, dict) else ""
+    if kind not in ("rig", "atlas"):
+        kind = ""
+    frames = manifest.get("frames")
+    if kind == "atlas" and frames is None:
+        frames = {}
+    if not isinstance(frames, dict):
+        raise FittingRoomFormatError("皮肤清单缺少动作帧。")
+    if kind != "atlas" and not frames:
+        raise FittingRoomFormatError("皮肤清单缺少动作帧。")
+    expected = {"pet.json"}
+    for fname in frames.values():
+        if not isinstance(fname, str) or not fname:
+            raise FittingRoomFormatError("皮肤清单里的帧文件名非法。")
+        safe = _safe_member_name(fname)
+        if safe is None or safe == "pet.json":
+            raise FittingRoomFormatError(
+                f"皮肤清单里的帧文件名非法：{fname[:80]}")
+        expected.add(safe)
+    mini = manifest.get("mini")
+    if isinstance(mini, str) and mini:
+        safe = _safe_member_name(mini)
+        if safe is None or safe == "pet.json":
+            raise FittingRoomFormatError(
+                f"皮肤清单里的图标文件名非法：{mini[:80]}")
+        expected.add(safe)
+    if kind:
+        label = "图集" if kind == "atlas" else "2.5D 部件"
+        render_files = render.get("files")
+        if not isinstance(render_files, list) or not render_files:
+            raise FittingRoomFormatError(f"皮肤清单缺少{label}文件列表。")
+        for fname in render_files:
+            if not isinstance(fname, str) or not fname:
+                raise FittingRoomFormatError(f"皮肤清单里的{label}文件名非法。")
+            safe = _safe_member_name(fname)
+            if safe is None or safe == "pet.json":
+                raise FittingRoomFormatError(
+                    f"皮肤清单里的{label}文件名非法：{fname[:80]}")
+            expected.add(safe)
+        keys = (("rig", "template") if kind == "rig"
+                else ("manifest", "atlas"))
+        for key in keys:
+            ref = render.get(key)
+            safe_ref = (_safe_member_name(ref)
+                        if isinstance(ref, str) else None)
+            if safe_ref is None or safe_ref not in expected:
+                raise FittingRoomFormatError(
+                    f"皮肤清单的 render.{key} 引用非法。")
+    return expected, kind
+
+
+def _check_members_exact(members: dict[str, zipfile.ZipInfo],
+                         expected: set[str]) -> None:
+    """拒绝未预期文件与缺失文件（精确文件集）。"""
+    extra = sorted(set(members) - expected)
+    if extra:
+        raise FittingRoomFormatError(
+            "皮肤包包含未预期的文件：" + "、".join(extra[:5]))
+    missing = sorted(expected - set(members))
+    if missing:
+        raise FittingRoomFormatError(
+            "皮肤包缺少文件：" + "、".join(missing[:5]))
+
+
+def _check_limits(members: dict[str, zipfile.ZipInfo],
+                  expected: set[str]) -> None:
+    """解包前按 zip 头预检单文件与总解压大小上限。"""
+    total = 0
+    for safe in expected:
+        size = max(0, int(members[safe].file_size or 0))
+        if size > MAX_MEMBER_BYTES:
+            raise FittingRoomFormatError(f"皮肤包里的文件过大：{safe[:80]}")
+        total += size
+    if total > MAX_TOTAL_UNCOMPRESSED_BYTES:
+        raise FittingRoomFormatError("皮肤包解压后体积超过上限。")
+
+
+def _extract_members(archive: zipfile.ZipFile,
+                     members: dict[str, zipfile.ZipInfo],
+                     expected: set[str], tmp: str) -> None:
+    """按预期文件集解包到临时目录；按实际字节再检一次大小（防 zip 头谎报）。"""
+    total = 0
+    try:
+        for safe in sorted(expected):
+            payload = archive.read(members[safe])
+            total += len(payload)
+            if len(payload) > MAX_MEMBER_BYTES:
+                raise FittingRoomFormatError(f"皮肤包里的文件过大：{safe[:80]}")
+            if total > MAX_TOTAL_UNCOMPRESSED_BYTES:
+                raise FittingRoomFormatError("皮肤包解压后体积超过上限。")
+            with open(os.path.join(tmp, safe), "wb") as f:
+                f.write(payload)
+    except (RuntimeError, zipfile.BadZipFile, OSError) as exc:
+        raise FittingRoomFormatError(f"皮肤包解压失败：{exc}") from exc
+
+
 def install_skin(bundle: bytes, root: str | None = None,
-                 progress: Callable[[str], None] | None = None
-                 ) -> tuple[str, str]:
+                 progress: Callable[[str], None] | None = None, *,
+                 expected_sha256: str | None = None,
+                 expected_bytes: int | None = None,
+                 source_updated_at: str = "") -> tuple[str, str]:
     """校验并安装试衣间皮肤包；返回 (目录名, 显示名)。失败不留半成品。"""
     import pet_skin
 
@@ -484,93 +664,19 @@ def install_skin(bundle: bytes, root: str | None = None,
 
     if not isinstance(bundle, (bytes, bytearray)) or not bundle.startswith(b"PK"):
         raise FittingRoomFormatError("皮肤包不是有效的 zip 文件。")
+    digest = _verify_bundle_digest(bundle, expected_sha256, expected_bytes)
     try:
         archive = zipfile.ZipFile(io.BytesIO(bundle))
     except (zipfile.BadZipFile, ValueError) as exc:
         raise FittingRoomFormatError("皮肤包不是有效的 zip 文件。") from exc
 
     with archive:
-        members: dict[str, zipfile.ZipInfo] = {}
-        for info in archive.infolist():
-            safe = _safe_member_name(info.filename)
-            if safe is None:
-                raise FittingRoomFormatError(
-                    f"皮肤包包含非法路径：{str(info.filename)[:80]}")
-            if safe in members:
-                raise FittingRoomFormatError(f"皮肤包包含重复文件：{safe[:80]}")
-            members[safe] = info
-        if "pet.json" not in members:
-            raise FittingRoomFormatError("皮肤包缺少 pet.json。")
-        try:
-            manifest = json.loads(
-                archive.read(members["pet.json"]).decode("utf-8"))
-        except (ValueError, KeyError, UnicodeDecodeError, RuntimeError,
-                zipfile.BadZipFile) as exc:
-            raise FittingRoomFormatError("皮肤包里的 pet.json 无法解析。") from exc
-        if not isinstance(manifest, dict):
-            raise FittingRoomFormatError("皮肤包里的 pet.json 格式异常。")
-        source = manifest.get("source")
-        if not isinstance(source, dict) or source.get("provider") != "fitting-room":
-            raise FittingRoomFormatError("皮肤包不是试衣间生成的桌宠皮肤。")
-        skin_id = str(manifest.get("id") or "").strip()
-        if not _SKIN_ID_RE.match(skin_id):
-            raise FittingRoomFormatError("皮肤包里的皮肤 id 非法。")
-        frames = manifest.get("frames")
-        if not isinstance(frames, dict) or not frames:
-            raise FittingRoomFormatError("皮肤清单缺少动作帧。")
-        expected = {"pet.json"}
-        for fname in frames.values():
-            if not isinstance(fname, str) or not fname:
-                raise FittingRoomFormatError("皮肤清单里的帧文件名非法。")
-            safe = _safe_member_name(fname)
-            if safe is None or safe == "pet.json":
-                raise FittingRoomFormatError(
-                    f"皮肤清单里的帧文件名非法：{fname[:80]}")
-            expected.add(safe)
-        mini = manifest.get("mini")
-        if isinstance(mini, str) and mini:
-            safe = _safe_member_name(mini)
-            if safe is None or safe == "pet.json":
-                raise FittingRoomFormatError(
-                    f"皮肤清单里的图标文件名非法：{mini[:80]}")
-            expected.add(safe)
-        render = manifest.get("render")
-        if isinstance(render, dict) and render.get("kind") in ("rig", "atlas"):
-            kind = render.get("kind")
-            label = "图集" if kind == "atlas" else "2.5D 部件"
-            render_files = render.get("files")
-            if not isinstance(render_files, list) or not render_files:
-                raise FittingRoomFormatError(
-                    f"皮肤清单缺少{label}文件列表。")
-            for fname in render_files:
-                if not isinstance(fname, str) or not fname:
-                    raise FittingRoomFormatError(
-                        f"皮肤清单里的{label}文件名非法。")
-                safe = _safe_member_name(fname)
-                if safe is None or safe == "pet.json":
-                    raise FittingRoomFormatError(
-                        f"皮肤清单里的{label}文件名非法：{fname[:80]}")
-                expected.add(safe)
-            keys = (("rig", "template") if kind == "rig"
-                    else ("manifest", "atlas"))
-            for key in keys:
-                ref = render.get(key)
-                safe_ref = (_safe_member_name(ref)
-                            if isinstance(ref, str) else None)
-                if safe_ref is None or safe_ref not in expected:
-                    raise FittingRoomFormatError(
-                        f"皮肤清单的 render.{key} 引用非法。")
-        extra = sorted(set(members) - expected)
-        if extra:
-            raise FittingRoomFormatError(
-                "皮肤包包含未预期的文件：" + "、".join(extra[:5]))
-        missing = sorted(expected - set(members))
-        if missing:
-            raise FittingRoomFormatError(
-                "皮肤包缺少文件：" + "、".join(missing[:5]))
-        for safe in expected:
-            if members[safe].file_size > MAX_MEMBER_BYTES:
-                raise FittingRoomFormatError(f"皮肤包里的文件过大：{safe[:80]}")
+        members = _collect_members(archive)
+        manifest = _read_bundle_manifest(archive, members)
+        skin_id = _check_bundle_source(manifest)
+        expected, kind = _expected_members(manifest)
+        _check_members_exact(members, expected)
+        _check_limits(members, expected)
 
         base = skins_root(root)
         os.makedirs(base, exist_ok=True)
@@ -581,18 +687,21 @@ def install_skin(bundle: bytes, root: str | None = None,
         tmp = tempfile.mkdtemp(prefix=".install-", dir=base)
         try:
             say("解包皮肤…")
-            try:
-                for safe in sorted(expected):
-                    payload = archive.read(members[safe])
-                    with open(os.path.join(tmp, safe), "wb") as f:
-                        f.write(payload)
-            except (RuntimeError, zipfile.BadZipFile, OSError) as exc:
-                raise FittingRoomFormatError(f"皮肤包解压失败：{exc}") from exc
+            _extract_members(archive, members, expected, tmp)
             say("校验皮肤…")
             try:
                 pet_skin.load_skin(tmp)
+                if kind == "atlas":
+                    import atlas_pet
+                    atlas_pet.validate_atlas(tmp, manifest)
             except Exception as exc:  # noqa: BLE001 - SkinError 等
                 raise FittingRoomFormatError(f"皮肤未通过校验：{exc}") from exc
+            fitting_room_meta.write_meta(tmp, {
+                "slug": skin_id,
+                "bundle_sha256": digest,
+                "source_updated_at": source_updated_at,
+                "installed_at": _now_iso(),
+            })
             _replace_dir(tmp, target)
             tmp = None
         finally:
@@ -620,10 +729,14 @@ def list_installed(root: str | None = None) -> list[dict[str, Any]]:
             src = man.get("source") if isinstance(man.get("source"), dict) else {}
             if src.get("provider") != "fitting-room":
                 continue
+            meta = fitting_room_meta.read_meta(path)
             out.append({
                 "id": name,
                 "display_name": str(man.get("display_name") or name),
                 "slug": str(src.get("slug") or man.get("id") or ""),
+                "installed_at": meta["installed_at"],
+                "source_updated_at": meta["source_updated_at"],
+                "bundle_sha256": meta["bundle_sha256"],
             })
         except (OSError, ValueError):
             continue
