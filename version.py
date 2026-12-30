@@ -4,4 +4,4 @@
 npm 发布前 scripts/prepare-payload.mjs 会读取它并同步到 package.json。
 """
 
-APP_VERSION = "0.1.23"
+APP_VERSION = "0.2.0"
