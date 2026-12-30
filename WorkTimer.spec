@@ -11,7 +11,7 @@ a = Analysis(
     ['work_timer.py'],
     pathex=[],
     binaries=[],
-    datas=[('assets/girl', 'assets/girl')],
+    datas=[('assets/girl', 'assets/girl'), ('assets/icon.ico', 'assets/icon.ico')],
     hiddenimports=hiddenimports,
     hookspath=[],
     hooksconfig={},

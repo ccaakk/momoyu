@@ -53,6 +53,13 @@ class TkWindowPolicyTests(unittest.TestCase):
         self.assertFalse(self._is_topmost(win))
         self.assertEqual(win.transient(), "")
 
+    def test_make_normal_window_applies_app_icon(self):
+        win = tk.Toplevel(self.root)
+        self.addCleanup(self._destroy_widget, win)
+        with mock.patch.object(window_policy.app_icon, "apply_window_icon") as apply_icon:
+            window_policy.make_normal_window(win)
+        apply_icon.assert_called_once_with(win)
+
     def test_make_normal_window_on_destroyed_window_does_not_raise(self):
         win = tk.Toplevel(self.root)
         win.destroy()

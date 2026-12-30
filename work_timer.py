@@ -41,6 +41,7 @@ import pet.pet_open as pet_open           # 打开桌宠：同步 / 占位异步
 import pet.pet_zoom as pet_zoom           # 桌宠缩放纯函数 / 滚轮钩子（纯标准库）
 import settings.settings_dialog as settings_dialog    # 设置窗口：多页签左侧导航（Tk）
 import core.single_instance as single_instance    # Windows 单实例互斥（纯标准库）
+import core.taskbar_presence as taskbar_presence  # 任务栏图标占位窗（Tk，Windows 生效）
 import pet.skin_switch as skin_switch        # 桌宠切皮肤：后台加载 + 原地换皮（不依赖 Tk）
 import chat.stream_pacing as stream_pacing      # 流式打字机节奏（纯数值，无 Tk）
 import pet.zoom_master as zoom_master         # 桌宠缩放预览母版来源（Pillow，不依赖 Tk）
@@ -5318,12 +5319,14 @@ def main():
         return
     log_dir = os.path.dirname(CONFIG_PATH)
     crash_log.install(log_dir)
+    taskbar_presence.configure_process()
     import core.win_dpi as win_dpi
     dpi_mode = win_dpi.enable()
     root = tk.Tk()
     win_dpi.pin_tk_scaling(root, dpi_mode)
     crash_log.hook_tk(root, log_dir)
-    FloatingWindow(root)
+    app = FloatingWindow(root)
+    taskbar_presence.install(app)
     root.mainloop()
 
 
