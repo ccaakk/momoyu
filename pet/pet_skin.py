@@ -34,6 +34,7 @@ from pet.fish_art import (
     flatten_on_magic,
     render_fish_frames,
 )
+from pet.frame_memory import ByteLRU, MIB, skin_bytes
 from pet.pet_zoom import clamp_zoom, percent_to_zoom, scaled_window, zoom_to_percent
 
 SKIN_REL = os.path.join("assets", "girl")
@@ -629,6 +630,28 @@ def _load_mini(manifest: dict[str, Any], skin_dir: str,
     return crop
 
 
+_DERIVE_SOURCE_KEYS = frozenset((
+    "idle_0", "idle_1", "idle_sway_l", "idle_sway_r",
+    "press_squash1", "press_squash2", "press_rebound",
+    "jump_stretch", "jump_land", "blink_half", "blink_closed",
+))
+
+
+def _flatten_frame(rgba: Image.Image, outline_color: str,
+                   threshold: int, grow: int) -> tuple[Image.Image, bool]:
+    """RGBA 源帧 -> MAGIC 压平 RGB 帧，并返回是否残留可见的透明色键洞。"""
+    frame = flatten_on_magic(rgba, magic=MAGIC, outline=outline_color,
+                             threshold=threshold, grow=grow)
+    alpha = rgba.getchannel("A")
+    # 先补掉可见像素撞透明色键的"洞"，再检查是否还有残留
+    frame = _seal_magic_holes(frame, alpha, threshold, outline_color)
+    mask = alpha.point(lambda v: 255 if v >= threshold else 0)
+    diff = ImageChops.difference(frame, Image.new("RGB", frame.size, _rgb(MAGIC)))
+    holes = ImageChops.multiply(
+        diff.convert("L").point(lambda v: 255 if v == 0 else 0), mask)
+    return frame, holes.getbbox() is not None
+
+
 def load_skin(skin_dir: str, size: tuple[int, int] | None = None, *,
               zoom: float = 1.0, _manifest: dict | None = None,
               _fp: tuple | None = None) -> Skin:
@@ -658,8 +681,21 @@ def load_skin(skin_dir: str, size: tuple[int, int] | None = None, *,
             return skin
 
     cw, ch = int(manifest["canvas"]["w"]), int(manifest["canvas"]["h"])
+    outline = manifest.get("outline", {})
+    threshold = int(outline.get("threshold", 130))
+    grow = int(outline.get("grow", 1))
+    outline_color = str(outline.get("color", OUTLINE))
+
+    cycle_spec = list(manifest.get("idle_cycle") or ())
+    action_spec = manifest.get("actions") or {}
+    needed_direct = set(cycle_spec)
+    for keys in action_spec.values():
+        needed_direct.update(keys)
+
     warnings: list[str] = []
-    aligned: dict[str, Image.Image] = {}
+    loaded_keys: set[str] = set()
+    aligned_keep: dict[str, Image.Image] = {}          # 派生/mini 仍需的 RGBA 源帧
+    direct_rgb: dict[str, tuple[Image.Image, bool]] = {}  # 直接进最终帧表的已压平 RGB
     for key, name in manifest.get("frames", {}).items():
         if not name:
             continue
@@ -685,22 +721,31 @@ def load_skin(skin_dir: str, size: tuple[int, int] | None = None, *,
         if img.getchannel("A").getextrema()[0] > 250:
             warnings.append(f"{key} 没有透明背景，已忽略（请先抠图）")
             continue
-        aligned[key] = _normalize_frame(img, manifest, win)
+        loaded_keys.add(key)
+        if key in _DERIVE_SOURCE_KEYS:
+            # 只保留派生/缩略图需要的 RGBA 小集合
+            aligned_keep[key] = _normalize_frame(img, manifest, win)
+        elif key in needed_direct:
+            # 直接进最终帧表的其它帧立即压平，避免同时持有 RGBA 与 RGB
+            direct_rgb[key] = _flatten_frame(
+                _normalize_frame(img, manifest, win),
+                outline_color, threshold, grow)
+        # 其余帧已校验但不会进入最终帧表，中间图立即丢弃
 
-    if "idle_0" not in aligned:
+    if "idle_0" not in aligned_keep:
         raise SkinError("缺少必需帧 idle_0.png（正面睁眼全身图）")
 
     pivot = (win[0] / 2.0, float(manifest["anchor"]["bottom_y"]))
-    raw, has_blink = _derive_frames(aligned, manifest, pivot)
+    raw, has_blink = _derive_frames(aligned_keep, manifest, pivot)
 
-    # 待机循环：清单指定的帧原样进 raw（_press/_jump 复位时也会回到循环）
-    cycle = [k for k in manifest.get("idle_cycle") or () if k in aligned]
+    # 待机循环：清单指定的帧原样进最终帧表（按实际直接加载的 key 判断）
+    cycle = [k for k in cycle_spec if k in loaded_keys]
 
     # 动作组：只保留真实加载到的帧；缺失的帧记 warning 后跳过
     action_groups: dict[str, tuple[str, ...]] = {}
-    for name, keys in (manifest.get("actions") or {}).items():
-        valid = tuple(k for k in keys if k in aligned)
-        missing = [k for k in keys if k not in aligned]
+    for name, keys in action_spec.items():
+        valid = tuple(k for k in keys if k in loaded_keys)
+        missing = [k for k in keys if k not in loaded_keys]
         if missing:
             warnings.append(f"动作 {name} 缺帧 {', '.join(missing)}")
         if valid:
@@ -711,34 +756,40 @@ def load_skin(skin_dir: str, size: tuple[int, int] | None = None, *,
     else:
         action_groups.pop("idle", None)
 
-    for key in cycle:
-        raw[key] = aligned[key]
+    override_keys = set(cycle)
     for keys in action_groups.values():
-        for key in keys:
-            raw[key] = aligned[key]
+        override_keys.update(keys)
 
-    outline = manifest.get("outline", {})
-    threshold = int(outline.get("threshold", 130))
-    grow = int(outline.get("grow", 1))
-    outline_color = str(outline.get("color", OUTLINE))
     # flatten 范围 = 固定帧键 + 循环帧 + 动作帧（不能改 fish_art.FRAME_KEYS）
     flatten_keys = list(FRAME_KEYS)
     for key in [*cycle, *(k for keys in action_groups.values() for k in keys)]:
         if key not in flatten_keys:
             flatten_keys.append(key)
     frames: dict[str, Image.Image] = {}
+    flat_cache: dict[int, tuple[Image.Image, bool]] = {}  # 同一 RGBA 源只压平一次
     for key in flatten_keys:
-        if key not in raw:
-            continue
-        frame = flatten_on_magic(raw[key], magic=MAGIC, outline=outline_color,
-                                 threshold=threshold, grow=grow)
-        # 先补掉可见像素撞透明色键的"洞"，再检查是否还有残留
-        frame = _seal_magic_holes(frame, raw[key].getchannel("A"),
-                                  threshold, outline_color)
-        alpha = raw[key].getchannel("A").point(lambda v: 255 if v >= threshold else 0)
-        diff = ImageChops.difference(frame, Image.new("RGB", frame.size, _rgb(MAGIC)))
-        holes = ImageChops.multiply(diff.convert("L").point(lambda v: 255 if v == 0 else 0), alpha)
-        if holes.getbbox() is not None:
+        if key in override_keys:
+            if key in aligned_keep:
+                rgba = aligned_keep[key]
+                cached = flat_cache.get(id(rgba))
+                if cached is None:
+                    cached = _flatten_frame(rgba, outline_color, threshold, grow)
+                    flat_cache[id(rgba)] = cached
+                frame, has_hole = cached
+            elif key in direct_rgb:
+                frame, has_hole = direct_rgb[key]
+            else:
+                continue
+        else:
+            rgba = raw.get(key)
+            if rgba is None:
+                continue
+            cached = flat_cache.get(id(rgba))
+            if cached is None:
+                cached = _flatten_frame(rgba, outline_color, threshold, grow)
+                flat_cache[id(rgba)] = cached
+            frame, has_hole = cached
+        if has_hole:
             warnings.append(f"{key} 可见像素含透明色键 {MAGIC}")
         frames[key] = frame
 
@@ -765,7 +816,7 @@ def load_skin(skin_dir: str, size: tuple[int, int] | None = None, *,
         fx_colors=tuple(fx.get("colors", ["#FF9DB3"])),
         fx_count=tuple(fx.get("count", [2, 4])),  # type: ignore[arg-type]
         has_blink=has_blink,
-        mini_rgba=_load_mini(manifest, skin_dir, aligned),
+        mini_rgba=_load_mini(manifest, skin_dir, aligned_keep),
         cache_key=_fp or _fingerprint(skin_dir, manifest),
         warning="; ".join(warnings),
         idle_keys=tuple(k for k in cycle if k in frames),
@@ -784,9 +835,13 @@ def load_skin(skin_dir: str, size: tuple[int, int] | None = None, *,
 _SKIN_CACHE_LOCK = threading.RLock()
 _SKIN_CACHE: "OrderedDict[tuple, Skin]" = OrderedDict()
 _SKIN_CACHE_MAX = 3
+_SKIN_CACHE_MAX_BYTES = 96 * MIB       # 整皮缓存字节上限；超限（如 400%）不长期保留
 _FISH_BASE: Skin | None = None          # 100% 兜底常驻（程序化绘制最贵）
 _FISH_CACHE: "OrderedDict[int, Skin]" = OrderedDict()
 _FISH_CACHE_MAX = 3
+_FISH_CACHE_MAX_BYTES = 32 * MIB
+_PREVIEW_FRAME_CACHE_MAX = 128
+_PREVIEW_FRAME_CACHE_MAX_BYTES = 24 * MIB
 
 
 def _cache_get(cache, key):
@@ -797,12 +852,51 @@ def _cache_get(cache, key):
         return item
 
 
-def _cache_put(cache, key, item, limit: int) -> None:
+def _cache_put(cache, key, item, limit: int,
+               max_bytes: int | None = None) -> bool:
+    """按条数与字节双上限写入缓存；单项超预算时不入缓存（仍返回给调用方）。"""
+    size = skin_bytes(item)
     with _SKIN_CACHE_LOCK:
+        if max_bytes is not None and size > max_bytes:
+            return False
+        cache.pop(key, None)
         cache[key] = item
         cache.move_to_end(key)
-        while len(cache) > limit:
+        while len(cache) > limit or (
+                max_bytes is not None
+                and sum(skin_bytes(value) for value in cache.values()) > max_bytes):
             cache.popitem(last=False)
+        return True
+
+
+def clear_caches() -> None:
+    """释放全局皮肤/缩放鱼缓存（桌宠关闭时调用）；正在使用的 Skin 引用不受影响。"""
+    with _SKIN_CACHE_LOCK:
+        _SKIN_CACHE.clear()
+        _FISH_CACHE.clear()
+
+
+def trim_skin_cache(keep_fingerprint=None, *, max_percent: int | None = None) -> int:
+    """裁剪全局皮肤缓存：只保留指定指纹，可选丢弃高于 max_percent 的档位。
+
+    返回被移除的条目数。未指定 keep_fingerprint 时仅执行预算裁剪。
+    """
+    with _SKIN_CACHE_LOCK:
+        removed = 0
+        for key in list(_SKIN_CACHE.keys()):
+            fp, pct = key
+            if keep_fingerprint is not None and fp != keep_fingerprint:
+                _SKIN_CACHE.pop(key, None)
+                removed += 1
+            elif max_percent is not None and int(pct) > int(max_percent):
+                _SKIN_CACHE.pop(key, None)
+                removed += 1
+        while (_SKIN_CACHE
+               and sum(skin_bytes(value) for value in _SKIN_CACHE.values())
+               > _SKIN_CACHE_MAX_BYTES):
+            _SKIN_CACHE.popitem(last=False)
+            removed += 1
+        return removed
 
 
 def load_skin_cached(skin_dir: str, *, zoom: float = 1.0) -> Skin:
@@ -815,7 +909,7 @@ def load_skin_cached(skin_dir: str, *, zoom: float = 1.0) -> Skin:
     if skin is not None:
         return skin
     skin = load_skin(skin_dir, zoom=percent_to_zoom(pct), _manifest=manifest, _fp=fp)
-    _cache_put(_SKIN_CACHE, key, skin, _SKIN_CACHE_MAX)
+    _cache_put(_SKIN_CACHE, key, skin, _SKIN_CACHE_MAX, _SKIN_CACHE_MAX_BYTES)
     return skin
 
 
@@ -882,7 +976,8 @@ def _fish_skin(zoom: float = 1.0, degraded: bool = False,
             zoom=z,
             base_manifest=FISH_MANIFEST,
         )
-        _cache_put(_FISH_CACHE, pct, base, _FISH_CACHE_MAX)
+        _cache_put(_FISH_CACHE, pct, base, _FISH_CACHE_MAX,
+                   _FISH_CACHE_MAX_BYTES)
     if not degraded and base.warning == "":
         return base
     return replace(base, degraded=degraded, warning=warning)
@@ -936,7 +1031,7 @@ def _scale_flat_frame(frame: Image.Image, size: tuple[int, int],
 
 
 class _ScaledFrames(Mapping):
-    """预览用惰性帧表：只缩放被访问到的帧并缓存。"""
+    """预览用惰性帧表：只缩放被访问到的帧，并按字节上限缓存。"""
 
     def __init__(self, base_frames: dict[str, Image.Image],
                  target_size: tuple[int, int], outline_color: str,
@@ -946,7 +1041,8 @@ class _ScaledFrames(Mapping):
         self._outline = outline_color
         self._threshold = threshold
         self._grow = grow
-        self._cache: dict[str, Image.Image] = {}
+        self._cache = ByteLRU(_PREVIEW_FRAME_CACHE_MAX,
+                              _PREVIEW_FRAME_CACHE_MAX_BYTES)
 
     def __len__(self) -> int:
         return len(self._base)
@@ -957,13 +1053,16 @@ class _ScaledFrames(Mapping):
     def __contains__(self, key) -> bool:
         return key in self._base
 
+    def memory_bytes(self) -> int:
+        return self._cache.memory_bytes()
+
     def __getitem__(self, key):
         frame = self._cache.get(key)
         if frame is None:
             frame = _scale_flat_frame(self._base[key], self._size,
                                       self._outline, self._threshold,
                                       self._grow)
-            self._cache[key] = frame
+            self._cache.put(key, frame)
         return frame
 
 
@@ -1037,5 +1136,6 @@ __all__ = [
     "find_skin_dir", "resolve_skin_dir", "sanitize_skin_name",
     "skins_root", "list_installed_skins", "idle_key_for_tick",
     "load_skin", "load_skin_cached", "load_strict", "load_or_fallback",
+    "clear_caches", "trim_skin_cache",
     "scale_manifest", "scale_skin_for_preview", "render_mini_icon",
 ]

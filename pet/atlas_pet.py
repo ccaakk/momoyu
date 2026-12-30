@@ -102,32 +102,44 @@ def _slice_cells(sheet: Image.Image, tracks: list[atlas_model.AtlasTrack],
     return cells
 
 
-def _compose_canvas(cells: dict[str, tuple[Any, Image.Image]], idle_key: str,
-                    manifest: dict[str, Any]) -> dict[str, Image.Image]:
-    """把每格可见内容按共用布局贴回 480×640 透明画布。"""
+def _layout_for(boxes: list[Any], baseline_box: Any,
+                manifest: dict[str, Any]):
+    """按全部单格可见外接框计算共用贴图布局；失败抛 SkinError。"""
     import pet.pet_skin as pet_skin
     canvas = manifest.get("canvas") or {}
     cw, ch = int(canvas.get("w", 480)), int(canvas.get("h", 640))
     baseline_y = float(canvas.get("baseline_y", ch))
-    boxes = [bbox for bbox, _cell in cells.values()]
-    baseline_box = cells[idle_key][0] if idle_key in cells else None
     try:
-        layout = atlas_model.frame_layout(
+        return atlas_model.frame_layout(
             boxes, baseline_box=baseline_box, canvas_w=cw, canvas_h=ch,
             baseline_y=baseline_y,
             top_pad=max(1, round(baseline_y / 15)))
     except AtlasError as exc:
         raise pet_skin.SkinError(f"图集布局失败：{exc}") from exc
-    frames: dict[str, Image.Image] = {}
-    for key, (_bbox, cell) in cells.items():
-        piece = cell.crop(layout.crop)
-        if (piece.width, piece.height) != (layout.out_w, layout.out_h):
-            piece = piece.resize((layout.out_w, layout.out_h),
-                                 Image.Resampling.LANCZOS)
-        frame = Image.new("RGBA", (cw, ch), (0, 0, 0, 0))
-        frame.alpha_composite(piece, (layout.left, layout.top))
-        frames[key] = frame
-    return frames
+
+
+def _compose_cell(cell: Image.Image, layout: Any,
+                  manifest: dict[str, Any]) -> Image.Image:
+    """把单格按布局贴回透明画布（RGBA）。"""
+    canvas = manifest.get("canvas") or {}
+    cw, ch = int(canvas.get("w", 480)), int(canvas.get("h", 640))
+    piece = cell.crop(layout.crop)
+    if (piece.width, piece.height) != (layout.out_w, layout.out_h):
+        piece = piece.resize((layout.out_w, layout.out_h),
+                             Image.Resampling.LANCZOS)
+    frame = Image.new("RGBA", (cw, ch), (0, 0, 0, 0))
+    frame.alpha_composite(piece, (layout.left, layout.top))
+    return frame
+
+
+def _compose_canvas(cells: dict[str, tuple[Any, Image.Image]], idle_key: str,
+                    manifest: dict[str, Any]) -> dict[str, Image.Image]:
+    """把每格可见内容按共用布局贴回 480×640 透明画布。"""
+    boxes = [bbox for bbox, _cell in cells.values()]
+    baseline_box = cells[idle_key][0] if idle_key in cells else None
+    layout = _layout_for(boxes, baseline_box, manifest)
+    return {key: _compose_cell(cell, layout, manifest)
+            for key, (_bbox, cell) in cells.items()}
 
 
 def _normalize_frames(canvas_frames: dict[str, Image.Image],
@@ -228,13 +240,54 @@ def load_atlas_skin(skin_dir: str, base_manifest: dict[str, Any],
     import pet.pet_skin as pet_skin
     manifest = pet_skin.scale_manifest(base_manifest, zoom, win=win)
     tracks, warnings, sheet, cell_w, cell_h = _load_plan(skin_dir, manifest)
-    cells = _slice_cells(sheet, tracks, cell_w, cell_h)
     idle_track = next(t for t in tracks if t.key == "idle")
-    canvases = _compose_canvas(cells, idle_track.keys[0], manifest)
-    aligned = _normalize_frames(canvases, manifest, win)
-    frames = _flatten_frames(aligned, manifest)
+    idle_first = idle_track.keys[0] if idle_track.keys else None
+
+    # 第一遍：只取每格可见外接框，裁剪出的单格立即丢弃
+    bboxes: dict[str, Any] = {}
+    boxes: list[Any] = []
+    for track in tracks:
+        for index in range(track.frames):
+            rect = atlas_model.cell_rect(track.row, index, cell_w, cell_h)
+            cell = sheet.crop(rect)
+            bbox = cell.getchannel("A").getbbox()
+            del cell
+            key = track.keys[index]
+            bboxes[key] = bbox
+            boxes.append(bbox)
+    layout = _layout_for(boxes, bboxes.get(idle_first), manifest)
+
+    outline = manifest.get("outline") or {}
+    threshold = int(outline.get("threshold", 130))
+    grow = int(outline.get("grow", 1))
+    color = str(outline.get("color", pet_skin.OUTLINE))
+
+    # 第二遍：逐格裁剪 -> 合成画布 -> 归一化 -> 压平，丢弃所有中间图
+    frames: dict[str, Image.Image] = {}
+    mini_source: Image.Image | None = None
+    for track in tracks:
+        for index in range(track.frames):
+            key = track.keys[index]
+            rect = atlas_model.cell_rect(track.row, index, cell_w, cell_h)
+            cell = sheet.crop(rect)
+            canvas_frame = _compose_cell(cell, layout, manifest)
+            del cell
+            aligned_img = pet_skin._normalize_frame(canvas_frame, manifest, win)
+            del canvas_frame
+            # 清单没有自带 mini 图时，仅 idle 首帧的 RGBA 需要留到组装阶段
+            if not manifest.get("mini") and key == idle_first:
+                mini_source = aligned_img
+            flat = pet_skin.flatten_on_magic(
+                aligned_img, magic=pet_skin.MAGIC, outline=color,
+                threshold=threshold, grow=grow)
+            frames[key] = pet_skin._seal_magic_holes(
+                flat, aligned_img.getchannel("A"), threshold, color)
+            del flat, aligned_img
+    del sheet
+    mini_aligned = ({idle_first: mini_source}
+                    if mini_source is not None else {})
     return _build_skin(skin_dir, base_manifest, manifest, win, zoom,
-                       tracks, warnings, frames, aligned, fingerprint)
+                       tracks, warnings, frames, mini_aligned, fingerprint)
 
 
 __all__ = ["validate_atlas", "load_atlas_skin"]

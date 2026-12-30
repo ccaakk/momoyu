@@ -88,6 +88,8 @@ class MasterController:
         self._master_token = 0
         self._loading = False
         self._failed = False            # 本次 reset 内母版加载失败过：不再重试
+        self._want_master = False       # 当前预览仍希望拿到母版（过期结果后可重试）
+        self._inflight = 0              # 已启动、结果尚未被主线程消费的 worker 数
         self._results: queue.Queue = queue.Queue()
 
     # ---- 状态维护 ----
@@ -96,24 +98,46 @@ class MasterController:
         return self._cache
 
     def reset(self, skin: Any) -> None:
-        """换皮：记录新正式 Skin，丢弃旧母版与预览缓存，作废在途母版加载。"""
+        """换皮/关闭：记录新正式 Skin，丢弃旧母版与预览缓存，作废在途母版加载。"""
         self._skin = skin
         self._master = None
-        self._loading = False
         self._failed = False
-        self._master_token += 1
+        self._want_master = False
         self._cache.clear()
-        self._drain()
+        self._invalidate_master()
 
     def on_formal(self, skin: Any) -> None:
-        """正式档位更新：记录新正式 Skin；到原生档位时直接复用为母版。"""
-        self._skin = skin
+        """正式档位更新：释放过期预览；到原生档位复用正式皮，低于则释放母版。"""
         if skin is None:
+            self.reset(None)
             return
-        if pet_zoom.zoom_to_percent(getattr(skin, "zoom", 1.0)) >= self.native():
+        old = self._skin
+        old_pct = (pet_zoom.zoom_to_percent(getattr(old, "zoom", 1.0))
+                   if old is not None else None)
+        new_pct = pet_zoom.zoom_to_percent(getattr(skin, "zoom", 1.0))
+        changed = (old is not skin or old_pct != new_pct
+                   or getattr(old, "cache_key", None)
+                   != getattr(skin, "cache_key", None))
+        self._skin = skin
+        if changed:
+            self._cache.clear()         # 旧预览帧会钉住旧正式皮/旧母版
+            self._failed = False
+            self._want_master = False
+        if new_pct >= self.native():
+            # 正式皮本身已达母版清晰度：先作废旧加载，再直接复用（不发第二份加载）
+            self._invalidate_master()
             self._master = skin
-            self._loading = False
-            self._master_token += 1
+            return
+        # 正式档位低于原生档位：继续保留母版会长期占用高倍率整皮
+        if self._master is not None or changed:
+            self._invalidate_master()
+        self._want_master = False
+
+    def _invalidate_master(self) -> None:
+        """作废当前母版与在途加载；仍在运行的 worker 保持单飞直到结果被 poll 丢弃。"""
+        self._master = None
+        self._master_token += 1
+        self._drain()
 
     def native(self) -> int:
         """当前皮肤的原生档位；没有正式 Skin 时返回 100。"""
@@ -141,11 +165,15 @@ class MasterController:
 
     def _pick_source(self, target: int, formal: Any, formal_pct: int) -> Any:
         if target <= formal_pct:
+            self._want_master = False
             return formal
         if self._master is not None:
+            self._want_master = False
             return self._master
         if self._failed:
+            self._want_master = False
             return formal
+        self._want_master = True
         self._start_master(formal_pct)
         return formal
 
@@ -160,8 +188,10 @@ class MasterController:
         native = self.native()
         if not path or native <= formal_pct:
             self._failed = True
+            self._want_master = False
             return
         self._loading = True
+        self._inflight += 1
         self._master_token += 1
         token = self._master_token
         zoom = pet_zoom.percent_to_zoom(native)
@@ -185,15 +215,24 @@ class MasterController:
                 token, skin, exc = self._results.get_nowait()
             except queue.Empty:
                 break
+            self._inflight = max(0, self._inflight - 1)
+            self._loading = self._inflight > 0
             if token != self._master_token:
                 continue
-            self._loading = False
             if (exc is not None or skin is None
                     or getattr(skin, "degraded", False)):
                 self._failed = True
+                self._want_master = False
                 continue
             self._master = skin
+            self._want_master = False
             ready = True
+        if (not ready and not self._loading and self._want_master
+                and not self._failed and self._master is None
+                and self._skin is not None):
+            formal_pct = pet_zoom.zoom_to_percent(
+                getattr(self._skin, "zoom", 1.0))
+            self._start_master(formal_pct)
         return ready
 
     def _drain(self) -> None:
@@ -202,6 +241,8 @@ class MasterController:
                 self._results.get_nowait()
             except queue.Empty:
                 break
+            self._inflight = max(0, self._inflight - 1)
+        self._loading = self._inflight > 0
 
 
 __all__ = [

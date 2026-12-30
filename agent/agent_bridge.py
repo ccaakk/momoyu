@@ -157,7 +157,8 @@ class AgentBridge(agent_watch.AgentWatcher):
             return None
         return agent_confirm_controller.ConfirmController(
             root, self._pet, self.pending_requests, self.respond_request,
-            style_getter=self._style_getter)
+            style_getter=self._style_getter,
+            taskbar=getattr(self._app, "_taskbar_presence", None))
 
     # ---- 桌宠气泡与提醒 ----
     def _panel_visible(self) -> bool:

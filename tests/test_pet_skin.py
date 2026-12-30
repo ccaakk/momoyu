@@ -507,5 +507,162 @@ class ScaledSkinTests(unittest.TestCase):
         self.assertEqual(frame.size, (240, 320))
 
 
+class _MemSkin:
+    """只上报固定字节数的最小 Skin 替身（用于缓存预算测试）。"""
+
+    def __init__(self, size):
+        self._size = int(size)
+        self.frames = {}
+        self.mini_rgba = None
+
+    def memory_bytes(self):
+        return self._size
+
+
+class CacheBudgetTests(unittest.TestCase):
+    def test_cache_put_evicts_by_count_and_bytes(self):
+        from collections import OrderedDict
+        cache = OrderedDict()
+        self.assertTrue(pet_skin._cache_put(cache, "a", _MemSkin(60), 3, 100))
+        self.assertTrue(pet_skin._cache_put(cache, "b", _MemSkin(50), 3, 100))
+        self.assertTrue(pet_skin._cache_put(cache, "c", _MemSkin(40), 3, 100))
+        self.assertEqual(list(cache), ["b", "c"])
+        self.assertFalse(
+            pet_skin._cache_put(cache, "big", _MemSkin(101), 3, 100))
+        self.assertNotIn("big", cache)
+        self.assertEqual(list(cache), ["b", "c"])
+
+        by_count = OrderedDict()
+        for key in "abcd":
+            pet_skin._cache_put(by_count, key, _MemSkin(1), 3, 100)
+        self.assertEqual(list(by_count), ["b", "c", "d"])
+
+    def test_trim_skin_cache_keeps_fingerprint_and_bounds_percent(self):
+        saved = list(pet_skin._SKIN_CACHE.items())
+        try:
+            pet_skin._SKIN_CACHE.clear()
+            pet_skin._SKIN_CACHE[("fp1", 70)] = _MemSkin(1)
+            pet_skin._SKIN_CACHE[("fp1", 200)] = _MemSkin(1)
+            pet_skin._SKIN_CACHE[("fp2", 70)] = _MemSkin(1)
+            removed = pet_skin.trim_skin_cache("fp1", max_percent=100)
+            self.assertEqual(removed, 2)
+            self.assertEqual(list(pet_skin._SKIN_CACHE), [("fp1", 70)])
+            pet_skin._SKIN_CACHE[("fp2", 70)] = _MemSkin(1)
+            removed = pet_skin.trim_skin_cache("fp1")
+            self.assertEqual(removed, 1)
+            self.assertEqual(list(pet_skin._SKIN_CACHE), [("fp1", 70)])
+        finally:
+            pet_skin._SKIN_CACHE.clear()
+            pet_skin._SKIN_CACHE.update(saved)
+
+    def test_clear_caches_clears_skin_and_fish_cache(self):
+        saved_skin = list(pet_skin._SKIN_CACHE.items())
+        saved_fish = list(pet_skin._FISH_CACHE.items())
+        saved_base = pet_skin._FISH_BASE
+        try:
+            pet_skin._FISH_BASE = _MemSkin(1)
+            pet_skin._SKIN_CACHE[("fp1", 70)] = _MemSkin(1)
+            pet_skin._FISH_CACHE[70] = _MemSkin(1)
+            pet_skin.clear_caches()
+            self.assertEqual(len(pet_skin._SKIN_CACHE), 0)
+            self.assertEqual(len(pet_skin._FISH_CACHE), 0)
+            self.assertIsNotNone(pet_skin._FISH_BASE)   # 100% 兜底常驻
+        finally:
+            pet_skin._SKIN_CACHE.clear()
+            pet_skin._SKIN_CACHE.update(saved_skin)
+            pet_skin._FISH_CACHE.clear()
+            pet_skin._FISH_CACHE.update(saved_fish)
+            pet_skin._FISH_BASE = saved_base
+
+
+class StreamedLoadTests(unittest.TestCase):
+    """流式加载：警告文案、缺失帧行为与“直接帧覆盖派生帧”保持不变。"""
+
+    def _save(self, path, color, *, box=(140, 200, 340, 520),
+              size=(480, 640), opaque=False, transparent=False):
+        from PIL import ImageDraw
+        if transparent:
+            img = Image.new("RGBA", size, (0, 0, 0, 0))
+        elif opaque:
+            img = Image.new("RGBA", size, (255, 255, 255, 255))
+        else:
+            img = Image.new("RGBA", size, (0, 0, 0, 0))
+            ImageDraw.Draw(img).ellipse(box, fill=color)
+        img.save(path)
+
+    def test_warnings_and_direct_override_precedence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            frames = {
+                "idle_0": "idle_0.png",
+                "idle_1": "idle_1.png",
+                "press_squash1": "press_squash1.png",
+                "idle_t0_b0": "idle_t0_b0.png",
+                "unused": "unused.png",
+                "empty": "empty.png",
+                "opaque": "opaque.png",
+                "pad_me": "pad.png",
+                "ghost": "ghost.png",
+            }
+            self._save(os.path.join(tmp, "idle_0.png"), (200, 80, 90, 255))
+            self._save(os.path.join(tmp, "idle_1.png"), (80, 200, 90, 255))
+            self._save(os.path.join(tmp, "press_squash1.png"),
+                       (60, 90, 220, 255))
+            self._save(os.path.join(tmp, "idle_t0_b0.png"),
+                       (40, 200, 60, 255))
+            self._save(os.path.join(tmp, "unused.png"), (230, 200, 40, 255))
+            self._save(os.path.join(tmp, "empty.png"), (0, 0, 0, 0),
+                       transparent=True)
+            self._save(os.path.join(tmp, "opaque.png"), (0, 0, 0, 0),
+                       opaque=True)
+            self._save(os.path.join(tmp, "pad.png"), (150, 90, 200, 255),
+                       box=(60, 80, 180, 260), size=(240, 320))
+            manifest = {
+                "schema": 1,
+                "window": {"w": 240, "h": 320},
+                "canvas": {"w": 480, "h": 640, "baseline_y": 600},
+                "anchor": {"bottom_y": 300},
+                "head_box": [60, 60, 180, 180],
+                "outline": {"color": "#0B1B2E", "threshold": 130,
+                            "grow": 1},
+                "frames": frames,
+                "idle_cycle": ["idle_0", "idle_1"],
+                "actions": {"special": ["idle_t0_b0", "ghost"]},
+                "action_steps_ms": {},
+            }
+            with open(os.path.join(tmp, "pet.json"), "w",
+                      encoding="utf-8") as f:
+                json.dump(manifest, f)
+            skin = pet_skin.load_skin(tmp)
+
+            warning = skin.warning
+            for part in (
+                "ghost 缺文件 ghost.png",
+                "empty 完全透明，已忽略",
+                "opaque 没有透明背景，已忽略（请先抠图）",
+                "pad_me 尺寸 240x320 != 画布 480x640，已居中补边",
+                "动作 special 缺帧 ghost",
+            ):
+                self.assertIn(part, warning)
+            self.assertEqual(skin.idle_keys, ("idle_0", "idle_1"))
+            self.assertEqual(skin.actions["special"], ("idle_t0_b0",))
+            # 有效但未进入循环/动作的帧不会进入最终帧表
+            self.assertNotIn("unused", skin.frames)
+            self.assertNotIn("ghost", skin.frames)
+            for key, frame in skin.frames.items():
+                self.assertEqual(frame.mode, "RGB", key)
+                self.assertEqual(frame.size, (240, 320), key)
+                self.assertEqual(frame.getpixel((0, 0)), (1, 2, 3), key)
+            center = (120, 180)
+            # 直接 press_squash1 覆盖派生帧
+            self.assertEqual(skin.frames["press_squash1"].getpixel(center),
+                             (60, 90, 220))
+            # 未被直接覆盖的派生帧仍由 idle_0 生成
+            self.assertEqual(skin.frames["idle_t1_b0"].getpixel(center),
+                             (200, 80, 90))
+            # 动作里的直接帧覆盖同名派生帧
+            self.assertEqual(skin.frames["idle_t0_b0"].getpixel(center),
+                             (40, 200, 60))
+
+
 if __name__ == "__main__":
     unittest.main()

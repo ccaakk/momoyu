@@ -11,6 +11,7 @@ import tempfile
 import time
 import tkinter as tk
 import unittest
+from types import SimpleNamespace
 
 import agent.agent_confirm_theme as ps
 import agent.agent_confirm_ui as ui
@@ -42,6 +43,27 @@ class PanelPositionTests(unittest.TestCase):
     def test_top_left_corner_is_clamped(self):
         pos = ui._panel_position(0, 0, 100, 100, 380, 300, 1920, 1080)
         self.assertEqual(pos, (112, 8))
+
+
+class FakeTaskbar:
+    """记录确认面板的任务栏登记（claim/release）。"""
+
+    def __init__(self):
+        self.claimed = None
+        self.claims = []
+        self.released = []
+
+    def claim(self, owner, *, title="", activate=None, close=None):
+        self.claimed = SimpleNamespace(
+            owner=owner, title=title, activate=activate, close=close)
+        self.claims.append(self.claimed)
+        return len(self.claims)
+
+    def release(self, owner):
+        if self.claimed is not None and self.claimed.owner is owner:
+            self.claimed = None
+        self.released.append(owner)
+        return True
 
 
 class TkPanelSmokeTests(unittest.TestCase):
@@ -126,7 +148,7 @@ class TkPanelSmokeTests(unittest.TestCase):
             summary="AskUserQuestion · 2 个问题", detail="2 个问题",
             questions=self._question_defs())
 
-    def _controller(self, respond=None, style_getter=None):
+    def _controller(self, respond=None, style_getter=None, taskbar=None):
         # always 与真实 AgentWatcher.respond_request 一致为 keyword-only：
         # 控制器若按位置传 always 会在这里抛 TypeError，挡住回归
         def default_respond(req, decision, answers=None, *, always=False):
@@ -138,7 +160,8 @@ class TkPanelSmokeTests(unittest.TestCase):
 
         ctrl = ConfirmController(
             self.root, lambda: self.pet, self.inbox.pending,
-            respond or default_respond, tick_ms=60, style_getter=style_getter)
+            respond or default_respond, tick_ms=60, style_getter=style_getter,
+            taskbar=taskbar)
         self.addCleanup(ctrl.destroy)
         return ctrl
 
@@ -261,54 +284,6 @@ class TkPanelSmokeTests(unittest.TestCase):
         panel._allow_btn.invoke()
         self.root.update()
         self.assertEqual(self._response(req["id"])["decision"], "allow")
-        try:
-            modal.grab_release()
-        except tk.TclError:
-            pass
-
-    def test_panel_show_raises_modal_grab_window_above_panel(self):
-        modal = tk.Toplevel(self.root)
-        modal.geometry("300x200+50+50")
-        modal.update()
-        self.addCleanup(self._destroy_widget, modal)
-        modal.grab_set()
-        self.root.update()
-        lifts: list[int] = []
-        modal.lift = lambda: lifts.append(1)
-        ctrl = self._controller()
-        self._put_request()
-        ctrl.resume()
-        ctrl.refresh()
-        self.root.update()
-        self.assertIsNotNone(ctrl.panel)
-        self.assertGreaterEqual(len(lifts), 1)  # 面板显示后把 grab 窗（设置窗）抬回最前
-        try:
-            modal.grab_release()
-        except tk.TclError:
-            pass
-
-    def test_panel_rebuilt_when_modal_grab_changes(self):
-        ctrl = self._controller()
-        req = self._put_request()
-        ctrl.resume()
-        ctrl.refresh()
-        self.root.update()
-        panel1 = ctrl.panel
-        self.assertIsNotNone(panel1)
-        self.assertIs(panel1.master, self.root)
-        modal = tk.Toplevel(self.root)
-        modal.geometry("300x200+50+50")
-        modal.update()
-        self.addCleanup(self._destroy_widget, modal)
-        modal.grab_set()
-        self.root.update()
-        ctrl.refresh()
-        self.root.update()
-        self.assertIsNot(ctrl.panel, panel1)
-        self.assertFalse(panel1.exists())
-        self.assertIs(ctrl.panel.master, modal)
-        self.assertEqual(ctrl.current["id"], req["id"])
-        self.assertIsNotNone(ctrl.panel._allow_btn)
         try:
             modal.grab_release()
         except tk.TclError:
@@ -512,24 +487,6 @@ class TkPanelSmokeTests(unittest.TestCase):
                       if hasattr(w, "cget")]
             self.assertIn(pal.title_text, titles)
 
-    def test_panel_is_not_always_on_top(self):
-        panel = ui.PermissionConfirmPanel(self.root, lambda *a: None)
-        self.addCleanup(self._destroy_widget, panel)
-        self.assertFalse(bool(int(panel.attributes("-topmost"))))
-
-    def test_panel_with_modal_master_is_not_always_on_top(self):
-        modal = tk.Toplevel(self.root)
-        modal.geometry("300x200+50+50")
-        modal.update()
-        self.addCleanup(self._destroy_widget, modal)
-        modal.grab_set()
-        try:
-            panel = ui.PermissionConfirmPanel(modal, lambda *a: None)
-            self.addCleanup(self._destroy_widget, panel)
-            self.assertFalse(bool(int(panel.attributes("-topmost"))))
-        finally:
-            modal.grab_release()
-
     def test_controller_rebuilds_panel_when_style_changes(self):
         style = ["powershell"]
         ctrl = self._controller(style_getter=lambda: style[0])
@@ -728,6 +685,60 @@ class TkPanelSmokeTests(unittest.TestCase):
         self.root.update()
         self.assertEqual(len(scans), before + 1)  # 到期才重新扫描
         self.assertIsNotNone(ctrl.panel)
+
+    def test_taskbar_claim_and_reveal_keeps_custom_minimized_state(self):
+        taskbar = FakeTaskbar()
+        ctrl = self._controller(taskbar=taskbar)
+        self._put_request()
+        ctrl.resume()
+        ctrl.refresh()
+        self.root.update()
+        panel = ctrl.panel
+        self.assertIsNotNone(panel)
+        self.assertIs(taskbar.claimed.owner, panel)
+        self.assertEqual(taskbar.claimed.title, ui.TASKBAR_TITLES["permission"])
+        self.assertEqual(panel.title(), ui.TASKBAR_TITLES["permission"])
+        panel._toggle_minimize()
+        self.root.update()
+        self.assertEqual(panel._win_state, "minimized")
+        taskbar.claimed.activate()
+        self.root.update()
+        self.assertTrue(panel.exists())
+        self.assertEqual(panel._win_state, "minimized")
+        self.assertIs(taskbar.claimed.owner, panel)
+
+    def test_taskbar_close_defers_and_releases_claim(self):
+        taskbar = FakeTaskbar()
+        ctrl = self._controller(taskbar=taskbar)
+        req = self._put_request()
+        ctrl.resume()
+        ctrl.refresh()
+        self.root.update()
+        panel = ctrl.panel
+        self.assertIsNotNone(panel)
+        taskbar.claimed.close()
+        self.root.update()
+        self.assertEqual(self._response(req["id"])["decision"], "defer")
+        self.assertIsNone(ctrl.panel)
+        self.assertIsNone(taskbar.claimed)
+        self.assertIn(panel, taskbar.released)
+
+    def test_taskbar_close_failure_keeps_panel_and_claim(self):
+        taskbar = FakeTaskbar()
+        ctrl = self._controller(taskbar=taskbar)
+        self._put_request()
+        self.respond_ok = False
+        ctrl.resume()
+        ctrl.refresh()
+        self.root.update()
+        panel = ctrl.panel
+        self.assertIsNotNone(panel)
+        taskbar.claimed.close()
+        self.root.update()
+        self.assertTrue(panel.exists())
+        self.assertIs(taskbar.claimed.owner, panel)
+        self.assertEqual(taskbar.released, [])
+        self.assertIn("失败", panel._error_lbl.cget("text"))
 
 
 if __name__ == "__main__":

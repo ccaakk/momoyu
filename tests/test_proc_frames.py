@@ -9,6 +9,7 @@ from unittest import mock
 
 from PIL import Image, ImageChops, ImageDraw
 
+import pet.pet_actions as pet_actions
 import pet.pet_skin as pet_skin
 import pet.proc_frames as proc_frames
 
@@ -113,6 +114,57 @@ class PrepareTests(unittest.TestCase):
         frame = prepared.frames[key]
         self.assertEqual(frame.size, (480, 640))
         self.assertEqual(frame.getpixel((0, 0)), MAGIC_RGB)
+
+
+class CacheBudgetTests(unittest.TestCase):
+    """程序化虚拟帧缓存受条数与字节上限约束（用 16×16 小图加速）。"""
+
+    def _frames(self, count, size=16):
+        base = {"idle_0": Image.new("RGB", (size, size), MAGIC_RGB)}
+        manifest = {
+            "canvas": {"w": size, "h": size},
+            "anchor": {"bottom_y": size - 2},
+            "outline": {"color": "#0B1B2E", "threshold": 130, "grow": 1},
+        }
+        virtual = {
+            f"v{i}": ("idle_0", pet_actions.ProcStep(sy=0.95))
+            for i in range(count)
+        }
+        return proc_frames.ProceduralFrames(base, virtual, manifest,
+                                            (size, size))
+
+    def test_cache_respects_entry_limit(self):
+        with mock.patch.object(proc_frames, "PROC_FRAME_CACHE_MAX", 2), \
+                mock.patch.object(proc_frames, "PROC_FRAME_CACHE_MAX_BYTES",
+                                  10 * 1024 * 1024):
+            frames = self._frames(5)
+            for i in range(5):
+                self.assertEqual(frames[f"v{i}"].size, (16, 16))
+            self.assertEqual(len(frames._cache), 2)
+
+    def test_cache_respects_byte_limit(self):
+        one = 16 * 16 * 3
+        budget = one * 2
+        with mock.patch.object(proc_frames, "PROC_FRAME_CACHE_MAX", 128), \
+                mock.patch.object(proc_frames, "PROC_FRAME_CACHE_MAX_BYTES",
+                                  budget):
+            frames = self._frames(5)
+            for i in range(5):
+                frames[f"v{i}"]
+            self.assertLessEqual(frames.memory_bytes(), budget)
+            self.assertLessEqual(len(frames._cache), 2)
+
+    def test_oversized_frame_returned_but_not_cached(self):
+        with mock.patch.object(proc_frames, "PROC_FRAME_CACHE_MAX", 128), \
+                mock.patch.object(proc_frames, "PROC_FRAME_CACHE_MAX_BYTES",
+                                  100):
+            frames = self._frames(2)
+            first = frames["v0"]
+            second = frames["v0"]
+            self.assertEqual(first.size, (16, 16))
+            self.assertIsNot(first, second)
+            self.assertEqual(frames.memory_bytes(), 0)
+            self.assertEqual(len(frames._cache), 0)
 
 
 if __name__ == "__main__":

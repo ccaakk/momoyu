@@ -6,6 +6,7 @@
 - palette 参数缺省为 PowerShell 调色板，旧调用方不传也能用；传入其它调色板即切换样式。
 - ps_button：方括号风格按钮，主按钮为反选底色，禁用态不变色、悬停前先查 state。
 - ps_scrollbar：带调色板配色的 tk.Scrollbar，不改全局 ttk 主题。
+- copy_text：把文本写入剪贴板（确认面板「复制」按钮用），Tk 异常不抛出。
 - ps_entry：调色板风格的单行输入框（自定义答案用），扁平无凸起、边框取 pal.border。
 - build_titlebar：标题条（标题文字取 pal.title_text + 最小化 — / 最大化 □ / 关闭 ×），
   双击标题切换最大化；按钮悬停变色（关闭按钮红底白字）；可选绑定标题条拖动回调
@@ -71,6 +72,20 @@ def ps_button(parent: tk.Misc, text: str, command, kind: str = "secondary",
     btn.bind("<Enter>", on_enter)
     btn.bind("<Leave>", on_leave)
     return btn
+
+
+def copy_text(widget: tk.Misc, text: str) -> bool:
+    """把文本写入剪贴板（复制按钮用）；空文本或 Tk 异常返回 False。"""
+    data = str(text or "")
+    if not data:
+        return False
+    try:
+        widget.clipboard_clear()
+        widget.clipboard_append(data)
+        widget.update_idletasks()
+        return True
+    except tk.TclError:
+        return False
 
 
 def ps_scrollbar(parent: tk.Misc, command, palette=None) -> tk.Scrollbar:
@@ -170,6 +185,7 @@ __all__ = [
     "GLYPH_MINIMIZE",
     "GLYPH_CLOSE",
     "ps_button",
+    "copy_text",
     "ps_scrollbar",
     "ps_entry",
     "build_titlebar",

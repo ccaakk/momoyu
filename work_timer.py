@@ -38,6 +38,7 @@ import pet.pet_mind as pet_mind           # 桌宠心智：心情/好感/内心�
 import pet.pet_motion as pet_motion         # 桌宠桌面物理：甩抛/弹弓/趴着/打瞌睡/位置记忆（不依赖 Tk）
 import pet.pet_state as pet_state          # 桌宠状态机：时段/摸鱼/提醒/聊天/拖拽折叠 + 动作池与台词分组（纯逻辑）
 import pet.pet_open as pet_open           # 打开桌宠：同步 / 占位异步加载（不依赖 Tk）
+import pet.photo_cache as photo_cache       # 桌宠 Tk 照片有界 LRU（不依赖 Tk）
 import pet.pet_zoom as pet_zoom           # 桌宠缩放纯函数 / 滚轮钩子（纯标准库）
 import settings.settings_dialog as settings_dialog    # 设置窗口：多页签左侧导航（Tk）
 import core.single_instance as single_instance    # Windows 单实例互斥（纯标准库）
@@ -45,7 +46,7 @@ import core.taskbar_presence as taskbar_presence  # 任务栏图标占位窗（T
 import pet.skin_switch as skin_switch        # 桌宠切皮肤：后台加载 + 原地换皮（不依赖 Tk）
 import chat.stream_pacing as stream_pacing      # 流式打字机节奏（纯数值，无 Tk）
 import pet.zoom_master as zoom_master         # 桌宠缩放预览母版来源（Pillow，不依赖 Tk）
-import core.window_policy as window_policy      # 窗口层级策略：普通表单不置顶
+import core.window_policy as window_policy      # 窗口层级策略：普通表单不置顶、二级窗口居中避让
 
 
 def rr_points(x1, y1, x2, y2, r):
@@ -831,8 +832,14 @@ class FloatingWindow:
                    if r["date"].startswith(month))
 
     def _on_pet_exit(self):
-        """桌宠关闭后的回调：恢复状态。"""
+        """桌宠关闭后的回调：恢复状态并释放全局皮肤缓存。"""
         self.pet = None
+        self.pet_skin = None
+        try:
+            import pet.pet_skin as pet_skin
+            pet_skin.clear_caches()
+        except Exception:
+            pass
         try:
             self._update_pet_btn()
             self._refresh()
@@ -1455,7 +1462,8 @@ class BigFishPet(tk.Toplevel):
         self._anim = "idle"             # idle / blink / press / jump / action
         self._anim_token = 0
         self._active_action = None      # 正在播放的动作名（仅 _anim == "action"）
-        self._photos = {}               # 帧 key -> PhotoImage（惰性创建）
+        self._photo_cache = photo_cache.PhotoCache()   # 帧 key -> PhotoImage（有界 LRU）
+        self._current_photo = None      # 画布当前显示的图（防止被缓存淘汰时提前释放）
         self._frame_key = None
         self._frame_base = None         # 未套表情的帧 key（表情切换时重解析）
         self._expression = "neutral"    # 2.5D 表情名；非 2.5D 皮肤恒为 neutral
@@ -1544,8 +1552,9 @@ class BigFishPet(tk.Toplevel):
             initial = "idle_t1_b0"
         else:
             initial = "idle_t0_b0"
+        self._current_photo = self._photo(initial)
         self._img_item = self.cv.create_image(
-            0, 0, anchor="nw", image=self._photo(initial), tags="fish")
+            0, 0, anchor="nw", image=self._current_photo, tags="fish")
         self._frame_key = initial
         self._frame_base = initial
 
@@ -1568,14 +1577,13 @@ class BigFishPet(tk.Toplevel):
                        self._ambient_action_loop)
 
     # ---- 帧缓存 / 生命周期 ----
-    def _photo(self, key):
-        """按需把 PIL 帧转成 PhotoImage；动作帧多，避免一次性预转换。"""
-        photo = self._photos.get(key)
-        if photo is None:
+    def _photo(self, key, *, protected=()):
+        """按需把 PIL 帧转成 PhotoImage；动作帧多，缓存受字节上限约束。"""
+        def factory():
             from PIL import ImageTk
-            photo = ImageTk.PhotoImage(self.skin.frames[key], master=self)
-            self._photos[key] = photo
-        return photo
+            return ImageTk.PhotoImage(self.skin.frames[key], master=self)
+
+        return self._photo_cache.get(key, factory, protected=protected)
 
     def _schedule(self, ms, fn):
         if self._closed:
@@ -1647,8 +1655,42 @@ class BigFishPet(tk.Toplevel):
             except tk.TclError:
                 pass
         self._afters.clear()
-        self._photos.clear()
+        self._release_pet_resources()
         super().destroy()
+
+    def _release_pet_resources(self):
+        """释放缩放母版/预览/队列/照片与皮肤引用，避免关闭后仍占高倍率内存。"""
+        self._zoom_token = int(getattr(self, "_zoom_token", 0)) + 1
+        self._zoom_busy = False
+        self._zoom_dirty = False
+        pending = getattr(self, "_zoom_pending", None)
+        if pending is not None:
+            pending.clear()
+        gesture = getattr(self, "_zoom_gesture", None)
+        if gesture is not None:
+            gesture.reset()
+        results = getattr(self, "_zoom_results", None)
+        if results is not None:
+            while True:
+                try:
+                    results.get_nowait()
+                except queue.Empty:
+                    break
+        controller = getattr(self, "_zoom_preview_cache", None)
+        if controller is not None:
+            try:
+                controller.reset(None)
+            except Exception:
+                pass
+            self._zoom_preview_cache = None
+        self._zoom_base_skin = None
+        self._zoom_rect = None
+        self._photo_cache.clear()
+        self._current_photo = None
+        self._frame_key = None
+        self._frame_base = None
+        self._idle_keys = ()
+        self.skin = None
 
     def _exit(self):
         """关闭桌宠并恢复主窗状态（程序继续运行）。"""
@@ -1808,11 +1850,15 @@ class BigFishPet(tk.Toplevel):
                 key = base
         if key == self._frame_key or key not in self.skin.frames:
             return
+        old_key = self._frame_key
+        protect = (old_key,) if old_key is not None else ()
         try:
-            self.cv.itemconfig(self._img_item, image=self._photo(key))
+            photo = self._photo(key, protected=protect)
+            self.cv.itemconfig(self._img_item, image=photo)
         except tk.TclError:
             return
         self._frame_key = key
+        self._current_photo = photo
 
     def _set_expression(self, name, hold_ms=0):
         """切换 2.5D 表情；hold_ms > 0 时到点自动回到默认脸。"""
@@ -2054,6 +2100,13 @@ class BigFishPet(tk.Toplevel):
                 self._zoom_pct = pct
                 self._zoom_preview_pct = pct
                 self._apply_display_skin(skin, final=True)
+                # 降档后释放全局缓存里更高的档位（如 400% 缩回 70%）
+                try:
+                    import pet.pet_skin as pet_skin
+                    pet_skin.trim_skin_cache(
+                        getattr(skin, "cache_key", None), max_percent=pct)
+                except Exception:
+                    pass
             elif status == "revert":
                 # 加载失败：回到当前正式档位并恢复配置
                 self._zoom_target_pct = self._zoom_pct
@@ -2116,11 +2169,36 @@ class BigFishPet(tk.Toplevel):
             self.cv.configure(width=new_w, height=new_h)
         except tk.TclError:
             return
-        self._photos.clear()
+        old_cache = self._photo_cache
+        old_current = self._current_photo
         base_key = self._frame_base or self._frame_key
+        self._photo_cache = photo_cache.PhotoCache()
         self._frame_key = None
-        if base_key is not None and base_key in self.skin.frames:
-            self._set_frame(base_key)
+        candidates = []
+        for cand in (base_key, *self._idle_keys, "idle_0"):
+            if cand is not None and cand in self.skin.frames and cand not in candidates:
+                candidates.append(cand)
+        if not candidates:
+            try:
+                first = next(iter(self.skin.frames))
+            except StopIteration:
+                first = None
+            if first is not None:
+                candidates.append(first)
+        installed = False
+        for cand in candidates:
+            self._set_frame(cand)
+            if self._frame_key is not None:
+                installed = True
+                break
+        if not installed:
+            try:
+                self.cv.itemconfig(self._img_item, image="")
+            except tk.TclError:
+                pass
+            self._current_photo = None
+        old_cache.clear()
+        old_current = None
         self._apply_pos()
         self._update_zoom_rect(x, y)
         motion = getattr(self, "_motion", None)
@@ -3592,12 +3670,11 @@ class PetChatDialog(tk.Toplevel):
             fg=t.gray, bg=t.bg, font=("Microsoft YaHei UI", 8))
         self._hint_lbl.pack(anchor="w", pady=(4, 0))
 
-        self.update_idletasks()
         sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
         width, height = min(460, sw - 80), min(600, sh - 120)
-        x = max(0, min(app.root.winfo_x() + 60, sw - width - 20))
-        y = max(0, min(app.root.winfo_y() + 60, sh - height - 60))
-        self.geometry(f"{width}x{height}+{x}+{y}")
+        self.geometry(f"{width}x{height}")
+        window_policy.place_centered(self, width=width, height=height,
+                                     avoid=(app.root, self.pet))
         self.minsize(380, 420)
         try:
             self._session = pet_ai.ChatSession(self.meta, state=state)
@@ -4441,12 +4518,8 @@ class ReminderDialog(tk.Toplevel):
                   bg=ACCENT, fg="#111", relief="flat",
                   font=("Microsoft YaHei UI", 9, "bold")).pack(side="right")
 
-        # 屏幕居中
-        self.update_idletasks()
-        w, h = self.winfo_reqwidth(), self.winfo_reqheight()
-        x = max(0, (self.winfo_screenwidth() - w) // 2)
-        y = max(0, (self.winfo_screenheight() - h) // 2)
-        self.geometry(f"+{x}+{y}")
+        # 屏幕居中，避开置顶的悬浮窗 / 桌宠
+        window_policy.place_centered(self, avoid=window_policy.avoid_windows(app))
 
         # Windows 提示音；其它平台静默降级
         try:
@@ -4563,10 +4636,7 @@ class BonusDialog(tk.Toplevel):
                  fg=GRAY, bg=BG, font=("Microsoft YaHei UI", 8)).pack(
                      anchor="w", pady=(6, 0))
 
-        self.update_idletasks()
-        x = app.root.winfo_x() + 40
-        y = app.root.winfo_y() + 40
-        self.geometry(f"+{x}+{y}")
+        window_policy.place_centered(self, avoid=window_policy.avoid_windows(app))
         self._reload()
 
     # ---- 月份导航 ----
@@ -4793,11 +4863,9 @@ class PetdexDialog(tk.Toplevel):
                  bg=BG, fg=GRAY, font=("Microsoft YaHei UI", 7)).pack(
                      anchor="w", pady=(6, 0))
 
-        self.update_idletasks()
-        sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
-        x = max(20, min(app.root.winfo_x() + 20, sw - 660))
-        y = max(20, min(app.root.winfo_y() + 20, sh - 590))
-        self.geometry(f"620x560+{x}+{y}")
+        self.geometry("620x560")
+        window_policy.place_centered(self, width=620, height=560,
+                                     avoid=window_policy.avoid_windows(app))
 
         self._refresh_installed()
         self._first_page()
@@ -5327,6 +5395,8 @@ def main():
     crash_log.hook_tk(root, log_dir)
     app = FloatingWindow(root)
     taskbar_presence.install(app)
+    import fitting_room.fitting_room_task_center as fitting_room_task_center  # 试衣间后台任务中心（任务栏进度 / 任务窗口）
+    fitting_room_task_center.install(app, log_dir)
     root.mainloop()
 
 

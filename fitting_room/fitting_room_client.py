@@ -30,10 +30,13 @@ from dataclasses import dataclass, field
 from typing import Any, Callable
 
 import fitting_room.fitting_room_meta as fitting_room_meta  # 皮肤安装元数据（纯标准库）
+from fitting_room.fitting_room_config import (  # 配置默认值/归一化/环境变量覆盖（纯标准库，再导出）
+    AUTO_UPDATE_CHECK_HOURS_DEFAULT, AUTO_UPDATE_CHECK_HOURS_MAX,
+    AUTO_UPDATE_CHECK_HOURS_MIN, DEFAULT_BASE_URL, DEFAULT_FITTING_CONFIG,
+    ENV_BASE_URL, ENV_TOKEN, _clean_bool, _clean_hours,
+    clean_fitting_config, effective_config,
+)
 
-DEFAULT_BASE_URL = "http://127.0.0.1:8080"
-ENV_BASE_URL = "WORKTIMER_FITTING_BASE_URL"
-ENV_TOKEN = "WORKTIMER_FITTING_TOKEN"
 UA = "WorkTimer/1.0 (fitting-room pet client)"
 TIMEOUT = 300.0
 MAX_JSON_BYTES = 2 * 1024 * 1024
@@ -65,12 +68,6 @@ _EXPRESSION_LABELS = {
     "wink": "眨眼",
 }
 
-DEFAULT_FITTING_CONFIG: dict[str, Any] = {
-    "base_url": DEFAULT_BASE_URL,
-    "token": "",
-}
-
-
 class FittingRoomError(Exception):
     """试衣间桌宠基础异常（中文消息）。"""
 
@@ -81,33 +78,6 @@ class FittingRoomNetworkError(FittingRoomError):
 
 class FittingRoomFormatError(FittingRoomError):
     """返回内容或皮肤包格式错误。"""
-
-
-def clean_fitting_config(raw: Any) -> dict[str, Any]:
-    """把（可能缺省/手改的）配置整理成 {base_url, token}。"""
-    cfg = dict(DEFAULT_FITTING_CONFIG)
-    if not isinstance(raw, dict):
-        return cfg
-    if "base_url" in raw:
-        base = raw.get("base_url")
-        if isinstance(base, str):
-            cfg["base_url"] = base.strip().rstrip("/")
-    token = raw.get("token")
-    if isinstance(token, str):
-        cfg["token"] = token.strip()
-    return cfg
-
-
-def effective_config(raw: Any) -> dict[str, Any]:
-    """配置 + 环境变量覆盖：方便桌面快捷方式/脚本注入，不必把令牌写进文件。"""
-    cfg = clean_fitting_config(raw)
-    env_base = os.environ.get(ENV_BASE_URL)
-    if env_base and env_base.strip():
-        cfg["base_url"] = env_base.strip().rstrip("/")
-    env_token = os.environ.get(ENV_TOKEN)
-    if env_token and env_token.strip():
-        cfg["token"] = env_token.strip()
-    return cfg
 
 
 def validate_base_url(url: Any) -> str:
@@ -408,21 +378,23 @@ def get_skin(cfg: Any, skin_id: str) -> SkinSummary:
 
 
 def test_connection(cfg: Any) -> int:
-    """测试连接：只拉皮肤列表验证地址和令牌；返回皮肤数量。"""
-    return len(list_skins(cfg))
+    """测试连接：只拉皮肤列表验证地址和令牌；返回皮肤总数（分页接口只取 1 条读 total）。"""
+    from fitting_room.fitting_room_skin_page import list_skins_page
+    return list_skins_page(cfg, limit=1).total
 
 
-def download_bundle(cfg: Any, skin_id: str) -> bytes:
-    """下载 bundle.zip（Authorization 鉴权，不需要公开链接）。"""
-    if not isinstance(skin_id, str) or not _SKIN_ID_RE.match(skin_id):
-        raise FittingRoomFormatError("皮肤 id 非法。")
-    safe_id = urllib.parse.quote(skin_id, safe="")
-    data = _request(effective_config(cfg),
-                    f"/api/pet/skins/{safe_id}/bundle",
-                    accept="application/zip", max_bytes=MAX_BUNDLE_BYTES)
-    if not data.startswith(b"PK"):
-        raise FittingRoomFormatError("下载的皮肤包不是 zip 文件。")
-    return data
+def download_bundle(cfg: Any, skin_id: str, *,
+                    progress: Callable[[int, int], None] | None = None,
+                    cancel: Callable[[], bool] | None = None) -> bytes:
+    """下载 bundle.zip（Authorization 鉴权，不需要公开链接）。
+
+    progress(bytes_read, total_or_0)：分块回调（total 取 Content-Length，未知为 0）；
+    cancel() 返回真时尽快中止并报「已取消下载」。保留同源、鉴权、大小上限与有限重试。
+    实现委托给 fitting_room_stream（延迟导入避免循环依赖）。
+    """
+    import fitting_room.fitting_room_stream as fitting_room_stream
+    return fitting_room_stream.download_bundle(cfg, skin_id,
+                                               progress=progress, cancel=cancel)
 
 
 def skins_root(root: str | None = None) -> str:

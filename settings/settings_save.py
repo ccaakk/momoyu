@@ -14,7 +14,8 @@
 - 子对象：ai{enabled, provider, base_url, model, api_key, timeout_s, chat_reply_length}、
   mind{enabled, ai_heartbeat_enabled, heartbeat_per_day, heartbeat_idle_min, thought_interval_s,
   quiet_start, quiet_end, auto_pool_supplement, pool_cooldown_min}、
-  fitting_room{base_url, token}、agent_watch{enabled, confirm}。
+  fitting_room{base_url, token, auto_update_check, auto_update_check_hours}、
+  agent_watch{enabled, confirm}。
 """
 
 from __future__ import annotations
@@ -139,11 +140,17 @@ def _build_mind_config(mind: dict) -> tuple[dict | None, str]:
     return cfg, ""
 
 
-def _build_fitting_config(fitting: dict) -> tuple[dict | None, str]:
-    """校验并归一化试衣间配置；返回 (fitting_cfg, "") 或 (None, 错误文案)。"""
+def _build_fitting_config(fitting: dict,
+                          base: dict | None = None) -> tuple[dict | None, str]:
+    """校验并归一化试衣间配置（缺省的后台更新检查字段沿用 base 里的存档值）。"""
+    saved = _as_dict(base)
     cfg = fitting_room_client.clean_fitting_config({
         "base_url": fitting.get("base_url"),
         "token": fitting.get("token"),
+        "auto_update_check": fitting.get("auto_update_check",
+                                         saved.get("auto_update_check")),
+        "auto_update_check_hours": fitting.get(
+            "auto_update_check_hours", saved.get("auto_update_check_hours")),
     })
     if cfg["base_url"]:
         try:
@@ -193,7 +200,9 @@ def build_new_config(fields: dict, base_cfg: dict) -> tuple[dict | None, str]:
     mind_cfg, err = _build_mind_config(_as_dict(fields.get("mind")))
     if mind_cfg is None:
         return None, err
-    fitting_cfg, err = _build_fitting_config(_as_dict(fields.get("fitting_room")))
+    fitting_cfg, err = _build_fitting_config(
+        _as_dict(fields.get("fitting_room")),
+        _as_dict(_as_dict(base_cfg).get("fitting_room")))
     if fitting_cfg is None:
         return None, err
 

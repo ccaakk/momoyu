@@ -2,27 +2,31 @@
 """fitting_room_dialog.py —— 试衣间桌宠窗口（Tk）
 
 从桌宠右键菜单 / 设置页打开：
-    「刷新」拉取当前账号在试衣间生成的桌宠皮肤列表（只发一次 GET /api/pet/skins）
-    刷新后在后台按 previewUrl 取列表缩略图（失败不影响列表）
-    「下载并换装」下载 bundle.zip -> 校验 -> 原子安装 -> 切换桌宠
-    「使用」「删除」本地已安装的试衣间皮肤（只删 source.provider=fitting-room）
-不做后台定时轮询：打开窗口只读本地已安装列表，点刷新、点下载时才联网。
+    已配置试衣间账号时打开即拉第一页（GET /api/pet/skins?limit=&offset=，默认每页 10 条）；
+    「刷新」按已加载条数重拉前几页（不收回已展开的页数）；滚动到底或「加载更多」追加下一页
+    缩略图在后台并行下载，每张完成即原地替换占位（不重建行、不等整批）
+    列表里有生成中的皮肤时每 2 秒静默刷新前几页，全部完成后停止
+    「下载并换装」提交到后台任务中心（关窗也继续，完成后自动安装并切换桌宠）
+    「生成动作…」提交到后台任务中心（窗口存活时按任务记录显示状态）；「使用」「删除」本地皮肤
+不做后台定时轮询之外（仅生成中皮肤）的网络访问；未配置账号时打开窗口只读本地已安装列表。
 """
 
 from __future__ import annotations
 
-import io
 import queue
 import threading
 import tkinter as tk
 import webbrowser
-from datetime import datetime
+from concurrent.futures import ThreadPoolExecutor
 from tkinter import messagebox
 
 import fitting_room.fitting_room_action_dialog as fitting_room_action_dialog  # 生成新动作对话框（Tk）
 import fitting_room.fitting_room_client as fitting_room_client
 import fitting_room.fitting_room_meta as fitting_room_meta  # 皮肤安装元数据（纯标准库）
 import fitting_room.fitting_room_preview as fitting_room_preview  # 列表缩略图下载（纯标准库）
+import fitting_room.fitting_room_skin_page as skin_page  # 分页查询与累积状态（纯标准库）
+import fitting_room.fitting_room_skin_view as skin_view  # 缩略图/时间/大小展示辅助
+import fitting_room.fitting_room_tasks as tasks  # 任务状态常量与进度纯函数
 import core.window_policy as window_policy  # 窗口层级策略：普通表单不置顶
 
 CARD = "#191e26"
@@ -32,51 +36,8 @@ ACCENT = "#4fc3f7"
 GREEN = "#6ee7a0"
 GRAY = "#8b93a1"
 P_ERROR = "#ff8a80"
-PREVIEW_W = 54   # 列表缩略图宽（480×640 待机帧按 3:4 缩放）
-PREVIEW_H = 72   # 列表缩略图高
-
-
-def _preview_photo(data, master):
-    """PNG 字节 -> 列表缩略图 PhotoImage；Pillow 缺失或图片损坏返回 None。"""
-    if not data:
-        return None
-    try:
-        from PIL import Image, ImageTk
-        with Image.open(io.BytesIO(data)) as img:
-            img = img.convert("RGBA")
-            img.thumbnail((PREVIEW_W, PREVIEW_H), Image.LANCZOS)
-            return ImageTk.PhotoImage(img, master=master)
-    except Exception:
-        return None
-
-STATUS_LABELS = {
-    "running": "生成中…",
-    "succeeded": "已完成",
-    "failed": "生成失败",
-}
-
-
-def _fmt_time(text):
-    """ISO 时间 -> 本地 'MM-DD HH:MM'；解析失败返回空串。"""
-    if not text:
-        return ""
-    try:
-        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
-        return dt.astimezone().strftime("%m-%d %H:%M")
-    except ValueError:
-        return text[:16]
-
-
-def _fmt_size(size):
-    try:
-        n = int(size or 0)
-    except (TypeError, ValueError):
-        return ""
-    if n <= 0:
-        return ""
-    if n >= 1024 * 1024:
-        return f"{n / (1024 * 1024):.1f} MB"
-    return f"{max(1, round(n / 1024))} KB"
+PREVIEW_WORKERS = 4      # 缩略图并行下载线程数
+POLL_REFRESH_MS = 2000   # 生成中皮肤的静默轮询间隔
 
 
 class FittingRoomDialog(tk.Toplevel):
@@ -90,23 +51,41 @@ class FittingRoomDialog(tk.Toplevel):
         self._gen = 0
         self._queue = queue.Queue()
         self._poll_id = None
-        self._busy = False
         self._switching = False
-        self._installing_id = None
-        self._install_text = ""
-        self._skins = []       # 服务器返回的 SkinSummary
+        self._center = getattr(app, "_fitting_tasks", None)  # 后台任务中心（可为 None）
+        self._task_refresh_id = None                        # 任务变化合并刷新定时器
+        self._seen_install_ids = (tasks.finished_install_ids(
+            self._center.snapshot()) if self._center is not None else set())
+        self._state = skin_page.SkinListState()  # 服务器皮肤分页累积状态
         self._local = []       # 本地已安装的试衣间皮肤
         self._row_buttons = {}  # skin id -> 下载/更新按钮
         self._row_labels = {}   # skin id -> 按钮默认文案
+        self._thumb_labels = {}  # skin id -> 缩略图/占位 Label（原地换图）
         self._preview_photos = {}  # skin id -> 列表缩略图 PhotoImage（保持引用）
         self._preview_cfg = None   # 本次刷新用的配置，供缩略图后台线程复用
+        self._preview_pool = None  # 缩略图并行下载线程池
+        self._loading_more = False
+        self._poll_refresh_id = None  # 生成中皮肤的静默轮询定时器
         self._loaded = False
 
         self.title("WorkTimer 试衣间桌宠")
         self.configure(bg=BG, padx=14, pady=10)
         self.resizable(False, False)
         window_policy.make_normal_window(self)
+        self._build_ui()
+        self.geometry("620x500")
+        window_policy.place_centered(self, width=620, height=500,
+                                     avoid=window_policy.avoid_windows(app))
 
+        self._poll_id = self.after(80, self._poll)
+        if self._center is not None:
+            self._center.add_listener(self._on_tasks_changed)
+        self._local = self._read_local()
+        self._render()
+        self._auto_refresh_on_open()
+
+    def _build_ui(self) -> None:
+        """顶部按钮栏、滚动列表画布、底部分页/状态栏与底部说明。"""
         top = tk.Frame(self, bg=BG)
         top.pack(fill="x")
         tk.Label(top, text="试衣间桌宠", bg=BG, fg=FG,
@@ -115,6 +94,9 @@ class FittingRoomDialog(tk.Toplevel):
                   fg=FG, relief="flat",
                   font=("Microsoft YaHei UI", 8)).pack(side="right")
         tk.Button(top, text="打开桌宠页", command=self._open_page,
+                  bg="#3a4048", fg=FG, relief="flat",
+                  font=("Microsoft YaHei UI", 8)).pack(side="right", padx=(0, 8))
+        tk.Button(top, text="任务", command=self._open_tasks,
                   bg="#3a4048", fg=FG, relief="flat",
                   font=("Microsoft YaHei UI", 8)).pack(side="right", padx=(0, 8))
 
@@ -143,22 +125,14 @@ class FittingRoomDialog(tk.Toplevel):
         tk.Button(nav, text="关闭", command=self.destroy, bg="#3a4048", fg=FG,
                   relief="flat",
                   font=("Microsoft YaHei UI", 8)).pack(side="right")
+        self.more_btn = tk.Button(nav, text="加载更多", command=self.load_more,
+                                  bg="#3a4048", fg=FG, relief="flat",
+                                  font=("Microsoft YaHei UI", 8))
 
-        tk.Label(self, text="打开窗口只显示本地皮肤；点刷新/下载才访问试衣间，"
-                            "皮肤保存在 assets/pets/ 下。",
+        tk.Label(self, text="已配置试衣间时打开即加载列表（每页 10 条，滚动到底或点"
+                            "「加载更多」取下一页），皮肤保存在 assets/pets/ 下。",
                  bg=BG, fg=GRAY, font=("Microsoft YaHei UI", 7)).pack(
                      anchor="w", pady=(6, 0))
-
-        self.update_idletasks()
-        sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
-        x = max(20, min(app.root.winfo_x() + 20, sw - 660))
-        y = max(20, min(app.root.winfo_y() + 20, sh - 560))
-        self.geometry(f"620x500+{x}+{y}")
-
-        self._poll_id = self.after(80, self._poll)
-        self._local = self._read_local()
-        self._render()
-        self._status("点「刷新」获取服务器上的皮肤列表", GRAY)
 
     # ---- 小部件 ----
     @staticmethod
@@ -170,11 +144,36 @@ class FittingRoomDialog(tk.Toplevel):
             font=("Microsoft YaHei UI", 8, "bold" if accent else "normal"),
             padx=6, pady=2)
 
+    def _auto_refresh_on_open(self):
+        """已配置试衣间（地址合法且有令牌）时打开窗口即拉第一页；否则提示点刷新。"""
+        cfg = self._effective_cfg()
+        if not str(cfg.get("token") or "").strip():
+            self._status("点「刷新」获取服务器上的皮肤列表", GRAY)
+            return
+        try:
+            fitting_room_client.validate_base_url(cfg.get("base_url"))
+        except fitting_room_client.FittingRoomError as exc:
+            self._status(str(exc), P_ERROR)
+            return
+        self.refresh()
+
     def _on_wheel(self, event):
         try:
             self.canvas.yview_scroll(-1 if event.delta > 0 else 1, "units")
         except tk.TclError:
-            pass
+            return
+        self._maybe_load_more_on_scroll()
+
+    def _maybe_load_more_on_scroll(self):
+        """滚动到底时自动加载下一页（有更多且未在加载中才触发）。"""
+        if not self._state.has_more or self._loading_more:
+            return
+        try:
+            _, bottom = self.canvas.yview()
+        except tk.TclError:
+            return
+        if bottom >= 0.999:
+            self.load_more()
 
     def _bind_wheel(self, widget):
         widget.bind("<MouseWheel>", self._on_wheel)
@@ -196,7 +195,7 @@ class FittingRoomDialog(tk.Toplevel):
     def update_cfg(self, cfg):
         """设置页把当前输入（可能未保存）传给已打开的窗口并刷新。"""
         self._cfg = fitting_room_client.clean_fitting_config(cfg)
-        if not self._closed and not self._busy:
+        if not self._closed:
             self.refresh()
 
     def _read_local(self):
@@ -212,55 +211,188 @@ class FittingRoomDialog(tk.Toplevel):
         except Exception as exc:
             self._status(str(exc), P_ERROR)
 
-    # ---- 刷新列表 ----
+    # ---- 刷新 / 分页 ----
     def refresh(self):
-        if self._closed or self._busy:
+        """重拉第一页：保留已展开的条数（不收回已加载页）与已有缩略图。"""
+        if self._closed:
             return
         self._gen += 1
         gen = self._gen
+        limit = self._state.refresh_limit()
         self._loaded = False
-        self._skins = []
-        self._preview_photos = {}
+        self._loading_more = False
+        self._state.reset()
+        self._sync_more_btn()
         self._local = self._read_local()
         self._render()
         self._status("正在刷新列表…", ACCENT)
+        self._request_page(gen, limit, 0, append=False)
+
+    def load_more(self):
+        """追加下一页皮肤（按钮或滚到底触发）；加载失败保留已加载列表。"""
+        st = self._state
+        if self._closed or self._loading_more or not st.has_more:
+            return
+        self._loading_more = True
+        self._sync_more_btn()
+        self._request_page(self._gen, skin_page.SKIN_PAGE_SIZE,
+                           len(st.skins), append=True)
+
+    def _request_page(self, gen, limit, offset, append, silent=False):
+        """后台请求一页皮肤并把结果投入队列（_handle 按 gen 校验是否过期）。"""
         cfg = self._effective_cfg()
         self._preview_cfg = cfg
 
         def worker():
             try:
-                skins = fitting_room_client.list_skins(cfg)
+                page = skin_page.list_skins_page(cfg, limit=limit,
+                                                 offset=offset)
             except fitting_room_client.FittingRoomError as exc:
-                self._queue.put(("list", gen, None, str(exc)))
+                self._queue.put(("page", gen, append, silent, None,
+                                 str(exc)))
             except Exception:
-                self._queue.put(("list", gen, None, "刷新失败，请稍后再试。"))
+                self._queue.put(("page", gen, append, silent, None,
+                                 "刷新失败，请稍后再试。"))
             else:
-                self._queue.put(("list", gen, skins, ""))
+                self._queue.put(("page", gen, append, silent, page, ""))
 
         threading.Thread(target=worker, daemon=True).start()
 
     def _start_previews(self, gen, skins):
-        """后台按 previewUrl 顺序取缩略图；某张失败只影响该张占位。"""
+        """并行按 previewUrl 取缩略图；每张完成即回传，某张失败只影响该张占位。"""
         targets = [s for s in skins
-                   if s.status == "succeeded" and s.preview_path]
+                   if s.status == "succeeded" and s.preview_path
+                   and s.id not in self._preview_photos]
         if not targets:
             return
         cfg = self._preview_cfg
+        if self._preview_pool is None:
+            self._preview_pool = ThreadPoolExecutor(
+                max_workers=PREVIEW_WORKERS)
 
-        def worker():
-            got = {}
-            for skin in targets:
-                if gen != self._gen:
-                    return
-                try:
-                    got[skin.id] = fitting_room_preview.download_preview(
-                        cfg, skin)
-                except Exception:
-                    continue
-            if got:
-                self._queue.put(("previews", gen, got))
+        def fetch(skin):
+            if gen != self._gen:
+                return
+            try:
+                data = fitting_room_preview.download_preview(cfg, skin)
+            except Exception:
+                return
+            if gen == self._gen:
+                self._queue.put(("preview", gen, skin.id, data))
 
-        threading.Thread(target=worker, daemon=True).start()
+        for skin in targets:
+            try:
+                self._preview_pool.submit(fetch, skin)
+            except RuntimeError:
+                break
+
+    def _apply_page(self, gen, append, silent, page, err):
+        """应用一页结果：更新列表/缩略图/状态栏，并按生成中状态调度静默轮询。"""
+        if append:
+            self._loading_more = False
+        if err:
+            self._sync_more_btn()
+            if not append and not silent:
+                self._loaded = True
+                self._state.reset()
+                self._local = self._read_local()
+                self._render()
+                self._status(f"刷新失败：{err}", P_ERROR)
+            elif not silent:
+                self._status(f"加载更多失败：{err}", P_ERROR)
+            if silent:
+                self._schedule_poll(gen)
+            return
+        fresh = self._state.apply(page, append=append)
+        self._loaded = True
+        self._prune_previews()
+        self._local = self._read_local()
+        self._render(keep_scroll=(append or silent))
+        self._start_previews(gen, fresh)
+        self._sync_more_btn()
+        if not silent:
+            self._update_list_status()
+        self._schedule_poll(gen)
+
+    def _update_list_status(self):
+        """状态栏显示总数与已加载数（分页后未加载完时带「已加载 X 个」）。"""
+        skins = self._state.skins
+        if not skins:
+            self._status("还没有桌宠皮肤", GRAY)
+            return
+        total = self._state.total
+        loaded = len(skins)
+        text = (f"共 {total} 个皮肤" if loaded >= total
+                else f"共 {total} 个皮肤，已加载 {loaded} 个")
+        self._status(text, GREEN)
+
+    def _prune_previews(self):
+        """丢掉已不在当前列表里的缩略图缓存（仍在列表里的刷新后立刻可见）。"""
+        ids = {s.id for s in self._state.skins}
+        for skin_id in list(self._preview_photos):
+            if skin_id not in ids:
+                del self._preview_photos[skin_id]
+
+    def _apply_preview(self, skin_id, data):
+        """解码一张缩略图并原地替换该行的占位 Label（不重建行、不跳滚动）。"""
+        if skin_id not in {s.id for s in self._state.skins}:
+            return
+        photo = skin_view.preview_photo(data, self)
+        if photo is None:
+            return
+        self._preview_photos[skin_id] = photo
+        lbl = self._thumb_labels.get(skin_id)
+        if lbl is not None:
+            try:
+                lbl.config(image=photo, text="")
+            except tk.TclError:
+                pass
+
+    def _sync_more_btn(self):
+        """底部「加载更多（剩余 N）」按钮的显隐与文案/可用状态。"""
+        btn = self.more_btn
+        if not self._state.has_more:
+            btn.pack_forget()
+            return
+        text = ("加载中…" if self._loading_more
+                else f"加载更多（剩余 {self._state.remaining}）")
+        state = "disabled" if self._loading_more else "normal"
+        try:
+            btn.config(text=text, state=state)
+            if not btn.winfo_ismapped():
+                btn.pack(side="right", padx=(0, 6))
+        except tk.TclError:
+            pass
+
+    # ---- 静默轮询（仅列表里有生成中皮肤时） ----
+    def _schedule_poll(self, gen):
+        """有生成中皮肤才安排下一次静默刷新；没有则停掉定时器。"""
+        if self._poll_refresh_id:
+            try:
+                self.after_cancel(self._poll_refresh_id)
+            except tk.TclError:
+                pass
+            self._poll_refresh_id = None
+        if self._closed or not self._state.needs_poll():
+            return
+        try:
+            self._poll_refresh_id = self.after(
+                POLL_REFRESH_MS, lambda: self._poll_refresh(gen))
+        except tk.TclError:
+            self._poll_refresh_id = None
+
+    def _poll_refresh(self, gen):
+        """静默重拉前几页（保留已展开页数与滚动位置，不改状态栏文字）。"""
+        self._poll_refresh_id = None
+        if self._closed or gen != self._gen:
+            return
+        if not self._state.needs_poll():
+            return
+        if self._loading_more:
+            self._schedule_poll(gen)
+            return
+        self._request_page(gen, self._state.refresh_limit(), 0,
+                           append=False, silent=True)
 
     # ---- 队列轮询 ----
     def _poll(self):
@@ -281,68 +413,17 @@ class FittingRoomDialog(tk.Toplevel):
 
     def _handle(self, msg):
         kind = msg[0]
-        if kind == "previews":
-            _, gen, got = msg
-            if gen != self._gen or self._closed:
-                return
-            known = {s.id for s in self._skins}
-            changed = False
-            for skin_id, data in got.items():
-                if skin_id not in known:
-                    continue
-                photo = _preview_photo(data, self)
-                if photo is not None:
-                    self._preview_photos[skin_id] = photo
-                    changed = True
-            if changed:
-                self._render(keep_scroll=True)
+        if kind == "preview":
+            _, gen, skin_id, data = msg
+            if gen == self._gen and not self._closed:
+                self._apply_preview(skin_id, data)
             return
-        if kind == "list":
-            _, gen, skins, err = msg
+        if kind == "page":
+            _, gen, append, silent, page, err = msg
             if gen != self._gen or self._closed:
+                self._loading_more = False
                 return
-            self._loaded = True
-            if err:
-                self._skins = []
-                self._local = self._read_local()
-                self._render()
-                self._status(f"刷新失败：{err}", P_ERROR)
-                return
-            self._skins = skins
-            self._local = self._read_local()
-            self._render()
-            self._start_previews(gen, skins)
-            if skins:
-                self._status(f"共 {len(skins)} 个皮肤", GREEN)
-            else:
-                self._status("还没有桌宠皮肤", GRAY)
-        elif kind == "install_progress":
-            _, _gen, skin_id, text = msg
-            if self._closed or skin_id != self._installing_id:
-                return
-            self._install_text = text
-            self._set_row_state(skin_id)
-            self._status(text, ACCENT)
-        elif kind == "install_ok":
-            _, _gen, skin_id, name, display = msg
-            if self._closed or skin_id != self._installing_id:
-                return
-            self._busy = False
-            self._installing_id = None
-            self._install_text = ""
-            self._local = self._read_local()
-            self._render(keep_scroll=True)
-            self._switch_to(name, display, f"已下载并切换到 {display}",
-                            "安装完成，但切换皮肤失败")
-        elif kind == "install_err":
-            _, _gen, skin_id, _display, err = msg
-            if self._closed or skin_id != self._installing_id:
-                return
-            self._busy = False
-            self._installing_id = None
-            self._install_text = ""
-            self._render(keep_scroll=True)
-            self._status(f"下载失败：{err}", P_ERROR)
+            self._apply_page(gen, append, silent, page, err)
 
     # ---- 行渲染 ----
     def _render(self, keep_scroll=False):
@@ -352,15 +433,17 @@ class FittingRoomDialog(tk.Toplevel):
             widget.destroy()
         self._row_buttons = {}
         self._row_labels = {}
-        server_ids = {s.id for s in self._skins}
-        for skin in self._skins:
+        self._thumb_labels = {}
+        skins = self._state.skins
+        server_ids = {s.id for s in skins}
+        for skin in skins:
             self._build_server_row(skin)
         for entry in self._local:
             slug = entry.get("slug") or ""
             if slug and slug in server_ids:
                 continue
             self._build_local_row(entry)
-        if not self._skins and not self._local:
+        if not skins and not self._local:
             if self._loaded:
                 text = ("还没有桌宠皮肤：先到网页「桌宠」页生成，"
                         "再回来点「刷新」。")
@@ -383,17 +466,18 @@ class FittingRoomDialog(tk.Toplevel):
         """服务器行左侧信息区：名称 + 状态摘要 + 更新/错误/生成中提示。"""
         tk.Label(info, text=skin.display_name, bg=CARD, fg=FG, anchor="w",
                  font=("Microsoft YaHei UI", 10, "bold")).pack(anchor="w")
-        status = STATUS_LABELS.get(skin.status, skin.status or "未知状态")
+        status = skin_view.STATUS_LABELS.get(
+            skin.status, skin.status or "未知状态")
         parts = [status]
         if skin.slot_label:
             parts.append(skin.slot_label)
         summary = skin.action_summary()
         if summary:
             parts.append(summary)
-        updated = _fmt_time(skin.updated_at)
+        updated = skin_view.fmt_time(skin.updated_at)
         if updated:
             parts.append(f"更新 {updated}")
-        size = _fmt_size(skin.bundle_bytes)
+        size = skin_view.fmt_size(skin.bundle_bytes)
         if size:
             parts.append(size)
         color = GRAY
@@ -485,16 +569,19 @@ class FittingRoomDialog(tk.Toplevel):
 
     def _build_thumb(self, row, skin_id):
         """服务器行最左侧的全身待机缩略图；未取到或解码失败时显示占位。"""
-        holder = tk.Frame(row, bg=CARD, width=PREVIEW_W, height=PREVIEW_H)
+        holder = tk.Frame(row, bg=CARD, width=skin_view.PREVIEW_W,
+                          height=skin_view.PREVIEW_H)
         holder.pack(side="left", padx=(8, 0), pady=4)
         holder.pack_propagate(False)
         photo = self._preview_photos.get(skin_id)
         if photo is not None:
-            tk.Label(holder, image=photo, bg=CARD).pack(expand=True)
+            lbl = tk.Label(holder, image=photo, bg=CARD)
         else:
-            tk.Label(holder, text="暂无\n预览", bg=CARD, fg=GRAY,
-                     justify="center",
-                     font=("Microsoft YaHei UI", 7)).pack(expand=True)
+            lbl = tk.Label(holder, text="暂无\n预览", bg=CARD, fg=GRAY,
+                           justify="center",
+                           font=("Microsoft YaHei UI", 7))
+        lbl.pack(expand=True)
+        self._thumb_labels[skin_id] = lbl
 
     def _build_local_row(self, entry):
         dir_name = entry["id"]
@@ -531,14 +618,64 @@ class FittingRoomDialog(tk.Toplevel):
         if btn is None:
             return
         label = self._row_labels.get(skin_id, "下载并换装")
-        if skin_id == self._installing_id:
-            text, enabled = (self._install_text or "准备中…"), False
+        task = (tasks.active_install_task(self._center.snapshot(), skin_id)
+                if self._center is not None else None)
+        if task is not None:
+            text, enabled = tasks.install_task_text(task), False
         else:
-            text, enabled = label, not self._busy
+            text, enabled = label, not self._switching
         try:
             btn.config(text=text, state="normal" if enabled else "disabled")
         except tk.TclError:
             pass
+
+    # ---- 后台任务中心联动 ----
+
+    def _on_tasks_changed(self):
+        """任务中心通知变化：合并到 after_idle 刷新行按钮与完成状态。"""
+        if self._closed or self._task_refresh_id is not None:
+            return
+        try:
+            self._task_refresh_id = self.after_idle(self._apply_task_update)
+        except tk.TclError:
+            self._task_refresh_id = None
+
+    def _apply_task_update(self):
+        """刷新行按钮状态；新结束的安装任务更新列表与状态栏。"""
+        self._task_refresh_id = None
+        if self._closed or self._center is None:
+            return
+        try:
+            fresh = tasks.pop_new_finished_installs(self._center.snapshot(),
+                                                    self._seen_install_ids)
+            for task in fresh:
+                if task.status == "succeeded":
+                    self._local = self._read_local()
+                    self._render(keep_scroll=True)
+                    display = task.result_display or task.display_name
+                    self._status(f"已下载并安装 {display}", GREEN)
+                elif task.status == "failed":
+                    self._status(f"下载失败：{task.error or '请稍后再试。'}",
+                                 P_ERROR)
+            for sid in self._row_buttons:
+                self._set_row_state(sid)
+            if fresh:
+                self._sync_more_btn()
+        except tk.TclError:
+            pass
+
+    def _require_center(self):
+        """后台任务中心；未初始化时在状态栏提示并返回 None。"""
+        if self._center is not None:
+            return self._center
+        self._status("后台任务中心未初始化，请重启 WorkTimer 后再试。", P_ERROR)
+        return None
+
+    def _open_tasks(self):
+        """顶部「任务」按钮：打开试衣间后台任务窗口。"""
+        center = self._require_center()
+        if callable(getattr(center, "open_dialog", None)):
+            center.open_dialog()
 
     def _action_button(self, btns, slug, display):
         self._button(btns, "生成动作…", lambda: self._open_action_dialog(
@@ -548,55 +685,32 @@ class FittingRoomDialog(tk.Toplevel):
         dlg = getattr(self, "_action_dialog", None)
         if dlg is not None and dlg.winfo_exists():
             return dlg.lift()
+        center = self._require_center()
+        if center is None:
+            return
         self._action_dialog = fitting_room_action_dialog.FittingRoomActionDialog(
-            self, skin_id, display, self._effective_cfg(), on_done=self._on_actions_done)
-
-    def _on_actions_done(self, dir_name, display):
-        if self.app.cfg.get("pet_skin") == dir_name:
-            self._switch_to(dir_name, display, f"已添加新动作并重新加载 {display}",
-                            "已添加新动作，但重新加载皮肤失败")
-        else:
-            self._local = self._read_local()
-            self._render(keep_scroll=True)
-            self._status(f"已给 {display} 添加新动作，切到它即可播放", GREEN)
+            self, skin_id, display, center)
 
     # ---- 操作 ----
     def _install(self, skin):
-        if self._busy or self._switching or self._closed:
+        """「下载并换装」：提交到后台任务中心（switch=True，关窗也继续）。"""
+        if self._switching or self._closed:
             return
-        self._busy = True
-        self._installing_id = skin.id
-        self._install_text = "正在下载…"
-        for sid in self._row_buttons:
-            self._set_row_state(sid)
-        self._status(f"正在下载 {skin.display_name}…", ACCENT)
-        gen = self._gen
-        cfg = self._effective_cfg()
-
-        def worker():
-            try:
-                self._queue.put(
-                    ("install_progress", gen, skin.id, "正在下载皮肤包…"))
-                data = fitting_room_client.download_bundle(cfg, skin.id)
-                name, display = fitting_room_client.install_skin(
-                    data,
-                    progress=lambda msg: self._queue.put(
-                        ("install_progress", gen, skin.id, msg)),
-                    expected_sha256=skin.bundle_sha256 or None,
-                    expected_bytes=skin.bundle_bytes or None,
-                    source_updated_at=skin.updated_at or "")
-            except Exception as exc:
-                self._queue.put(
-                    ("install_err", gen, skin.id, skin.display_name,
-                     str(exc)))
-            else:
-                self._queue.put(("install_ok", gen, skin.id, name, display))
-
-        threading.Thread(target=worker, daemon=True).start()
+        center = self._require_center()
+        if center is None:
+            return
+        try:
+            center.submit_install(skin, switch=True)
+        except Exception as exc:  # noqa: BLE001 - 中文错误直接展示
+            self._status(f"下载失败：{exc}", P_ERROR)
+            return
+        self._status(f"已加入后台任务：下载并换装 {skin.display_name}"
+                     "（关闭窗口也会继续）", ACCENT)
+        self._set_row_state(skin.id)
 
     def _switch_to(self, dir_name, display, done_text=None, fail_text=None):
         """切换皮肤（桌宠开着时异步）；完成后更新状态栏并刷新列表。"""
-        if self._closed or self._busy or self._switching:
+        if self._closed or self._switching:
             return
         self._switching = True
         self._status(f"正在切换到 {display}…", ACCENT)
@@ -632,12 +746,12 @@ class FittingRoomDialog(tk.Toplevel):
             self._status(f"切换失败：{exc}", P_ERROR)
 
     def _use(self, dir_name, display):
-        if self._busy or self._switching:
+        if self._switching:
             return
         self._switch_to(dir_name, display)
 
     def _delete(self, dir_name, display):
-        if self._busy or self._switching:
+        if self._switching:
             return
         if not messagebox.askyesno(
                 "WorkTimer",
@@ -662,10 +776,24 @@ class FittingRoomDialog(tk.Toplevel):
             return
         self._closed = True
         self._gen += 1
-        if self._poll_id:
+        if self._center is not None:
             try:
-                self.after_cancel(self._poll_id)
-            except tk.TclError:
+                self._center.remove_listener(self._on_tasks_changed)
+            except Exception:  # noqa: BLE001
                 pass
-        self._poll_id = None
+        for attr in ("_poll_id", "_poll_refresh_id", "_task_refresh_id"):
+            after_id = getattr(self, attr, None)
+            if after_id:
+                try:
+                    self.after_cancel(after_id)
+                except tk.TclError:
+                    pass
+            setattr(self, attr, None)
+        pool = self._preview_pool
+        self._preview_pool = None
+        if pool is not None:
+            try:
+                pool.shutdown(wait=False, cancel_futures=True)
+            except Exception:
+                pass
         super().destroy()

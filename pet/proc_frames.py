@@ -23,6 +23,7 @@ from PIL import Image, ImageChops
 
 import pet.pet_actions as pet_actions
 from pet.fish_art import MAGIC, OUTLINE, flatten_on_magic
+from pet.frame_memory import ByteLRU, MIB
 
 SX_RANGE = (0.8, 1.2)          # 水平缩放允许范围（防非法规格把形象压坏）
 SY_RANGE = (0.8, 1.2)          # 垂直缩放允许范围
@@ -31,6 +32,8 @@ SHIFT_LIMIT = 0.3              # 平移比例上限（窗口宽/高）
 DEFAULT_THRESHOLD = 130        # 压平 alpha 阈值缺省值
 DEFAULT_GROW = 1               # 描边外扩像素缺省值
 DEFAULT_BOTTOM_RATIO = 0.92    # 清单缺 anchor 时的脚底 pivot 近似位置
+PROC_FRAME_CACHE_MAX = 128
+PROC_FRAME_CACHE_MAX_BYTES = 24 * MIB
 
 
 def _rgb(hex_color: str) -> tuple[int, int, int]:
@@ -139,7 +142,10 @@ class ProceduralFrames(Mapping):
         self._virtual = virtual          # {虚拟帧键: (源帧键, ProcStep)}
         self._manifest = manifest
         self._size = (int(size[0]), int(size[1]))
-        self._cache: dict[str, Image.Image] = {}
+        self._cache = ByteLRU(PROC_FRAME_CACHE_MAX, PROC_FRAME_CACHE_MAX_BYTES)
+
+    def memory_bytes(self) -> int:
+        return self._cache.memory_bytes()
 
     def __len__(self) -> int:
         return len(self._base) + len(self._virtual)
@@ -162,7 +168,7 @@ class ProceduralFrames(Mapping):
             src_key, step = entry
             img = render_step(self._base[src_key], step, self._manifest,
                               self._size)
-            self._cache[key] = img
+            self._cache.put(key, img)
         return img
 
 

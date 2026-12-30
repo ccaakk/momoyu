@@ -160,6 +160,7 @@ class QuestionBody:
                 pairs.append((label, str(opt.get("description") or "")))
             state = self._new_state(text, multi,
                                     [label for label, _desc in pairs])
+            state["header"] = header
             for label, desc in pairs:
                 self._add_option_row(state, label, desc)
             self._add_custom_row(state)
@@ -176,6 +177,7 @@ class QuestionBody:
             RADIO_TRISTATE, list(labels) + [custom_value, unset_value])
         state = {
             "question": question, "multi": multi, "labels": [], "items": [],
+            "header": "",
             "var": None, "custom_value": custom_value, "tristate": tristate,
             "custom_var": None, "custom_text": tk.StringVar(value=""),
             "custom_entry": None, "custom_widget": None,
@@ -306,6 +308,36 @@ class QuestionBody:
                 return None
             out[state["question"]] = value
         return out
+
+    def copy_text(self) -> str:
+        """当前问题、选项与作答的纯文本（复制按钮用；已选项标 [x]，含自定义输入）。"""
+        blocks: list[str] = []
+        for state in self._states:
+            lines: list[str] = []
+            header = markup.plain_inline(state.get("header") or "")
+            question = markup.plain_inline(state.get("question") or "")
+            if header:
+                lines.append(header)
+            if question:
+                lines.append(question)
+            if not lines and not state["labels"]:
+                continue
+            picked = self._picked_labels(state)
+            for label in state["labels"]:
+                mark = "[x]" if label in picked else "[ ]"
+                lines.append(f"  {mark} {markup.plain_inline(label)}")
+            custom = self._custom_text(state)
+            if self._custom_selected(state) and custom:
+                lines.append(f"  [x] {CUSTOM_LABEL}：{custom}")
+            blocks.append("\n".join(lines))
+        return "\n\n".join(blocks)
+
+    def _picked_labels(self, state: dict) -> set[str]:
+        """已选中的普通选项（单选看变量值、多选看各复选框）。"""
+        if state["multi"]:
+            return {label for label, var in state["items"] if bool(var.get())}
+        value = str(state["var"].get())
+        return {value} if value in state["labels"] else set()
 
     def _state_answer(self, state: dict) -> str | None:
         """单题作答：多选按选项顺序拼接（自定义文本追加在后）；未答返回 None。"""

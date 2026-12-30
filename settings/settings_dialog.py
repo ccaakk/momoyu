@@ -19,7 +19,7 @@ import settings.settings_pages as settings_pages  # 其余页签内容
 import settings.settings_save as settings_save  # 校验与配置合并（纯逻辑）
 import settings.settings_theme as theme  # 配色与控件工厂
 import version  # 应用版本号
-import core.window_policy as window_policy  # 窗口层级策略：普通表单不置顶
+import core.window_policy as window_policy  # 窗口层级策略：普通表单不置顶、二级窗口居中避让
 
 # 左侧导航：页签 key 与标题（顺序即显示顺序）
 NAV_ITEMS = (
@@ -77,6 +77,8 @@ def collect_fields(dlg) -> dict:
         "fitting_room": {
             "base_url": dlg.fitting_base_var.get(),
             "token": dlg.fitting_token_var.get(),
+            "auto_update_check": bool(dlg.fitting_auto_update_var.get()),
+            "auto_update_check_hours": dlg.fitting_auto_update_hours_var.get(),
         },
         "agent_watch": {
             "enabled": bool(dlg.agent_enabled_var.get()),
@@ -120,15 +122,14 @@ class SettingsDialog(tk.Toplevel):
         window_policy.make_normal_window(self)
         theme.setup_styles(self)
         sc_w, sc_h = self.winfo_screenwidth(), self.winfo_screenheight()
-        self.geometry(f"{min(680, sc_w - 80)}x{min(640, sc_h - 120)}")
+        width, height = min(680, sc_w - 80), min(640, sc_h - 120)
+        self.geometry(f"{width}x{height}")
         self._build_layout()
         self._build_pages()
         self.bind("<Escape>", lambda _e: self.destroy())
         self._show_page(tab or getattr(app, "_settings_tab", "work"))
-        self.update_idletasks()
-        x = max(0, (sc_w - self.winfo_width()) // 2)
-        y = max(0, (sc_h - self.winfo_height()) // 2 - 20)
-        self.geometry(f"+{x}+{y}")
+        window_policy.place_centered(self, width=width, height=height,
+                                     avoid=window_policy.avoid_windows(app))
         try:
             self.grab_set()
         except tk.TclError:

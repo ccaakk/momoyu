@@ -179,6 +179,90 @@ class MasterControllerTests(unittest.TestCase):
         self.assertEqual(ctl.preview_for(300)[1], formal)
         self.assertEqual(loader_calls, [])
 
+    def test_on_formal_zoom_down_releases_master_and_clears_preview_cache(self):
+        formal = _Skin(zoom=1.0, cache_key=("fp", 1))
+        master = _Skin(zoom=2.0, cache_key=("fp", 1))
+        ctl = zoom_master.MasterController(
+            loader=lambda p, z: master, path_getter=lambda: "skin_dir")
+        ctl.reset(formal)
+        ctl.preview_for(300)
+        self.assertTrue(self._wait_ready_after_load(ctl))
+        self.assertEqual(ctl.preview_for(300)[1], master)
+        self.assertGreater(len(ctl.cache), 0)
+        low = _Skin(zoom=0.5, cache_key=("fp", 1))
+        ctl.on_formal(low)
+        self.assertEqual(len(ctl.cache), 0)
+        # 旧母版（2.0）已丢弃：放大时先退回新正式皮而不是旧母版
+        self.assertIs(ctl.preview_for(300)[1], low)
+
+    def test_on_formal_below_native_drops_existing_master(self):
+        formal = _Skin(zoom=1.0, cache_key=("fp", 1))
+        master = _Skin(zoom=2.0, cache_key=("fp", 1))
+        ctl = zoom_master.MasterController(
+            loader=lambda p, z: master, path_getter=lambda: "skin_dir")
+        ctl.reset(formal)
+        ctl.preview_for(300)
+        self.assertTrue(self._wait_ready(ctl))
+        self.assertIs(ctl.preview_for(300)[1], master)
+        ctl.on_formal(formal)
+        self.assertIs(ctl.preview_for(300)[1], formal)
+
+    def test_reset_none_releases_everything(self):
+        formal = _Skin(zoom=1.0, cache_key=("fp", 1))
+        master = _Skin(zoom=2.0, cache_key=("fp", 1))
+        ctl = zoom_master.MasterController(
+            loader=lambda p, z: master, path_getter=lambda: "skin_dir")
+        ctl.reset(formal)
+        ctl.preview_for(300)
+        self.assertTrue(self._wait_ready(ctl))
+        self.assertIs(ctl.preview_for(300)[1], master)
+        ctl.reset(None)
+        self.assertIsNone(ctl.preview_for(300))
+        self.assertEqual(len(ctl.cache), 0)
+
+    def test_stale_worker_dropped_then_single_flight_retry(self):
+        formal = _Skin(zoom=1.0, cache_key=("fp", 1))
+        stale = _Skin(zoom=2.0, cache_key=("fp", 1))
+        fresh = _Skin(zoom=2.0, cache_key=("fp", 2))
+        started = threading.Event()
+        release = threading.Event()
+        calls = []
+
+        def loader(path, zoom):
+            calls.append((path, zoom))
+            if len(calls) == 1:
+                started.set()
+                release.wait(2)
+                return stale
+            return fresh
+
+        ctl = zoom_master.MasterController(
+            loader=loader, path_getter=lambda: "skin_dir")
+        ctl.reset(formal)
+        ctl.preview_for(300)
+        self.assertTrue(started.wait(1))
+        new_formal = _Skin(zoom=1.0, cache_key=("fp", 2))
+        ctl.on_formal(new_formal)
+        ctl.preview_for(300)
+        self.assertEqual(len(calls), 1)        # 旧任务未结束时不再并发加载
+        release.set()
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            if ctl.poll():
+                break
+            time.sleep(0.005)
+        self.assertEqual(len(calls), 2)        # 过期结果丢弃后按需重试
+        self.assertIs(ctl.preview_for(300)[1], fresh)
+
+    def _wait_ready_after_load(self, ctl, timeout=2.0):
+        """首次 preview_for 已触发加载，等待其结果就绪。"""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if ctl.poll():
+                return True
+            time.sleep(0.005)
+        return False
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -14,9 +14,13 @@
   * permission：允许一次 / 总是允许（仅当 Claude Code 给出可记住的规则建议时显示）/ 拒绝 /
     交给 CC 原生确认框；
   * plan：可滚动计划正文 + 批准并执行 / 拒绝，继续规划 / 交给 CC 原生确认框；
-  * question：单选 / 多选（复选框）问题，全部选好才能提交，提交时把 answers 一起写回。
+  * question：单选 / 多选（复选框）问题，全部选好才能提交，提交时把 answers 一起写回；
+  * 三种面板都提供「复制」按钮：复制当前内容纯文本（权限=工具/摘要/详情原文，计划=原始
+    Markdown，提问=问题、选项与已选项）到剪贴板。
 - 安全：不绑 Enter 放行、不 focus_force、不 grab_set；Esc / 关闭按钮 = 交给原生界面；
   写入失败时保留当前条目并显示错误，不会自动放行或提交。
+- 层级：等待作答期间与桌宠一样置顶（-topmost，不抢键盘焦点），其它应用盖不住；应用内有
+  模态窗口持 grab（如设置窗）时让到其下并把它抬回最前（判断见 core.window_policy.modal_toplevel）。
 """
 from __future__ import annotations
 
@@ -29,7 +33,7 @@ import agent.agent_confirm_markup as markup  # 行内 Markdown 富文本（摘�
 import agent.agent_confirm_theme as ps  # 三套调色板（PowerShell 蓝 / 深色 / 浅色）
 import agent.agent_permission as agent_permission  # 规则建议校验（总是允许按钮是否显示）
 import agent.agent_sessions as agent_sessions  # 会话短 id（面板副标题用）
-import core.window_policy as window_policy  # 窗口层级策略：普通弹窗不置顶
+import core.window_policy as window_policy  # 窗口策略：清 transient / 图标、模态判断（置顶由面板自己管）
 
 # 面板尺寸与定位常量（来自纯逻辑模块 agent_confirm_layout；保留原名供外部引用/测试）
 PANEL_WIDTH = layout.PANEL_WIDTH
@@ -45,6 +49,11 @@ REQUEST_KINDS = ("permission", "question", "plan")
 TITLE_TEXT = "Claude Code 需要你确认"
 TITLE_PLAN_TEXT = "Claude Code 等待你批准计划"
 TITLE_QUESTION_TEXT = "Claude Code 需要你的选择"
+TASKBAR_TITLES = {
+    "permission": "WorkTimer - Claude Code 权限确认",
+    "plan": "WorkTimer - Claude Code 计划批准",
+    "question": "WorkTimer - Claude Code 提问",
+}
 FOOTER_TEXT = ("「允许一次」只对这一次生效；「总是允许」会按 Claude Code 建议的规则记住"
                "（可能写入会话或设置文件）；关闭或超时将交给 Claude Code 原生确认框。")
 FOOTER_PLAN_TEXT = ("批准后 Claude Code 会退出计划模式、切到 auto 模式并开始执行（沿用当前会话）；"
@@ -59,7 +68,7 @@ _panel_position = layout.panel_position
 
 
 class PermissionConfirmPanel(tk.Toplevel):
-    """无边框确认卡片（普通窗口，不置顶，可按标题条拖动）：按请求种类显示内容与方括号按钮，回调控制器。"""
+    """无边框确认卡片（等待作答期间置顶、不抢焦点，可按标题条拖动）：按请求种类显示内容与方括号按钮，回调控制器。"""
 
     WIDTH = PANEL_WIDTH
 
@@ -71,6 +80,7 @@ class PermissionConfirmPanel(tk.Toplevel):
         self._closed = False
         self._busy = False
         self._kind = "permission"
+        self._req: dict | None = None
         self._action_btns: list[tk.Button] = []
         self._question_body = None
         self._plan_body = None
@@ -83,8 +93,10 @@ class PermissionConfirmPanel(tk.Toplevel):
         self._tool_lbl = self._summary_lbl = self._detail = None
         self._allow_btn = self._always_btn = self._deny_btn = self._defer_btn = None
         self._approve_btn = self._reject_btn = self._submit_btn = None
+        self._copy_btn = None
         self.overrideredirect(True)
         window_policy.make_normal_window(self)
+        self._sync_topmost()
         try:
             self.attributes("-alpha", 1.0)
         except tk.TclError:
@@ -320,10 +332,54 @@ class PermissionConfirmPanel(tk.Toplevel):
                 child.destroy()
         self._action_btns = []
         self._question_body = None
+        self._req = None
         for name in ("_tool_lbl", "_summary_lbl", "_detail", "_allow_btn",
                      "_always_btn", "_deny_btn", "_defer_btn", "_approve_btn",
-                     "_reject_btn", "_submit_btn", "_plan_body"):
+                     "_reject_btn", "_submit_btn", "_plan_body", "_copy_btn"):
             setattr(self, name, None)
+
+    # ---- 复制 ----
+    def copy_text(self) -> str:
+        """当前面板内容的纯文本：权限=工具/摘要/详情原文，计划=原始 Markdown，提问=问题与已选项。"""
+        req = self._req or {}
+        if self._kind == "plan":
+            return str(req.get("plan") or "")
+        if self._kind == "question":
+            body = getattr(self, "_question_body", None)
+            return body.copy_text() if body is not None else ""
+        parts: list[str] = []
+        tool = str(req.get("tool_name") or "")
+        summary = markup.plain_inline(str(req.get("summary") or ""))
+        detail = self._detail_text(req)
+        if tool:
+            parts.append(f"工具：{tool}")
+        if summary:
+            parts.append(f"摘要：{summary}")
+        if detail:
+            parts.append(detail)
+        return "\n\n".join(parts)
+
+    def _copy_current(self) -> None:
+        """复制当前内容到剪贴板；按钮短暂显示「已复制」，空内容提示错误。"""
+        if not agent_confirm_chrome.copy_text(self, self.copy_text()):
+            self.set_error("没有可复制的内容")
+            return
+        btn = self._copy_btn
+        if btn is None:
+            return
+        try:
+            btn.config(text="[ 已复制 ]")
+            self.after(1200, lambda: self._restore_copy_btn(btn))
+        except tk.TclError:
+            pass
+
+    @staticmethod
+    def _restore_copy_btn(btn) -> None:
+        """复制反馈消失：按钮文字恢复「复制」（按钮已销毁时忽略）。"""
+        try:
+            btn.config(text="[ 复制 ]")
+        except tk.TclError:
+            pass
 
     # ---- 按种类构建内容 ----
     def _build_permission(self, req: dict) -> None:
@@ -359,6 +415,8 @@ class PermissionConfirmPanel(tk.Toplevel):
         self._defer_btn = self._add_btn(
             "交给 CC 原生确认框", lambda: self._decide("defer"),
             side="right", row=1)
+        self._copy_btn = self._add_btn(
+            "复制", self._copy_current, side="right", row=1, padx=(0, 6))
 
     def _fill_permission(self, req: dict) -> None:
         """填充普通权限请求的文本内容。"""
@@ -390,6 +448,8 @@ class PermissionConfirmPanel(tk.Toplevel):
         self._defer_btn = self._add_btn(
             "交给 CC 原生确认框", lambda: self._decide("defer"),
             side="right", row=1)
+        self._copy_btn = self._add_btn(
+            "复制", self._copy_current, side="right", row=1, padx=(0, 6))
 
     def _build_question(self, req: dict) -> None:
         """提问选择：单选 / 多选问题体 + 提交选择（全部答完才可用）/ 交给原生框。"""
@@ -406,6 +466,8 @@ class PermissionConfirmPanel(tk.Toplevel):
         self._defer_btn = self._add_btn(
             "交给 CC 原生确认框", lambda: self._decide("defer"),
             side="right", row=1)
+        self._copy_btn = self._add_btn(
+            "复制", self._copy_current, side="right", row=1, padx=(0, 6))
         self._refresh_submit()
 
     def _refresh_submit(self) -> None:
@@ -434,6 +496,7 @@ class PermissionConfirmPanel(tk.Toplevel):
         """按请求种类重建内容与按钮。"""
         self._clear_content()
         self._kind = kind
+        self._req = dict(req) if isinstance(req, dict) else None
         if kind == "plan":
             self._build_plan(req)
         elif kind == "question":
@@ -468,29 +531,48 @@ class PermissionConfirmPanel(tk.Toplevel):
         self._queue_lbl.config(text=f"第 {max(1, index)} / {max(1, total)} 个")
         self._sub_lbl.config(text=self._sub_text(req))
         self._render(req, kind)
+        try:
+            self.title(self.taskbar_title())
+        except tk.TclError:
+            pass
         self._error_lbl.config(text="")
         self.set_busy(False)
         self.deiconify()
+        self._sync_topmost()
+
+    def taskbar_title(self) -> str:
+        """任务栏按钮 / 悬停缩略图标题：只含请求种类，不含项目、路径或请求详情。
+
+        面板被暴露成任务栏窗口时（core.taskbar_expose），这就是面板自己的窗口标题。
+        """
+        return TASKBAR_TITLES.get(self._kind, TASKBAR_TITLES["permission"])
+
+    def reveal_from_taskbar(self) -> None:
+        """用户从任务栏唤出（暴露窗口拦下最小化命令，或占位窗回退路径）：抬到最前并聚焦，
+        保持自定义最小化（标题条）状态。"""
+        if self._closed:
+            return
         try:
-            self.lift()
+            self.deiconify()
+            self._sync_topmost()
+            self.focus_force()
+        except tk.TclError:
+            return
+
+    def defer_from_taskbar(self) -> None:
+        """任务栏右键关闭：交给现有决定流程（交回 CC 原生确认框，遵守忙碌保护）。"""
+        self._decide("defer")
+
+    def _sync_topmost(self) -> None:
+        """同步窗口层级：等待作答期间置顶（不抢焦点）；应用内有模态 Toplevel 持 grab
+        （如设置窗）时退回普通层并把它抬回最前，面板可见部分仍可点。"""
+        modal = window_policy.modal_toplevel(self, exclude=self)
+        try:
+            self.attributes("-topmost", modal is None)
         except tk.TclError:
             pass
-        self._raise_modal_owner()
-
-    def _raise_modal_owner(self) -> None:
-        """面板显示后把持有 grab 的模态对话框（如设置窗口）抬回最前。
-
-        只抬 Toplevel（不抬主 root，也不抬右键菜单等非 Toplevel 抓取者）；
-        这样设置窗打开期间，自动弹出的确认面板不会盖住设置窗，面板可见部分仍可点。
-        """
         try:
-            grab = self.grab_current()
-        except tk.TclError:
-            return
-        if grab is None or grab is self or not isinstance(grab, tk.Toplevel):
-            return
-        try:
-            grab.lift()
+            (self if modal is None else modal).lift()
         except tk.TclError:
             pass
 
@@ -571,6 +653,7 @@ __all__ = [
     "TITLE_TEXT",
     "TITLE_PLAN_TEXT",
     "TITLE_QUESTION_TEXT",
+    "TASKBAR_TITLES",
     "FOOTER_TEXT",
     "FOOTER_PLAN_TEXT",
     "FOOTER_QUESTION_TEXT",

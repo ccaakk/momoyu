@@ -323,7 +323,8 @@ def build_fitting_page(dlg, parent) -> None:
         parent, "试衣间桌宠（可选）",
         "在网页「桌宠」页生成个人令牌后粘贴到这里；令牌以明文保存在本机 "
         "worktimer_config.json，可用环境变量 WORKTIMER_FITTING_TOKEN 覆盖。"
-        "只在测试连接、刷新列表、下载皮肤时访问试衣间。")
+        "只在测试连接、刷新列表、生成动作、下载皮肤、检查更新时访问试衣间"
+        "（后台定时检查默认关闭）。")
     host = theme.field_row(body, "服务器地址")
     dlg.fitting_base_var = tk.StringVar(value=fit["base_url"])
     dlg.fitting_base_entry = theme.input(host, dlg.fitting_base_var, 34)
@@ -351,6 +352,21 @@ def build_fitting_page(dlg, parent) -> None:
     dlg.fitting_test_lbl = tk.Label(btns, text="", bg=theme.PANEL,
                                     fg=theme.MUTED, font=theme.FONT_SMALL)
     dlg.fitting_test_lbl.pack(side="left", padx=(10, 0))
+
+    host = theme.field_row(body, "后台检查更新")
+    dlg.fitting_auto_update_var = tk.BooleanVar(value=fit["auto_update_check"])
+    ttk.Checkbutton(host, text="定时检查已安装皮肤是否有更新（只读查询）",
+                    variable=dlg.fitting_auto_update_var,
+                    style="wt.TCheckbutton").pack(side="left")
+    dlg.fitting_auto_update_hours_var = tk.StringVar(
+        value=str(fit["auto_update_check_hours"]))
+    tk.Label(host, text="每", bg=theme.PANEL, fg=theme.FG,
+             font=theme.FONT_BODY).pack(side="left", padx=(12, 0))
+    theme.input(host, dlg.fitting_auto_update_hours_var, 4).pack(
+        side="left", padx=(4, 0))
+    tk.Label(host, text="小时一次（1~168，默认 6）", bg=theme.PANEL,
+             fg=theme.MUTED, font=theme.FONT_SMALL).pack(side="left",
+                                                          padx=(4, 0))
 
 
 # ---------------------------------------------------------------- 关于

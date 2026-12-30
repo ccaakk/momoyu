@@ -203,15 +203,32 @@ class ConfigTests(unittest.TestCase):
         self.addCleanup(patcher.stop)
 
     def test_clean_defaults_and_fields(self):
-        self.assertEqual(frc.clean_fitting_config(None),
-                         {"base_url": frc.DEFAULT_BASE_URL, "token": ""})
-        self.assertEqual(frc.clean_fitting_config("bad"),
-                         {"base_url": frc.DEFAULT_BASE_URL, "token": ""})
+        default = {"base_url": frc.DEFAULT_BASE_URL, "token": "",
+                   "auto_update_check": False, "auto_update_check_hours": 6}
+        self.assertEqual(frc.clean_fitting_config(None), default)
+        self.assertEqual(frc.clean_fitting_config("bad"), default)
         got = frc.clean_fitting_config(
-            {"base_url": " https://x.test/ ", "token": "  tok  "})
-        self.assertEqual(got, {"base_url": "https://x.test", "token": "tok"})
+            {"base_url": " https://x.test/ ", "token": "  tok  ",
+             "auto_update_check": "on", "auto_update_check_hours": 12})
+        self.assertEqual(got, {"base_url": "https://x.test", "token": "tok",
+                               "auto_update_check": True,
+                               "auto_update_check_hours": 12})
         got = frc.clean_fitting_config({"base_url": "", "token": ""})
-        self.assertEqual(got, {"base_url": "", "token": ""})
+        self.assertEqual(got, {"base_url": "", "token": "",
+                               "auto_update_check": False,
+                               "auto_update_check_hours": 6})
+
+    def test_clean_auto_update_fields_clamp(self):
+        for raw, want in ((0, 1), (-5, 1), (999, 168), ("x", 6),
+                          (True, 6), (float("nan"), 6),
+                          (float("inf"), 6), (None, 6)):
+            got = frc.clean_fitting_config({"auto_update_check_hours": raw})
+            self.assertEqual(got["auto_update_check_hours"], want,
+                             msg=repr(raw))
+        for raw, want in (("yes", True), ("off", False), (1, True),
+                          (0, False), ("bad", False), (None, False)):
+            got = frc.clean_fitting_config({"auto_update_check": raw})
+            self.assertEqual(got["auto_update_check"], want, msg=repr(raw))
 
     def test_env_override(self):
         with mock.patch.dict(os.environ, {
@@ -220,7 +237,9 @@ class ConfigTests(unittest.TestCase):
             got = frc.effective_config(
                 {"base_url": "https://cfg.test", "token": "cfgtok"})
         self.assertEqual(got, {"base_url": "https://env.test",
-                               "token": "envtok"})
+                               "token": "envtok",
+                               "auto_update_check": False,
+                               "auto_update_check_hours": 6})
         # 空环境变量不覆盖
         with mock.patch.dict(os.environ, {frc.ENV_TOKEN: "  "}):
             got = frc.effective_config({"base_url": "https://cfg.test",
@@ -290,7 +309,11 @@ class HttpTests(unittest.TestCase):
         return 200, "application/json", {"skins": [SKIN_ITEM]}
 
     def test_list_skins_and_bearer_header(self):
-        with _Server({"/api/pet/skins": self._auth_route}) as srv:
+        routes = {
+            "/api/pet/skins": self._auth_route,
+            "/api/pet/skins?limit=1&offset=0": self._auth_route,
+        }
+        with _Server(routes) as srv:
             cfg = {"base_url": srv.base, "token": "tok"}
             skins = frc.list_skins(cfg)
             self.assertEqual(len(skins), 1)
@@ -731,7 +754,9 @@ class WorkTimerConfigTests(unittest.TestCase):
             with mock.patch.object(work_timer, "CONFIG_PATH", path):
                 cfg = work_timer.load_config()
             self.assertEqual(cfg["fitting_room"],
-                             {"base_url": "https://x.test", "token": ""})
+                             {"base_url": "https://x.test", "token": "",
+                              "auto_update_check": False,
+                              "auto_update_check_hours": 6})
             self.assertIsNot(cfg["fitting_room"],
                              work_timer.DEFAULT_CONFIG["fitting_room"])
 
@@ -739,7 +764,7 @@ class WorkTimerConfigTests(unittest.TestCase):
         import work_timer
         self.assertEqual(
             work_timer.DEFAULT_CONFIG["fitting_room"],
-            {"base_url": frc.DEFAULT_BASE_URL, "token": ""})
+            frc.clean_fitting_config(None))
 
 
 if __name__ == "__main__":

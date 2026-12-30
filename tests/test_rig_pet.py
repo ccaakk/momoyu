@@ -541,8 +541,9 @@ class WorkTimerExpressionHookTests(unittest.TestCase):
             cv=FakeCV(),
             _img_item=1,
             _photos={},
+            _current_photo=None,
         )
-        pet._photo = lambda key: f"photo:{key}"
+        pet._photo = lambda key, protected=(): f"photo:{key}"
         pet._schedule = lambda ms, fn: scheduled.append((ms, fn))
         pet._set_frame = lambda key: BigFishPet._set_frame(pet, key)
         pet._set_expression = (

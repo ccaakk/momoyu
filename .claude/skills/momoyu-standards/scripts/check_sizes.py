@@ -58,6 +58,12 @@ PURE_LOGIC_MODULES = {
     "config_io.py",
     "crash_log.py",
     "single_instance.py",
+    "window_layout.py",
+    "taskbar_progress.py",
+    "fitting_room_config.py",
+    "fitting_room_stream.py",
+    "fitting_room_tasks.py",
+    "fitting_room_task_runner.py",
 }
 
 SKIP_DIRS = {

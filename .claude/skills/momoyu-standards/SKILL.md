@@ -66,7 +66,7 @@ work_timer.py / *_dialog.py / *_view.py   （UI / 编排）
 `agent/agent_state.py`、`agent/agent_alert.py`、`agent/agent_sessions.py`、
 `agent/agent_permission.py`、`agent/agent_confirm_layout.py`、`agent/agent_hooks.py`、
 `agent/agent_watch.py`、`settings/settings_save.py`、`core/config_io.py`、`core/crash_log.py`、
-`core/single_instance.py`、`core/app_paths.py`。
+`core/single_instance.py`、`core/app_paths.py`、`core/window_layout.py`。
 
 - 新功能只要包含「能算出来、不依赖窗口」的部分，就先把这部分放进纯逻辑模块，再在 UI 层调用它。
 - 模块 docstring 要写明「不依赖 tkinter / Pillow，可离线单测」之类的边界声明。

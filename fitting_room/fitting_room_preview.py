@@ -15,7 +15,7 @@ from typing import Any
 import fitting_room.fitting_room_client as frc  # Bearer 请求与错误类型
 
 MAX_PREVIEW_BYTES = 4 * 1024 * 1024  # 单张预览图上限
-PREVIEW_TIMEOUT = 30.0              # 缩略图只是辅助，超时短于皮肤包下载
+PREVIEW_TIMEOUT = 15.0              # 缩略图只是辅助；并行流式下载，单张慢不拖累其它张
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 
 

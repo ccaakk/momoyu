@@ -54,7 +54,9 @@ def _fields(**overrides) -> dict:
             "auto_pool_supplement": True,
             "pool_cooldown_min": "30",
         },
-        "fitting_room": {"base_url": "", "token": ""},
+        "fitting_room": {"base_url": "", "token": "",
+                         "auto_update_check": False,
+                         "auto_update_check_hours": "6"},
         "agent_watch": {"enabled": False, "confirm": False,
                         "style": "powershell"},
     }
@@ -104,7 +106,10 @@ class BuildNewConfigTests(unittest.TestCase):
         self.assertEqual(cfg["ai"]["timeout_s"], 30)
         self.assertEqual(cfg["mind"]["thought_interval_s"], 60)
         self.assertEqual(cfg["mind"]["quiet_start"], "23:00")
-        self.assertEqual(cfg["fitting_room"], {"base_url": "", "token": ""})
+        self.assertEqual(cfg["fitting_room"],
+                         {"base_url": "", "token": "",
+                          "auto_update_check": False,
+                          "auto_update_check_hours": 6})
         self.assertEqual(cfg["agent_watch"],
                          {"enabled": False, "confirm": False,
                           "style": "powershell"})
@@ -286,7 +291,40 @@ class BuildNewConfigTests(unittest.TestCase):
                                   "token": " tok "}), {})
         self.assertEqual(err, "")
         self.assertEqual(cfg["fitting_room"],
-                         {"base_url": "https://fit.example.com", "token": "tok"})
+                         {"base_url": "https://fit.example.com", "token": "tok",
+                          "auto_update_check": False,
+                          "auto_update_check_hours": 6})
+
+    def test_fitting_auto_update_fields(self):
+        cfg, err = settings_save.build_new_config(
+            _fields(fitting_room={"base_url": "https://fit.example.com",
+                                  "token": "tok", "auto_update_check": True,
+                                  "auto_update_check_hours": "12"}), {})
+        self.assertEqual(err, "")
+        self.assertEqual(cfg["fitting_room"]["auto_update_check"], True)
+        self.assertEqual(cfg["fitting_room"]["auto_update_check_hours"], 12)
+        # 非法间隔回退默认 6，布尔宽松解析
+        cfg, err = settings_save.build_new_config(
+            _fields(fitting_room={"auto_update_check": "off",
+                                  "auto_update_check_hours": "abc"}), {})
+        self.assertEqual(err, "")
+        self.assertEqual(cfg["fitting_room"]["auto_update_check"], False)
+        self.assertEqual(cfg["fitting_room"]["auto_update_check_hours"], 6)
+        cfg, err = settings_save.build_new_config(
+            _fields(fitting_room={"auto_update_check_hours": 500}), {})
+        self.assertEqual(cfg["fitting_room"]["auto_update_check_hours"], 168)
+        # 字段缺省时沿用 base 里已保存的开关与间隔
+        base = {"fitting_room": {"base_url": "https://fit.example.com",
+                                 "token": "tok", "auto_update_check": True,
+                                 "auto_update_check_hours": 24}}
+        legacy = _fields(fitting_room={"base_url": "https://fit.example.com",
+                                       "token": "tok"})
+        del legacy["fitting_room"]["auto_update_check"]
+        del legacy["fitting_room"]["auto_update_check_hours"]
+        cfg, err = settings_save.build_new_config(legacy, base)
+        self.assertEqual(err, "")
+        self.assertEqual(cfg["fitting_room"]["auto_update_check"], True)
+        self.assertEqual(cfg["fitting_room"]["auto_update_check_hours"], 24)
 
     def test_time_format_error(self):
         for key, bad in (("work_start", "9点"), ("work_end", "24:00"),

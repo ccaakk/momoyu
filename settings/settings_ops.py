@@ -236,10 +236,12 @@ def toggle_fitting_token(dlg) -> None:
 
 
 def fitting_cfg_from_fields(dlg) -> dict:
-    """从试衣间页字段收集 {base_url, token}。"""
+    """从试衣间页字段收集试衣间配置（地址 / 令牌 / 后台更新检查开关与间隔）。"""
     return fitting_room_client.clean_fitting_config({
         "base_url": dlg.fitting_base_var.get(),
         "token": dlg.fitting_token_var.get(),
+        "auto_update_check": dlg.fitting_auto_update_var.get(),
+        "auto_update_check_hours": dlg.fitting_auto_update_hours_var.get(),
     })
 
 

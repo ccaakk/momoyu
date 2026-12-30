@@ -3,21 +3,21 @@
 
 职责：
     给已安装的试衣间图集皮肤勾选要追加的动作（dance 跳舞 / eat 干饭 / sleep 打盹）
-    与可选提示词 -> 后台线程调用 fitting_room_generate.generate_and_install
-    （提交任务、轮询进度、校验下载、原子安装）-> 完成后回调 on_done(目录名, 显示名)
+    与可选提示词 -> 提交到任务中心（FittingRoomTaskCenter.submit_actions）后台执行
+    （提交任务、轮询进度、校验下载、原子安装、完成后自动更新皮肤）
+    -> 窗口存活时按 center 里的任务记录显示进度 / 成功 / 失败状态
 
-关闭或点「取消生成」只放弃等待，服务端任务可能仍在继续；失败只在状态行提示。
-依赖 tkinter / 窗口策略，纯逻辑在 fitting_room_generate。
+关闭窗口不再取消任务：任务继续在后台进行，可在「试衣间任务…」窗口查看 / 取消 / 重试。
+依赖 tkinter / 窗口策略，任务状态与执行在 fitting_room_task_center / _task_runner。
 """
 
 from __future__ import annotations
 
-import queue
-import threading
 import tkinter as tk
 
 import core.window_policy as window_policy  # 窗口层级策略：普通表单不置顶
-import fitting_room.fitting_room_generate as fitting_room_generate  # 纯逻辑：提交/轮询/安装
+import fitting_room.fitting_room_generate as fitting_room_generate  # 动作/提示词校验纯逻辑
+import fitting_room.fitting_room_tasks as tasks  # 任务状态常量（纯逻辑）
 import pet.pet_actions as pet_actions  # 可选动作中文标签
 
 CARD = "#262b34"       # 动作选项区底色
@@ -32,25 +32,22 @@ FONT = "Microsoft YaHei UI"
 
 
 class FittingRoomActionDialog(tk.Toplevel):
-    """生成新动作窗口：勾选动作 + 提示词 -> 后台生成并在完成后回调 on_done。"""
+    """生成新动作窗口：勾选动作 + 提示词 -> 提交后台任务并在窗口内跟踪状态。"""
 
-    def __init__(self, parent, skin_id, display_name, cfg, *, on_done=None):
+    def __init__(self, parent, skin_id, display_name, center):
         super().__init__(parent)
         self.skin_id = str(skin_id or "")
         self.display_name = str(display_name or self.skin_id)
-        self._cfg = cfg
-        self._on_done = on_done
+        self._center = center
         self._closed = False
-        self._running = False
-        self._cancel_flag = threading.Event()
-        self._queue = queue.Queue()
-        self._poll_id = None
+        self._task_id = None      # 当前窗口跟踪的任务 id（提交成功后记录）
         self._action_vars = {}
         self._prompt_var = tk.StringVar(master=self, value="")
         self._build_ui()
-        self.protocol("WM_DELETE_WINDOW", self._on_window_close)
+        self.protocol("WM_DELETE_WINDOW", self.destroy)
         self._place_near_parent(parent)
-        self._poll_id = self.after(120, self._poll)
+        if self._center is not None:
+            self._center.add_listener(self._on_tasks_changed)
 
     # ---- 界面 ----
     def _build_ui(self):
@@ -62,7 +59,7 @@ class FittingRoomActionDialog(tk.Toplevel):
         tk.Label(self, text=f"给「{self.display_name}」生成新动作", bg=BG, fg=FG,
                  font=(FONT, 11, "bold")).pack(anchor="w")
         tk.Label(self, text="勾选要追加的动作（每个动作约需 1 分钟，计入试衣间个人月度额度）；"
-                            "生成后自动下载并更新这个皮肤。",
+                            "提交后在后台生成并自动下载更新这个皮肤，关闭窗口也会继续。",
                  bg=BG, fg=GRAY, justify="left", wraplength=420,
                  font=(FONT, 8)).pack(anchor="w", pady=(4, 8))
 
@@ -94,10 +91,13 @@ class FittingRoomActionDialog(tk.Toplevel):
             relief="flat", disabledforeground=GRAY,
             font=(FONT, 9, "bold"), padx=10, pady=3)
         self._start_btn.pack(side="left")
-        self._close_btn = tk.Button(
-            btns, text="关闭", command=self._on_close_click, bg="#3a4048",
+        self._tasks_btn = tk.Button(
+            btns, text="任务窗口", command=self._open_tasks, bg="#3a4048",
             fg=FG, relief="flat", font=(FONT, 9), padx=10, pady=3)
-        self._close_btn.pack(side="right")
+        self._tasks_btn.pack(side="left", padx=(8, 0))
+        tk.Button(btns, text="关闭", command=self.destroy, bg="#3a4048",
+                  fg=FG, relief="flat", font=(FONT, 9),
+                  padx=10, pady=3).pack(side="right")
 
         self.status_lbl = tk.Label(self, text="", bg=BG, fg=GRAY, anchor="w",
                                    justify="left", wraplength=420,
@@ -127,111 +127,77 @@ class FittingRoomActionDialog(tk.Toplevel):
                 if self._action_vars[name].get()]
 
     def _start(self):
-        if self._closed or self._running:
+        if self._closed:
+            return
+        if self._center is None:
+            self._status("后台任务中心未初始化，请重启 WorkTimer 后再试。", P_ERROR)
             return
         actions = self._selected_actions()
         if not actions:
             self._status("请至少勾选一个动作。", P_ERROR)
             return
-        self._running = True
-        self._cancel_flag.clear()
+        try:
+            record = self._center.submit_actions(
+                self.skin_id, self.display_name, actions,
+                prompt=self._prompt_var.get(), switch=False)
+        except Exception as exc:  # noqa: BLE001 - 校验/去重失败中文直接展示
+            self._status(f"提交失败：{exc}", P_ERROR)
+            return
+        self._task_id = record.id
         self._start_btn.config(state="disabled")
-        self._close_btn.config(text="取消生成")
-        self._status("正在提交新动作生成任务…", ACCENT)
-        prompt = self._prompt_var.get()
-        cfg = self._cfg
+        self._sync_task_status()
 
-        def worker():
+    def _open_tasks(self):
+        if self._center is not None and callable(
+                getattr(self._center, "open_dialog", None)):
+            self._center.open_dialog()
+
+    # ---- 任务状态跟踪 ----
+    def _on_tasks_changed(self):
+        if not self._closed and self._task_id is not None:
             try:
-                name, display = fitting_room_generate.generate_and_install(
-                    cfg, self.skin_id, actions, prompt=prompt,
-                    progress=lambda msg: self._queue.put(("progress", msg)),
-                    cancel=self._cancel_flag.is_set)
-            except Exception as exc:  # noqa: BLE001 - 中文提示统一展示
-                self._queue.put(("error", str(exc) or "生成新动作失败，请稍后再试。"))
-            else:
-                self._queue.put(("done", name, display))
-
-        threading.Thread(target=worker, daemon=True).start()
-
-    def _cancel(self):
-        if not self._running or self._cancel_flag.is_set():
-            return
-        self._cancel_flag.set()
-        try:
-            self._close_btn.config(state="disabled", text="正在取消…")
-        except tk.TclError:
-            pass
-        self._status("正在取消等待（服务端任务可能仍在继续）…", GRAY)
-
-    def _on_close_click(self):
-        if self._running:
-            self._cancel()
-        else:
-            self.destroy()
-
-    def _on_window_close(self):
-        self._cancel_flag.set()
-        self.destroy()
-
-    # ---- 队列轮询 ----
-    def _poll(self):
-        if self._closed:
-            return
-        try:
-            while True:
-                self._handle(self._queue.get_nowait())
-        except queue.Empty:
-            pass
-        except tk.TclError:
-            return
-        if self._closed:
-            return
-        try:
-            self._poll_id = self.after(120, self._poll)
-        except tk.TclError:
-            pass
-
-    def _handle(self, msg):
-        kind = msg[0]
-        if kind == "progress":
-            self._status(msg[1], ACCENT)
-        elif kind == "error":
-            self._finish_running()
-            self._status(f"生成失败：{msg[1]}", P_ERROR)
-        elif kind == "done":
-            self._finish_running()
-            self._status(f"已生成新动作并更新 {msg[2]}", GREEN)
-            if self._on_done is not None:
-                try:
-                    self._on_done(msg[1], msg[2])
-                except Exception:  # noqa: BLE001 - 回调失败不影响窗口收尾
-                    pass
-            try:
-                self.after(200, self.destroy)
+                self._sync_task_status()
             except tk.TclError:
                 pass
 
-    def _finish_running(self):
-        self._running = False
-        try:
-            self._start_btn.config(state="normal")
-            self._close_btn.config(state="normal", text="关闭")
-        except tk.TclError:
-            pass
+    def _sync_task_status(self):
+        """按 center 里当前任务记录更新状态行与「开始生成」按钮可用状态。"""
+        task = None
+        if self._center is not None and self._task_id is not None:
+            task = self._center.get(self._task_id)
+        if task is None:
+            return
+        self._start_btn.config(
+            state="disabled" if task.status in tasks.ACTIVE_STATUSES
+            else "normal")
+        if task.status == "queued":
+            self._status("已加入后台任务，关闭本窗口也会继续；完成后自动更新皮肤。",
+                         ACCENT)
+        elif task.status == "running":
+            extra = task.message or tasks.PHASE_LABELS.get(task.phase, "")
+            pct = tasks.progress_percent(task)
+            if pct is not None:
+                extra = f"{extra}（{pct}%）" if extra else f"{pct}%"
+            self._status(f"后台任务进行中{f'：{extra}' if extra else ''}", ACCENT)
+        elif task.status == "succeeded":
+            self._status(f"已完成：{task.message or '新动作已更新'}", GREEN)
+        elif task.status == "failed":
+            self._status(f"生成失败：{task.error or '请稍后再试。'}", P_ERROR)
+        elif task.status == "cancelled":
+            self._status("任务已取消，可在「任务窗口」里重试。", GRAY)
+        elif task.status == "interrupted":
+            self._status("任务已中断，可在「任务窗口」里重试。", GRAY)
 
     # ---- 生命周期 ----
     def destroy(self):
         if self._closed:
             return
         self._closed = True
-        self._cancel_flag.set()
-        if self._poll_id:
+        if self._center is not None:
             try:
-                self.after_cancel(self._poll_id)
-            except tk.TclError:
+                self._center.remove_listener(self._on_tasks_changed)
+            except Exception:  # noqa: BLE001
                 pass
-        self._poll_id = None
         super().destroy()
 
 

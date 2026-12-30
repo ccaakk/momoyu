@@ -172,6 +172,18 @@ def _reset_pet_runtime(pet: Any) -> None:
         pet._chat_dialog = None
 
 
+def _trim_skin_cache(skin: Any) -> None:
+    """新皮肤成功生效后，按指纹裁剪全局皮肤缓存里的旧皮肤/更高档位。"""
+    try:
+        import pet.pet_skin as pet_skin
+        pct = pet_zoom.zoom_to_percent(
+            float(getattr(skin, "zoom", 1.0) or 1.0))
+        pet_skin.trim_skin_cache(getattr(skin, "cache_key", None),
+                                 max_percent=pct)
+    except Exception:
+        pass
+
+
 def swap_pet_skin(pet: Any, skin: Any) -> bool:
     """把已打开的桌宠原地换成新皮肤；桌宠已关闭或窗口失效返回 False。"""
     if getattr(pet, "_closed", True):
@@ -198,6 +210,7 @@ def swap_pet_skin(pet: Any, skin: Any) -> bool:
     pet._zoom_target_pct = pct
     pet._zoom_final_pct = pct
     pet._zoom_preview_pct = pct
+    _trim_skin_cache(skin)
     return True
 
 
@@ -264,6 +277,7 @@ class SkinSwitchSession:
         except Exception as exc:
             self._finish(on_done, False, str(exc))
             return False
+        _trim_skin_cache(skin)
         if not saved:
             self._warn("配置写入失败，本次切换仅在本次运行有效。")
         self._finish(on_done, True, "")
@@ -324,6 +338,7 @@ class SkinSwitchSession:
         self.app.pet_skin = skin
         self.app._icon_kind = None
         self.app._icon_photo = None
+        _trim_skin_cache(skin)
         if live:
             try:
                 pet._init_ai_state()

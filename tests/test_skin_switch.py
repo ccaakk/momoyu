@@ -12,6 +12,7 @@ from unittest import mock
 
 import pet.pet_skin as pet_skin
 import pet.pet_zoom as pet_zoom
+import pet.photo_cache as photo_cache
 import pet.skin_switch as skin_switch
 import test_atlas_pet as ta
 
@@ -62,6 +63,8 @@ class _FakePet:
         self._bob_y = 5
         self._jump_y = 3
         self._photos = {}
+        self._photo_cache = photo_cache.PhotoCache()
+        self._current_photo = None
         self._frame_key = None
         self._frame_base = None
         self._expression = "neutral"
@@ -108,7 +111,7 @@ class _FakePet:
         self._update_zoom_rect = lambda x=None, y=None: setattr(
             self, "_zoom_rect", (x, y))
         self._clear_bubble = lambda: None
-        self._photo = lambda key: f"photo:{key}"
+        self._photo = lambda key, protected=(): f"photo:{key}"
         self._save_mind_if_due = lambda now, force=False: \
             self.mind_saved.append(force)
         self.winfo_x = lambda: 100
@@ -365,6 +368,13 @@ class SwapPetSkinTests(unittest.TestCase):
         self.assertIs(pet.skin, self.old_skin)
         self.assertEqual(pet.mind_saved, [])
         self.assertEqual(pet._bob_y, 5)
+
+    def test_swap_trims_global_skin_cache_to_new_skin(self):
+        app = _FakeApp()
+        pet = _FakePet(app, self.old_skin)
+        with mock.patch.object(pet_skin, "trim_skin_cache") as trim:
+            self.assertTrue(skin_switch.swap_pet_skin(pet, self.new_skin))
+        trim.assert_called_once_with(self.new_skin.cache_key, max_percent=200)
 
     def test_swap_returns_false_when_display_skin_not_applied(self):
         app = _FakeApp()

@@ -8,7 +8,8 @@
 - 跟随桌宠：普通状态每 250ms 重新定位到桌宠旁；最大化时不再跟随；用户拖动过面板后
   面板自行保持位置（update_position 忽略传入坐标），桌宠关闭 / 不可见时挂起
   （当前请求 defer）并销毁面板。
-- 模态兼容：若 root.grab_current() 存在（如设置窗口 grab_set），面板以该窗口为 master 保证可点击。
+- 模态兼容：应用内有 Toplevel 持 grab（如设置窗口 grab_set）时，面板以该窗口为 master、
+  退回普通层（不置顶）并把它抬回最前；模态打开 / 关闭在 250ms tick 内重建面板恢复对应层级。
 - 样式：style_getter 每次同步读取当前样式名（powershell / dark / light）；样式变化时重建面板，
   非法 / 缺省 / getter 异常回退 PowerShell 蓝。
 - 写回：respond 一律以 `always=` 关键字调用（agent_watch.respond_request 的 always 为
@@ -22,9 +23,10 @@ import tkinter as tk
 import agent.agent_confirm_theme as ps  # 样式名规范化 / 默认样式
 import agent.agent_confirm_ui as ui  # 确认面板与定位常量
 import agent.agent_permission as agent_permission  # DECISIONS
+import core.window_policy as window_policy  # 模态判断（Toplevel grab）
 
 # 跟随桌宠 / 刷新队列的间隔（毫秒）：有面板时 250ms 跟随，空闲时 1s 慢续约；
-# 队列扫描最多每 REFRESH_MS 一次（无面板时完全交给桥的每秒 poll）
+# 队列扫描最多每 REFRESH_MS 一次（无面板时完全交给桥的每秒 poll；模态 grab 变化会额外扫一次）
 TICK_MS = 250
 IDLE_TICK_MS = 1000
 REFRESH_MS = 1000
@@ -36,7 +38,8 @@ class ConfirmController:
 
     def __init__(self, root: tk.Misc, pet_getter, pending_getter, respond, *,
                  clock=time.time, tick_ms: int = TICK_MS,
-                 refresh_ms: int = REFRESH_MS, style_getter=None):
+                 refresh_ms: int = REFRESH_MS, style_getter=None,
+                 taskbar=None):
         self._root = root
         self._pet_getter = pet_getter
         self._pending_getter = pending_getter
@@ -45,6 +48,9 @@ class ConfirmController:
         self._tick_ms = tick_ms
         self._refresh_ms = max(1, int(refresh_ms))
         self._style_getter = style_getter
+        self._taskbar = taskbar
+        self._claimed_panel = None
+        self._claimed_title = None
         self._last_refresh_ts: float | None = None
         self._panel: ui.PermissionConfirmPanel | None = None
         self._current: dict | None = None
@@ -152,6 +158,7 @@ class ConfirmController:
             self._shown_key = key
             self._panel.show(self._current, index, total)
         self._position_panel()
+        self._claim_taskbar()
 
     def _style_name(self) -> str:
         """当前样式名（由 style_getter 读取；异常 / 缺省回退 PowerShell 蓝）。"""
@@ -162,13 +169,15 @@ class ConfirmController:
         except Exception:
             return ps.DEFAULT_STYLE
 
+    def _modal_master(self):
+        """面板应挂的 master：应用内有 Toplevel 持 grab（如设置窗）时取它（保证可点击），
+        否则取 root；面板自身不算模态。"""
+        return window_policy.modal_toplevel(self._root, exclude=self._panel) or self._root
+
     def _ensure_panel(self) -> bool:
         """确保面板存在且样式与当前模态 master 一致（样式或 grab 窗口变化时重建）。"""
         style = self._style_name()
-        try:
-            master = self._root.grab_current() or self._root
-        except Exception:
-            master = self._root
+        master = self._modal_master()
         if self._panel is not None and self._panel.exists():
             if (getattr(self._panel, "_style", ps.DEFAULT_STYLE) == style
                     and self._panel.master is master):
@@ -298,7 +307,8 @@ class ConfirmController:
             self._schedule_tick(IDLE_TICK_MS)
             return
         try:
-            if not has_panel or self._refresh_due():
+            modal_changed = has_panel and self._panel.master is not self._modal_master()
+            if not has_panel or modal_changed or self._refresh_due():
                 self.refresh()
             else:
                 self._position_panel()
@@ -325,11 +335,45 @@ class ConfirmController:
     def _destroy_panel(self) -> None:
         panel, self._panel = self._panel, None
         self._shown_key = None
+        self._release_taskbar()
         if panel is not None:
             try:
                 panel.close()
             except Exception:
                 pass
+
+    # ---- 任务栏按钮登记 ----
+    def _claim_taskbar(self) -> None:
+        """把当前面板登记到任务栏占位按钮（点击唤出、右键关闭交还原生框）。"""
+        taskbar, panel = self._taskbar, self._panel
+        claim = getattr(taskbar, "claim", None)
+        if panel is None or not callable(claim):
+            return
+        try:
+            title = str(panel.taskbar_title())
+        except Exception:
+            title = ""
+        if self._claimed_panel is panel and self._claimed_title == title:
+            return
+        try:
+            claim(panel, title=title,
+                  activate=panel.reveal_from_taskbar,
+                  close=panel.defer_from_taskbar)
+        except Exception:
+            return
+        self._claimed_panel = panel
+        self._claimed_title = title
+
+    def _release_taskbar(self) -> None:
+        owner, self._claimed_panel = self._claimed_panel, None
+        self._claimed_title = None
+        release = getattr(self._taskbar, "release", None)
+        if owner is None or not callable(release):
+            return
+        try:
+            release(owner)
+        except Exception:
+            pass
 
 
 __all__ = [
