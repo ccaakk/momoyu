@@ -8,7 +8,8 @@
   "files": [
     "bin",
     "payload",
-    "README.md"
+    "README.md",
+    "docs/screenshots"
   ],
   "os": [
     "win32"
